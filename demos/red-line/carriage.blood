@@ -1,0 +1,273 @@
+/// The carriage: velvet, wood and brass round the rider, and the three things on it that do something. It is
+/// drawn where the rider's room is, so it never moves by a hair against them, whatever the world does.
+///
+/// Its own space has the rails at 0, the rider's eyes above the origin, and -Z ahead.
+namespace red_line
+
+/// Height of the rider's eyes above the rails, sitting or standing.
+pub const EYES: f32 = 1.58
+pub const FLOOR: f32 = 0.38
+
+/// Where the lever turns, and how long it is.
+pub const LEVER: math.Vec3 = math.Vec3 { x: 0.36, y: 0.90, z: -0.60 }
+pub const LEVER_LONG: f32 = 0.27
+pub const BELL: math.Vec3 = math.Vec3 { x: -0.10, y: 1.055, z: -0.69 }
+/// The lantern's ring hangs here.
+pub const HOOK: math.Vec3 = math.Vec3 { x: -0.47, y: 1.44, z: -0.66 }
+
+pub struct Carriage {
+    body: Vec<bxr.Entity>
+    lever: bxr.Entity
+    knob: bxr.Entity
+    bell: bxr.Entity
+    bar: bxr.Entity
+    wheels: [bxr.Entity; 4]
+    lantern: bxr.Entity
+    flame: bxr.Entity
+    halo: bxr.Entity
+    shaft: bxr.Entity
+    /// 0 pulled back, which stops, and 1 pushed ahead.
+    pub push: f32
+    /// How far the lap bar has come down.
+    pub down: f32
+    pub swing: f32
+    swinging: f32
+    rolled: f32
+    /// The lantern: which hand has it, or 2 for the hook. Where its light comes from, and where it shines.
+    pub holder: u64
+    pub light_at: math.Vec3
+    pub light_way: math.Vec3
+    pub lantern_at: bxr.input.Pose
+    pub glow: f32
+}
+
+/// The outline of a side, as metres ahead and metres up.
+priv const SIDE: [(f32, f32); 17] = [
+    (-0.52, 0.36), (0.80, 0.36), (1.12, 0.44), (1.30, 0.62), (1.33, 0.80), (1.25, 0.90), (1.17, 0.84), (1.10, 0.86)
+    (0.95, 0.96), (0.72, 1.00), (0.52, 0.94), (0.28, 0.83), (0.02, 0.80), (-0.18, 0.86), (-0.34, 1.02), (-0.46, 1.30), (-0.58, 1.36),
+]
+
+priv fn body_set() -> Set {
+    let s = Set.new(bxr.input.Pose.IDENTITY)
+    let turn = math.Quat.from_rotation_y(std.f32.HALF_PI)
+    let line: Vec<math.Vec2> = []
+    for p in SIDE { let (x, y) = p; line.push(math.Vec2.new(x, y)) }
+    line.push(math.Vec2.new(-0.62, 0.62))
+    let panel = bxr.geo.extrude(line, 0.045)
+    let inner: Vec<math.Vec2> = []
+    for p in SIDE { let (x, y) = p; inner.push(math.Vec2.new(x * 0.90 + 0.02, 0.42 + (y - 0.36) * 0.86)) }
+    let lining = bxr.geo.extrude(inner, 0.012)
+    for side in [-1.0f32, 1.0] {
+        s.put(WOOD, panel, v3(side * 0.560, 0.0, 0.0), turn)
+        s.put(RED, lining, v3(side * 0.531, 0.0, 0.0), turn)
+        // Brass along the edge, ending in a curl in front.
+        let edge: Vec<math.Vec3> = []
+        for i in 2..17u64 { let (x, y) = SIDE[i]; edge.push(v3(side * 0.560, y + 0.012, -x)) }
+        s.parts[BRASS].append(bxr.geo.tube(smoothed(edge), 0.017, 8))
+        let trim: Vec<math.Vec3> = []
+        for i in 0..=14u64 {
+            let u = i.to_f32() / 14.0
+            trim.push(v3(side * 0.586, 0.60 + 0.10 * std.f32.sin(u * 7.5), 0.42 - u * 1.42))
+        }
+        s.parts[GOLD].append(bxr.geo.tube(trim, 0.008, 5))
+        for i in 0..5u64 { s.put(GOLD, bxr.geo.sphere(0.018, 8, 5), v3(side * 0.586, 0.50, 0.34 - i.to_f32() * 0.33)) }
+    }
+    s.box(WOOD, v3(0.0, FLOOR - 0.03, -0.30), v3(1.10, 0.05, 1.70))
+    // The seat: a deep cushion, and a back with buttons that comes up behind the shoulders.
+    s.block(RED, v3(0.0, FLOOR + 0.35, 0.16), v3(1.04, 0.16, 0.56), 0.06)
+    s.block(WOOD, v3(0.0, FLOOR + 0.13, 0.17), v3(1.06, 0.28, 0.50), 0.02)
+    let lean = math.Quat.from_rotation_x(0.14)
+    for i in 0..4u64 { for j in 0..3u64 {
+        let at = v3((i.to_f32() - 1.5) * 0.262, 0.98 + j.to_f32() * 0.205, 0.485 + j.to_f32() * 0.030)
+        s.put(RED, bxr.geo.rounded_box(v3(0.262, 0.206, 0.12), 0.055, 2), at, lean)
+        if i < 3 && j < 2 { s.put(BRASS, bxr.geo.sphere(0.013, 8, 5), at.add(v3(0.131, 0.104, -0.035))) }
+    } }
+    s.box(WOOD, v3(0.0, 0.98, 0.585), v3(1.12, 1.18, 0.04))
+    let crest: Vec<math.Vec3> = []
+    for i in 0..=24u64 {
+        let u = i.to_f32() / 12.0 - 1.0
+        crest.push(v3(u * 0.56, 1.565 + 0.085 * std.f32.cos(u * std.f32.PI) + 0.03 * (1.0 - u.abs()), 0.565))
+    }
+    s.parts[BRASS].append(bxr.geo.tube(crest, 0.022, 8))
+    // In front: a dashboard that leans away, padded along the top, and the scroll of the bonnet beyond it.
+    s.put(WOOD, bxr.geo.rounded_box(v3(1.08, 0.52, 0.05), 0.012, 1), v3(0.0, 0.72, -0.73), math.Quat.from_rotation_x(-0.16))
+    s.put(RED, bxr.geo.capsule(0.046, 1.06, 12), v3(0.0, 0.985, -0.755), math.Quat.from_rotation_z(std.f32.HALF_PI))
+    for x in [-0.30f32, 0.30] {
+        s.put(GOLD, bxr.geo.torus(0.105, 0.007, 28, 6), v3(x, 0.74, -0.700), math.Quat.from_rotation_x(std.f32.HALF_PI - 0.16))
+        for k in 0..8u64 {
+            let a = k.to_f32() / 8.0 * std.f32.TAU
+            s.put(GOLD, bxr.geo.sphere(0.009, 6, 4), v3(x + 0.105 * std.f32.cos(a), 0.74 + 0.105 * std.f32.sin(a), -0.692 + 0.016 * std.f32.sin(a)))
+        }
+    }
+    let bonnet: Vec<math.Vec2> = [math.Vec2.new(0.74, 0.97), math.Vec2.new(0.90, 0.955), math.Vec2.new(1.05, 0.88), math.Vec2.new(1.20, 0.72), math.Vec2.new(1.24, 0.55), math.Vec2.new(1.14, 0.42), math.Vec2.new(0.74, 0.40)]
+    s.put(WOOD, bxr.geo.extrude(bonnet, 1.07, 1.0), math.Vec3.ZERO, turn)
+    for x in [-0.36f32, 0.0, 0.36] {
+        let rib: Vec<math.Vec3> = []
+        for p in bonnet { rib.push(v3(x, p.y + 0.004, -p.x - 0.006)) }
+        rib.truncate(6)
+        s.parts[GOLD].append(bxr.geo.tube(smoothed(rib), 0.009, 5))
+    }
+    // The post for the lantern, with its hook.
+    s.parts[BRASS].append(bxr.geo.tube(smoothed([v3(-0.545, 0.95, -0.74), v3(-0.560, 1.20, -0.74), v3(-0.560, 1.44, -0.735), v3(-0.535, 1.53, -0.71), v3(-0.485, 1.52, -0.675), v3(-0.468, 1.455, -0.662), v3(-0.480, 1.44, -0.66)]), 0.011, 8))
+    s.put(BRASS, bxr.geo.sphere(0.022, 10, 6), v3(-0.545, 0.95, -0.74))
+    // Under it all, a truck of iron.
+    s.box(IRON, v3(0.0, 0.25, -0.35), v3(0.86, 0.12, 1.30))
+    for x in [-0.52f32, 0.52] { s.box(IRON, v3(x, 0.22, -0.35), v3(0.05, 0.10, 1.50)) }
+    s.above = v3(0.20, 0.19, 0.22)
+    s.below = v3(0.030, 0.020, 0.022)
+    s.lamp(v3(0.25, 2.9, -1.5), v3(6.4, 5.4, 4.4), 6.0)
+    s.lamp(v3(-0.9, 2.2, 1.2), v3(1.6, 0.5, 0.45), 5.0)
+    s
+}
+
+/// The same line with a point put in between, twice, so that a tube along it bends softly.
+fn smoothed(p: [math.Vec3]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0..p.len - 1 {
+        let a = p[if i == 0 { 0u64 } else { i - 1 }]
+        let b = p[i]
+        let c = p[i + 1]
+        let d = p[if i + 2 < p.len { i + 2 } else { i + 1 }]
+        for k in 0..3u64 {
+            let t = k.to_f32() / 3.0
+            let t2 = t * t
+            let t3 = t2 * t
+            out.push(b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t2)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t3)).scale(0.5))
+        }
+    }
+    out.push(p[p.len - 1])
+    out
+}
+
+/// The lantern, hung by its ring at the origin.
+priv fn lantern_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    m.append(bxr.geo.torus(0.030, 0.005, 20, 6), math.Transform.from_rotation_translation(math.Quat.from_rotation_x(std.f32.HALF_PI), v3(0.0, -0.030, 0.0)))
+    m.append(bxr.geo.lathe([math.Vec2.new(0.052, -0.118), math.Vec2.new(0.060, -0.112), math.Vec2.new(0.046, -0.092), math.Vec2.new(0.024, -0.078), math.Vec2.new(0.020, -0.066), math.Vec2.new(0.0, -0.060)], 18, 0.8))
+    m.append(bxr.geo.lathe([math.Vec2.new(0.0, -0.262), math.Vec2.new(0.062, -0.262), math.Vec2.new(0.064, -0.246), math.Vec2.new(0.050, -0.236), math.Vec2.new(0.0, -0.232)], 18, 0.8))
+    for i in 0..6u64 {
+        let a = i.to_f32() / 6.0 * std.f32.TAU
+        let (sn, cs) = std.f32.sin_cos(a)
+        m.append(bxr.geo.tube([v3(0.050 * sn, -0.115, 0.050 * cs), v3(0.057 * sn, -0.175, 0.057 * cs), v3(0.050 * sn, -0.240, 0.050 * cs)], 0.0035, 5))
+    }
+    stage_light(mut m) { _, _ => 1.0 }
+    m
+}
+
+pub fn Carriage.new(mut w: bxr.World, paints: Paints, mut bakery: Bakery) -> Carriage {
+    let body = body_set().finish(mut w, paints, mut bakery, "carriage").parts
+    let o = math.Vec3.ZERO
+    let rod = bxr.geo.cylinder(0.013, LEVER_LONG, 10).transformed(math.Transform.from_translation(v3(0.0, LEVER_LONG * 0.5, 0.0)))
+    rod.append(bxr.geo.sphere(0.034, 14, 8), math.Transform.from_scale_rotation_translation(v3(0.7, 1.0, 1.0), math.Quat.IDENTITY, math.Vec3.ZERO))
+    stage_light(mut rod) { _, _ => 1.0 }
+    let knob = bxr.geo.sphere(0.034, 18, 12)
+    stage_light(mut knob) { _, _ => 1.0 }
+    let bell = bxr.geo.lathe([math.Vec2.new(0.058, 0.0), math.Vec2.new(0.062, 0.002), math.Vec2.new(0.052, 0.018), math.Vec2.new(0.042, 0.040), math.Vec2.new(0.024, 0.054), math.Vec2.new(0.010, 0.058), math.Vec2.new(0.011, 0.066), math.Vec2.new(0.0, 0.074)], 24, 0.9)
+    bell.append(bxr.geo.cylinder(0.072, 0.012, 20), math.Transform.from_translation(v3(0.0, -0.018, 0.0)))
+    bell.append(bxr.geo.cylinder(0.008, 0.05, 8), math.Transform.from_translation(v3(0.0, -0.010, 0.0)))
+    stage_light(mut bell) { _, _ => 1.0 }
+    let bar = bxr.geo.tube(smoothed([v3(-0.52, 0.0, 0.0), v3(-0.51, 0.0, -0.30), v3(-0.44, 0.0, -0.36), v3(0.0, 0.0, -0.37), v3(0.44, 0.0, -0.36), v3(0.51, 0.0, -0.30), v3(0.52, 0.0, 0.0)]), 0.018, 10)
+    bar.append(bxr.geo.capsule(0.030, 0.50, 12), math.Transform.from_rotation_translation(math.Quat.from_rotation_z(std.f32.HALF_PI), v3(0.0, 0.0, -0.37)))
+    stage_light(mut bar) { _, _ => 1.0 }
+    let wheel = bxr.geo.torus(0.115, 0.022, 20, 6)
+    for i in 0..3u64 { wheel.append(bxr.geo.cuboid(v3(0.22, 0.02, 0.025)), math.Transform.from_rotation_y(i.to_f32() * std.f32.PI / 3.0)) }
+    stage_light(mut wheel) { _, _ => 0.6 }
+    let turning = w.mesh(wheel)
+    let ball = w.mesh(bxr.geo.sphere(1.0, 16, 10))
+    let glow = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.62, 0.22), emissive: math.Vec3.splat(5.0), params: math.Vec4.new(0.2, 2.0, 0.0, 0.0) })
+    let halo = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3, color: v3(1.0, 0.48, 0.14), emissive: math.Vec3.splat(0.34), params: math.Vec4.new(0.0, 1.0, 6.0, 0.0) })
+    let shaft = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3, color: v3(0.090, 0.050, 0.020), params: math.Vec4.new(0.02, 0.95, 0.45, 0.10) })
+    w.name_material(glow, "lantern light")
+    let brass = paints.all[BRASS]
+    let c = Carriage {
+        body
+        lever: w.spawn(w.mesh(rod), brass, o), knob: w.spawn(w.mesh(knob), paints.all[RED], o), bell: w.spawn(w.mesh(bell), brass, o), bar: w.spawn(w.mesh(bar), brass, o)
+        wheels: [w.spawn(turning, paints.all[IRON], o), w.spawn(turning, paints.all[IRON], o), w.spawn(turning, paints.all[IRON], o), w.spawn(turning, paints.all[IRON], o)]
+        lantern: w.spawn(w.mesh(lantern_mesh()), brass, o), flame: w.spawn(ball, glow, o), halo: w.spawn(w.mesh(bxr.geo.icosphere(1.0, 3)), halo, o)
+        shaft: w.spawn(w.mesh(bxr.geo.quad(1.0, 1.0)), shaft, o)
+        push: 0.0, down: 0.0, swing: 0.0, swinging: 0.0, rolled: 0.0, holder: 2, light_at: o, light_way: math.Vec3.NEG_Z, lantern_at: bxr.input.Pose.IDENTITY, glow: 1.0
+    }
+    w.set_name(c.lever, "lever")
+    w.set_name(c.bell, "bell on the carriage")
+    w.set_name(c.lantern, "lantern")
+    w.set_pickable(c.halo, false)
+    w.set_pickable(c.shaft, false)
+    c
+}
+
+/// How far the lever leans, from towards you to away.
+priv fn tilt(push: f32) -> f32 { between(0.50, -0.62, push) }
+
+/// The middle of the knob, in the carriage's space.
+pub fn knob_at(push: f32) -> math.Vec3 { LEVER.add(math.Quat.from_rotation_x(tilt(push)).mul_vec3(v3(0.0, LEVER_LONG + 0.02, 0.0))) }
+
+/// Which way the lever would lean to meet a hand there, as a push from 0 to 1.
+pub fn push_for(hand: math.Vec3) -> f32 {
+    let d = hand.sub(LEVER)
+    clamp01((0.50 - std.f32.atan2(d.z, larger(d.y, 0.05))) / 1.12)
+}
+
+/// Draws it round the rider. `car` is its space in the world, `slope` how the rails run under it and `lit`
+/// how much of its own light it gets from the room it is in.
+pub fn Carriage.draw(mut c: Carriage, mut w: bxr.World, car: bxr.input.Pose, slope: f32, speed: f32, lit: f32, time: f32, dt: f32) {
+    let dim = clamp01(lit) - 1.0
+    for e in c.body { w.set_pos(e, car.pos); w.set_rot(e, car.rot); w.set_param(e, dim) }
+    let put = car.point(LEVER)
+    let lean = car.rot.mul(math.Quat.from_rotation_x(tilt(c.push)))
+    w.set_pos(c.lever, put)
+    w.set_rot(c.lever, lean)
+    w.set_pos(c.knob, put.add(lean.mul_vec3(v3(0.0, LEVER_LONG + 0.02, 0.0))))
+    w.set_pos(c.bell, car.point(BELL))
+    c.swinging += (-c.swing * 260.0 - c.swinging * 5.0) * dt
+    c.swing += c.swinging * dt
+    w.set_rot(c.bell, car.rot.mul(math.Quat.from_rotation_x(c.swing)))
+    w.set_pos(c.bar, car.point(v3(0.0, 0.86, 0.12)))
+    w.set_rot(c.bar, car.rot.mul(math.Quat.from_rotation_x(between(1.25, 0.10, ramp(0.0, 1.0, c.down)))))
+    for e in [c.lever, c.knob, c.bell, c.bar] { w.set_param(e, dim) }
+    c.rolled = std.f32.rem_euclid(c.rolled + speed * dt / 0.137, std.f32.TAU)
+    for i in 0..4u64 {
+        let x: f32 = if i % 2 == 0 { -0.36 } else { 0.36 }
+        let z: f32 = if i < 2 { -0.95 } else { 0.25 }
+        w.set_pos(c.wheels[i], car.point(v3(x, 0.17 - slope * z, z)))
+        w.set_rot(c.wheels[i], car.rot.mul(math.Quat.from_rotation_x(-c.rolled)).mul(math.Quat.from_rotation_z(std.f32.HALF_PI)))
+        w.set_param(c.wheels[i], dim)
+    }
+    let flicker = 0.93 + 0.05 * std.f32.sin(time * 9.1) + 0.03 * std.f32.sin(time * 23.7 + 1.0)
+    let l = c.lantern_at
+    w.set_pos(c.lantern, l.pos)
+    w.set_rot(c.lantern, l.rot)
+    w.set_param(c.lantern, larger(dim, -0.5))
+    let heart = l.point(v3(0.0, -0.176, 0.0))
+    w.set_shown(c.flame, c.glow > 0.02)
+    w.set_shown(c.halo, c.glow > 0.02)
+    w.set_pos(c.flame, heart)
+    w.set_rot(c.flame, l.rot)
+    w.set_scale(c.flame, v3(0.030, 0.046, 0.030).scale(0.6 + 0.4 * c.glow))
+    w.set_param(c.flame, c.glow * flicker - 1.0)
+    w.set_pos(c.halo, heart)
+    w.set_scale(c.halo, math.Vec3.splat(if c.holder < 2 { 0.26 } else { 0.18 }))
+    w.set_param(c.halo, c.glow * flicker - 1.0)
+    let held = c.holder < 2
+    c.light_at = if held { heart.add(c.light_way.scale(0.85)) } else { heart.add(car.rot.mul_vec3(v3(0.05, 0.05, -0.30))) }
+    let much = c.glow * flicker
+    w.env.lamp = bxr.Lamp { pos: c.light_at, reach: if held { 11.0 } else { 5.0 }, color: (if held { v3(8.6, 4.9, 2.0) } else { v3(1.9, 1.05, 0.42) }).scale(much) }
+    if c.glow < 0.02 { w.env.lamp.reach = 0.0 }
+    w.set_shown(c.shaft, held && c.glow > 0.02)
+    if held {
+        w.set_pos(c.shaft, heart)
+        w.set_rot(c.shaft, math.Quat.from_rotation_arc(math.Vec3.Y, c.light_way))
+        w.set_scale(c.shaft, v3(0.05, 5.5, 2.3))
+        w.set_color(c.shaft, bxr.rgba(much, much, much, 1.0))
+    }
+}
+
+/// How much the lantern shines on something, from 0 to 1. On its hook it reaches nothing.
+pub fn Carriage.shines(c: Carriage, at: math.Vec3) -> f32 {
+    if c.holder > 1 || c.glow < 0.3 { return 0.0 }
+    let d = at.sub(c.lantern_at.pos)
+    let far = d.length()
+    if far > 11.0 { return 0.0 }
+    ramp(0.90, 0.975, d.dot(c.light_way) / larger(far, 0.01)) * ramp(11.0, 8.0, far)
+}
+
+pub fn Carriage.ring(mut c: Carriage) { c.swinging = 5.5 }

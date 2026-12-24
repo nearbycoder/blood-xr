@@ -424,6 +424,23 @@ test('flat: two fingers look and walk without pressing', async (t) => {
   await touch('touchEnd');
 });
 
+test('flat: with drag="look", dragging looks around and only a click presses', async (t) => {
+  const { page, input, clear, log } = await stage(t, FULL);
+  await page.evaluate(() => { window.stage.controls.dragLooks = true; });
+  await clear();
+  await page.mouse.move(600, 360);
+  await page.mouse.down();
+  await page.mouse.move(400, 360, { steps: 8 });
+  await page.mouse.up();
+  const now = await input();
+  assert.ok(forward(now, abi.IN_HEAD)[0] > 0.1, 'dragging the world left looks right');
+  assert.ok((await log()).every((f) => f[RIGHT + abi.HAND_BUTTONS] === 0), 'and presses nothing');
+  await clear();
+  await page.mouse.click(500, 300);
+  await input();
+  assert.ok((await log()).some((f) => f[RIGHT + abi.HAND_BUTTONS] === abi.BTN_TRIGGER), 'a click presses');
+});
+
 test('flat: a swipe over an unused embedded canvas scrolls the page', async (t) => {
   const { page, touch, clear, log } = await stage(t, EMBEDDED, { touch: true, viewport: { width: 390, height: 844 } });
   const swipe = async () => {

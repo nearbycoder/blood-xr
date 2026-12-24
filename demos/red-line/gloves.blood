@@ -1,0 +1,132 @@
+/// White gloves. The rider's own hands wear them, and so do some others on the line. Each is drawn from the
+/// places of its joints alone, so a hand in a mirror is the same thing with those places mirrored.
+namespace red_line
+
+pub const JOINTS: u64 = bxr.abi.JOINT_COUNT
+
+/// Rods between these joints, the finger ends last.
+priv const FROM: [u64; 24] = [0, 1, 2, 3, 0, 5, 6, 7, 8, 0, 10, 11, 12, 13, 0, 15, 16, 17, 18, 0, 20, 21, 22, 23]
+priv const TO: [u64; 24] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+const RODS: u64 = 24
+
+@derive(Copy)
+pub struct Grip { pub at: [math.Vec3; 25], pub live: bool = false }
+
+pub struct Gloves { beads: Vec<bxr.Entity>, rods: Vec<bxr.Entity>, cuffs: Vec<bxr.Entity>, shown: Vec<bool> }
+
+/// Room for `hands` of them.
+pub fn Gloves.new(mut w: bxr.World, hands: u64) -> Gloves {
+    let white = w.material(bxr.Material { shade: bxr.abi.SHADE_WORN, color: v3(0.86, 0.82, 0.74), roughness: 0.9, params: math.Vec4.new(0.0, 0.0, 0.12, 0.0) })
+    w.name_material(white, "white gloves")
+    let ball = bxr.geo.sphere(1.0, 10, 7)
+    stage_light(mut ball) { _, _ => 1.0 }
+    let rod = bxr.geo.cylinder(1.0, 1.0, 9).transformed(math.Transform.from_translation(v3(0.0, 0.5, 0.0)))
+    stage_light(mut rod) { _, _ => 1.0 }
+    let cuff = bxr.geo.lathe([math.Vec2.new(0.030, -0.012), math.Vec2.new(0.036, -0.010), math.Vec2.new(0.040, 0.030), math.Vec2.new(0.046, 0.052), math.Vec2.new(0.043, 0.054), math.Vec2.new(0.030, 0.020), math.Vec2.new(0.0, 0.020)], 16, 0.8)
+    stage_light(mut cuff) { _, _ => 1.0 }
+    let (b, r, c) = (w.mesh(ball), w.mesh(rod), w.mesh(cuff))
+    let g = Gloves { beads: [], rods: [], cuffs: [], shown: [] }
+    for _ in 0..hands {
+        for _ in 0..JOINTS { g.beads.push(w.spawn(b, white, math.Vec3.ZERO)) }
+        for _ in 0..RODS { g.rods.push(w.spawn(r, white, math.Vec3.ZERO)) }
+        g.cuffs.push(w.spawn(c, white, math.Vec3.ZERO))
+        g.shown.push(true)
+    }
+    for i in 0..hands { g.show(mut w, i, false) }
+    g
+}
+
+pub fn Gloves.show(mut g: Gloves, mut w: bxr.World, i: u64, on: bool) {
+    if g.shown[i] == on { return }
+    g.shown[i] = on
+    for j in 0..JOINTS { w.set_shown(g.beads[i * JOINTS + j], on) }
+    for j in 0..RODS { w.set_shown(g.rods[i * RODS + j], on) }
+    w.set_shown(g.cuffs[i], on)
+}
+
+priv fn thick(joint: u64) -> f32 {
+    if joint == 0 { return 0.021 }
+    if joint < 5 { return if joint == 1 { 0.0165 } else { 0.0135 - (joint.to_f32() - 2.0) * 0.0012 } }
+    let k = (joint - 5) % 5
+    if k == 0 { 0.0165 } else { 0.0128 - k.to_f32() * 0.0009 }
+}
+
+pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, i: u64, h: Grip, size: f32, lit: f32) {
+    g.show(mut w, i, h.live)
+    if !h.live { return }
+    let dim = clamp01(lit) - 1.0
+    for j in 0..JOINTS {
+        let e = g.beads[i * JOINTS + j]
+        w.set_pos(e, h.at[j])
+        w.set_scale(e, math.Vec3.splat(thick(j) * size))
+        w.set_param(e, dim)
+    }
+    for j in 0..RODS {
+        let e = g.rods[i * RODS + j]
+        let a = FROM[j]
+        let b = TO[j]
+        // From the wrist to each finger the glove is one broad thing: the back of the hand.
+        lay(mut w, e, h.at[a], h.at[b], (if a == 0 { 0.0185 } else { thick(b) }) * size)
+        w.set_param(e, dim)
+    }
+    let up = h.at[0].sub(h.at[11]).normalize_or_zero()
+    w.set_pos(g.cuffs[i], h.at[0])
+    w.set_rot(g.cuffs[i], math.Quat.from_rotation_arc(math.Vec3.Y, up))
+    w.set_scale(g.cuffs[i], math.Vec3.splat(size))
+    w.set_param(g.cuffs[i], dim)
+}
+
+/// Where a finger's joints are along it, when it is straight, and how wide apart the fingers start.
+priv const ALONG: [f32; 5] = [0.030, 0.088, 0.128, 0.153, 0.172]
+
+/// Makes up the joints of a hand that is only known by its grip. `side` is 1 for a right hand. The curls are
+/// for the thumb, the first finger and the others.
+pub fn made_up(grip: bxr.input.Pose, side: f32, curl: [f32; 3], size: f32) -> Grip {
+    let g = Grip { at: [math.Vec3.ZERO; 25], live: true }
+    // In a grip the fingers reach along -Y, the back of a right hand is +X and its thumb is at -Z.
+    g.at[0] = grip.point(v3(side * 0.012, 0.085, 0.022).scale(size))
+    for k in 0..5u64 {
+        let bend = curl[if k == 0 { 0u64 } else if k == 1 { 1u64 } else { 2u64 }] * 1.45
+        // `across` runs from the thumb's side to the little finger's.
+        let across = if k == 0 { -0.030f32 } else { (k.to_f32() - 2.45) * 0.0205 }
+        let first: u64 = if k == 0 { 1 } else { k * 5 }
+        let n: u64 = if k == 0 { 4 } else { 5 }
+        let long: f32 = if k == 0 { 0.80 } else if k == 4 { 0.80 } else if k == 2 { 1.03 } else { 0.96 }
+        let at = v3(side * 0.012, 0.085 - 0.020, 0.020 + across * 0.7)
+        let angle: f32 = if k == 0 { 0.25 } else { 0.10 }
+        // The thumb leaves the hand sideways.
+        let out: f32 = if k == 0 { -0.95 } else { across * 2.0 }
+        for j in 0..n {
+            let i = if k == 0 { j + 1 } else { j }
+            let step = if j == 0 { 0.012f32 } else if k == 0 { 0.034 * long } else { (ALONG[i] - ALONG[i - 1]) * long }
+            if j > 1 || (k == 0 && j > 0) { angle += bend * (if j == 2 { 0.9 } else { 0.62 }) }
+            let way = v3(-side * std.f32.sin(angle), -std.f32.cos(angle), out * std.f32.cos(angle)).normalize_or_zero()
+            at = at.add(way.scale(step))
+            g.at[first + j] = grip.point(at.scale(size))
+        }
+    }
+    g
+}
+
+/// On a page there is one hand, at the end of an arm that reaches from the seat towards the pointer.
+fn on_page(car: bxr.input.Pose, eye: math.Vec3, way: math.Vec3, press: f32) -> bxr.input.Pose {
+    let l = car.rot.conjugate().mul_vec3(way)
+    let far = v3(0.30, 0.0, 0.0).add(v3(l.x * 0.48, l.y * 0.42 - 0.385, l.z * 0.66 - 0.08 * press))
+    let at = eye.add(car.rot.mul_vec3(far))
+    let aim = bxr.anim.look_rotation(way, math.Vec3.Y)
+    // In a grip the fingers are along -Y.
+    bxr.input.Pose { pos: at, rot: aim.mul(math.Quat.from_rotation_x(std.f32.HALF_PI - 0.35)) }
+}
+
+/// The rider's hand, tracked or made up, in the world.
+pub fn of_rider(f: bxr.input.Frame, s: bxr.input.HandState, i: u64, car: bxr.input.Pose) -> Grip {
+    if !s.live || f.mode == bxr.abi.MODE_FLAT && i == 0 { return Grip { at: [math.Vec3.ZERO; 25] } }
+    if f.mode == bxr.abi.MODE_FLAT { return made_up(on_page(car, f.head.pos, s.aim.forward(), s.select.value), 1.0, [0.35, 0.06, 0.72], 1.0) }
+    if s.source == .Hand && f.has_joints(i) {
+        let g = Grip { at: [math.Vec3.ZERO; 25], live: true }
+        for j in 0..JOINTS { g.at[j] = f.joint_pos(i, j) }
+        return g
+    }
+    let squeeze = larger(s.grab.value, 0.25)
+    made_up(s.grip, bxr.input.side(i), [0.3 + 0.5 * squeeze, larger(s.select.value * 0.8, 0.12), 0.35 + 0.6 * squeeze], 1.0)
+}

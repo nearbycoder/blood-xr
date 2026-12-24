@@ -54,6 +54,34 @@ test('every shading model draws without a GL error', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+test('every shading model compiles as it is, see-through and in fog, with and without a texture', async (t) => {
+  const { page } = await scene(t);
+  const bad = await page.evaluate(async () => {
+    const abi = await import('/host/abi.js');
+    const sources = await import('/host/gl/shaders.js');
+    const { KEY_BLEND, KEY_FOG, KEY_TEXTURE, KEY_TWO_SIDED, normalizeKey, programSource, shadeKey } = sources;
+    const seen = new Set();
+    const bad = [];
+    for (const [name, shade] of Object.entries(abi).filter(([k]) => k.startsWith('SHADE_'))) {
+      for (const more of [0, KEY_BLEND, KEY_FOG, KEY_TEXTURE, KEY_TWO_SIDED, KEY_BLEND | KEY_FOG]) {
+        const key = normalizeKey(shadeKey(shade) | more);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const source = programSource(key);
+        for (const [type, text] of [[gl.VERTEX_SHADER, source.vertex ?? source[0]], [gl.FRAGMENT_SHADER, source.fragment ?? source[1]]]) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, text);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) bad.push(`${name} + ${more}: ${gl.getShaderInfoLog(s)}`);
+          gl.deleteShader(s);
+        }
+      }
+    }
+    return bad;
+  });
+  assert.deepEqual(bad, []);
+});
+
 test('a warm frame creates no objects', async (t) => {
   const { page, errors } = await scene(t);
   const cdp = await page.context().newCDPSession(page);

@@ -120,6 +120,8 @@ class FlatControls {
   carried = false;
   /** Two fingers become two hands instead of look and move. */
   twoHands = false;
+  /** Dragging with one finger or the left button looks around. A press then counts when it is let go without a drag. */
+  dragLooks = false;
 
   #canvas;
   #off = new AbortController();
@@ -339,13 +341,15 @@ class FlatControls {
       this.#turn(-e.movementX * this.#radPerPx, -e.movementY * this.#radPerPx);
     } else {
       this.#aimAt(this.#hands[1], e);
-      if (this.#mouse & 2) {
+      if (this.#mouse & (this.dragLooks ? 3 : 2)) {
         const dx = e.clientX - this.#lastX;
         const dy = e.clientY - this.#lastY;
         const before = this.#dragged;
         this.#dragged += Math.abs(dx) + Math.abs(dy);
         // The slop is swallowed, so a slightly shaky right-click does not nudge the view.
-        if (before >= CLICK_SLOP) this.#turn(-dx * this.#radPerPx, -dy * this.#radPerPx);
+        // The left button takes hold of the picture, as a finger does. The right one turns the head.
+        const way = this.#mouse & 1 ? this.#radPerPx : -this.#radPerPx;
+        if (before >= CLICK_SLOP) this.#turn(dx * way, dy * way);
       }
       this.#lastX = e.clientX;
       this.#lastY = e.clientY;
@@ -361,7 +365,10 @@ class FlatControls {
     if (!now) this.#pressedHere = false;
     const hand = this.#hands[1];
     if (changed & 1) {
-      if (now & 1) hand.press();
+      if (this.dragLooks && !this.#locked) {
+        if (now & 1) this.#dragged = 0;
+        else if (this.#dragged < CLICK_SLOP) hand.tapped |= abi.BTN_TRIGGER;
+      } else if (now & 1) hand.press();
       else hand.held &= ~abi.BTN_TRIGGER;
     }
     if (changed & 2) {
@@ -461,7 +468,8 @@ class FlatControls {
     hand.waitTime = 0;
     hand.moved = hand.lifted = false;
     // Until an embedded canvas is in use, this may be the start of a page scroll.
-    hand.waitForLift = this.#canvas.style.touchAction !== 'none';
+    // Nothing is pressed before the finger lifts, because it may be about to look around.
+    hand.waitForLift = this.dragLooks || this.#canvas.style.touchAction !== 'none';
   }
 
   #fingerMove(e) {
@@ -476,6 +484,13 @@ class FlatControls {
       this.#aimAt(hand, e);
       const slop = hand.waitForLift ? CLICK_SLOP * 2 : CLICK_SLOP;
       const across = Math.abs(e.clientX - finger.startX);
+      if (this.dragLooks && Math.hypot(across, e.clientY - finger.startY) > slop) {
+        hand.waiting = false;
+        finger.role = TOUCH_LOOK;
+        finger.x = e.clientX;
+        finger.y = e.clientY;
+        return;
+      }
       if (across > slop || (!hand.waitForLift && Math.abs(e.clientY - finger.startY) > slop)) hand.moved = true;
     } else if (finger.role === TOUCH_LOOK) {
       const pair = other.id >= 0 && other.role === TOUCH_LOOK;

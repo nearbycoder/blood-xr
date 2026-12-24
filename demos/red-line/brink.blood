@@ -1,0 +1,310 @@
+/// The lift in the dark, and what waits at the top of it. The one real scare of the ride is here, or, on
+/// the gentle ride, a surprise with confetti.
+namespace red_line
+
+/// Seconds after the carriage has stopped at the brink.
+priv const LIGHT_UP: f32 = 1.3
+priv const TURNS: f32 = 1.9
+priv const SILENT: f32 = 6.6
+priv const LID: f32 = 8.3
+pub const SCARE: f32 = 10.1
+/// The photograph is taken a breath after that, when people look their best.
+pub const FLASH: f32 = 10.42
+
+pub struct Brink {
+    pub room: Room
+    chest: Vec<bxr.Entity>
+    lid: bxr.Entity
+    crank: bxr.Entity
+    chain: bxr.Entity
+    beam: bxr.Entity
+    skull: bxr.Entity
+    jaw: bxr.Entity
+    eyes: bxr.Entity
+    cap: [bxr.Entity; 3]
+    spring: bxr.Entity
+    flag: bxr.Entity
+    bits: bxr.anim.Particles
+    lamps: bxr.Batch
+    lamp_at: Vec<math.Vec3>
+    music: Player
+    heard: u32
+    /// How bright the flash still is.
+    pub flash: f32
+    clank: f32
+    pub frame: bxr.input.Pose
+}
+
+/// A tube that gets thinner along its way, and is a little creased.
+fn horn(path: [math.Vec3], thick: f32, thin: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let around: u64 = 14
+    let n = path.len()
+    for i in 0..n {
+        let u = i.to_f32() / (n - 1).to_f32()
+        let way = path[if i + 1 < n { i + 1 } else { i }].sub(path[if i > 0 { i - 1 } else { 0u64 }]).normalize_or_zero()
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Y, way)
+        let r = between(thick, thin, u) * (1.0 + 0.05 * std.f32.sin(u * 22.0))
+        for j in 0..=around {
+            let a = j.to_f32() / around.to_f32() * std.f32.TAU
+            let d = turn.mul_vec3(v3(std.f32.cos(a), 0.0, std.f32.sin(a)))
+            let _ = m.vertex(path[i].add(d.scale(r)), d, 0.0, 0.0)
+        }
+    }
+    let row = around.to_u32() + 1
+    for i in 0..n.to_u32() - 1 { for j in 0..around.to_u32() { let a = i * row + j; m.triangle(a, a + row, a + row + 1); m.triangle(a, a + row + 1, a + 1) } }
+    m
+}
+
+priv fn cap_mesh() -> [bxr.geo.Mesh; 3] {
+    // A jester's: three horns, two colours, and bells.
+    let red = bxr.geo.Mesh.new()
+    let green = bxr.geo.Mesh.new()
+    let gold = bxr.geo.Mesh.new()
+    for k in 0..3u64 {
+        let side = k.to_f32() - 1.0
+        let path = smoothed([v3(side * 0.030, 0.135, 0.01), v3(side * 0.075, 0.215, 0.0), v3(side * 0.165, 0.235 + 0.05 * (1.0 - side.abs()), -0.01), v3(side * 0.225, 0.155 + 0.16 * (1.0 - side.abs()), -0.02 - 0.08 * (1.0 - side.abs()))])
+        if k == 1 { green.append(horn(path, 0.074, 0.014)) } else { red.append(horn(path, 0.074, 0.014)) }
+        gold.append(bxr.geo.sphere(0.024, 12, 8), math.Transform.from_translation(path[path.len() - 1].add(v3(side * 0.008, -0.02, 0.0))))
+    }
+    red.append(bxr.geo.torus(0.080, 0.022, 26, 8), math.Transform.from_scale_rotation_translation(v3(1.0, 1.0, 1.18), math.Quat.IDENTITY, v3(0.0, 0.152, 0.008)))
+    // A collar in points round the neck.
+    for k in 0..10u64 {
+        let a = k.to_f32() / 10.0 * std.f32.TAU
+        let turn = math.Quat.from_rotation_y(a)
+        let m = bxr.geo.cone(0.045, 0.15, 5).transformed(math.Transform.from_scale(v3(1.0, 1.0, 0.25)))
+        let t = math.Transform.from_rotation_translation(turn.mul(math.Quat.from_rotation_x(2.1)), turn.mul_vec3(v3(0.0, -0.025, 0.075)))
+        if k % 2 == 0 { red.append(m, t) } else { green.append(m, t) }
+        gold.append(bxr.geo.sphere(0.013, 8, 6), math.Transform.from_translation(turn.mul_vec3(v3(0.0, -0.065, 0.142))))
+    }
+    stage_light(mut red) { _, _ => 1.0 }
+    stage_light(mut green) { _, _ => 1.0 }
+    stage_light(mut gold) { _, _ => 1.0 }
+    [red, green, gold]
+}
+
+pub fn Brink.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut bakery: Bakery) -> Brink {
+    let s = Set.new(t.frame(LIFT))
+    s.above = v3(0.004, 0.003, 0.006)
+    s.below = v3(0.002, 0.002, 0.003)
+    s.tunnel(t, STONE, WOOD, LIFT + 0.1, DROP + 0.4, 1.75, 3.5, 0.6)
+    s.rails(t, LIFT, DROP)
+    let lamp_at: Vec<math.Vec3> = []
+    for i in 0..6u64 {
+        let f = t.frame(LIFT + 1.6 + i.to_f32() * 2.3)
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let p = to_local(s.frame, f.point(v3(side * 1.62, 1.85, 0.0)))
+        s.block(IRON, p.add(v3(side * 0.06, 0.0, 0.0)), v3(0.12, 0.20, 0.20), 0.03)
+        s.lamp(p.add(v3(-side * 0.18, 0.0, 0.0)), v3(2.3, 0.22, 0.10).scale(1.0 - 0.13 * i.to_f32()), 3.8)
+        lamp_at.push(s.frame.point(p.add(v3(-side * 0.02, 0.0, 0.0))))
+        // Timbers that hold up the roof, and the chain that pulls between the rails.
+        let g = t.frame(LIFT + 2.6 + i.to_f32() * 2.9)
+        let turn = s.frame.rot.conjugate().mul(g.rot)
+        for x in [-1.62f32, 1.62] { s.put(WOOD, bxr.geo.cuboid(v3(0.20, 2.7, 0.22)), to_local(s.frame, g.point(v3(x, 1.25, 0.0))), turn) }
+        s.put(WOOD, bxr.geo.cuboid(v3(3.5, 0.24, 0.24)), to_local(s.frame, g.point(v3(0.0, 2.72, 0.0))), turn)
+    }
+    for i in 0..52u64 {
+        let f = t.at(LIFT + 0.2 + i.to_f32() * 0.37)
+        s.put(IRON, bxr.geo.torus(0.055, 0.016, 10, 5), to_local(s.frame, f.pos.add(v3(0.0, 0.03, 0.0))), math.Quat.from_rotation_z(if i % 2 == 0 { 0.0 } else { std.f32.HALF_PI }), v3(1.0, 1.0, 2.6))
+    }
+    // The box, on a stand that comes down out of the dark: painted sides, brass corners.
+    let sides = bxr.geo.rounded_box(v3(0.42, 0.40, 0.42), 0.012, 1)
+    let brass = bxr.geo.Mesh.new()
+    for x in [-0.21f32, 0.21] { for z in [-0.21f32, 0.21] {
+        brass.append(bxr.geo.cylinder(0.014, 0.42, 8), math.Transform.from_translation(v3(x, 0.0, z)))
+        for y in [-0.21f32, 0.21] { brass.append(bxr.geo.sphere(0.024, 9, 6), math.Transform.from_translation(v3(x, y, z))) }
+    } }
+    let star = bxr.geo.Mesh.new()
+    for f in 0..4u64 { for k in 0..5u64 {
+        let turn = math.Quat.from_rotation_y(f.to_f32() * std.f32.HALF_PI)
+        star.append(bxr.geo.cone(0.035, 0.11, 4), math.Transform.from_scale_rotation_translation(v3(1.0, 1.0, 0.12), turn.mul(math.Quat.from_rotation_z(k.to_f32() / 5.0 * std.f32.TAU)), turn.mul_vec3(v3(-std.f32.sin(k.to_f32() / 5.0 * std.f32.TAU) * 0.055, std.f32.cos(k.to_f32() / 5.0 * std.f32.TAU) * 0.055, 0.213))))
+    } }
+    let lid = bxr.geo.rounded_box(v3(0.45, 0.045, 0.45), 0.012, 1).transformed(math.Transform.from_translation(v3(0.0, 0.022, 0.21)))
+    let crank = bxr.geo.Mesh.new()
+    crank.append(bxr.geo.tube([v3(0.0, 0.0, 0.0), v3(0.09, 0.0, 0.0), v3(0.09, 0.12, 0.0), v3(0.17, 0.12, 0.0)], 0.012, 7))
+    crank.append(bxr.geo.capsule(0.024, 0.09, 10), math.Transform.from_rotation_translation(math.Quat.from_rotation_z(std.f32.HALF_PI), v3(0.18, 0.12, 0.0)))
+    let path: Vec<math.Vec3> = []
+    for i in 0..=90u64 { let a = i.to_f32() * 0.42; path.push(v3(0.10 * std.f32.cos(a), i.to_f32() / 90.0, 0.10 * std.f32.sin(a))) }
+    let spring = bxr.geo.tube(path, 0.011, 5)
+    let chain = bxr.geo.cylinder(0.012, 1.0, 6).transformed(math.Transform.from_translation(v3(0.0, 0.5, 0.0)))
+    // A little flag on a stick that says all is well.
+    let flag = bxr.geo.cylinder(0.008, 0.46, 6).transformed(math.Transform.from_translation(v3(0.0, 0.23, 0.0)))
+    flag.append(bxr.geo.extrude([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.26, 0.09), math.Vec2.new(0.0, 0.18)], 0.008), math.Transform.from_translation(v3(0.0, 0.27, 0.0)))
+    stage_light(mut sides) { _, _ => 1.0 }
+    stage_light(mut brass) { _, _ => 1.0 }
+    stage_light(mut star) { _, _ => 1.0 }
+    stage_light(mut lid) { _, _ => 1.0 }
+    stage_light(mut crank) { _, _ => 1.0 }
+    stage_light(mut spring) { _, _ => 1.0 }
+    stage_light(mut chain) { _, _ => 0.6 }
+    stage_light(mut flag) { _, _ => 1.0 }
+    let o = math.Vec3.ZERO
+    let c = cap_mesh()
+    let beam = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3, color: v3(0.22, 0.18, 0.12), params: math.Vec4.new(0.02, 0.6, 0.3, 0.3) })
+    let red = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.10, 0.04), emissive: math.Vec3.splat(2.6), params: math.Vec4.new(0.3, 2.0, 0.0, 0.0) })
+    let paper = w.material(bxr.Material { color: math.Vec3.ONE, roughness: 0.9, emissive: math.Vec3.splat(0.0), flags: bxr.abi.MATF_TWO_SIDED, shade: bxr.abi.SHADE_UNLIT })
+    let bit = w.mesh(bxr.geo.quad(0.024, 0.016))
+    let ball = w.mesh(bxr.geo.icosphere(0.055, 2))
+    let frame = s.frame
+    let b = Brink {
+        room: s.finish(mut w, paints, mut bakery, "lift")
+        chest: [w.spawn(w.mesh(sides), paints.all[RED], o), w.spawn(w.mesh(brass), paints.all[BRASS], o), w.spawn(w.mesh(star), paints.all[GOLD], o)]
+        lid: w.spawn(w.mesh(lid), paints.all[GREEN], o), crank: w.spawn(w.mesh(crank), paints.all[BRASS], o), chain: w.spawn(w.mesh(chain), paints.all[IRON], o), beam: w.spawn(w.mesh(bxr.geo.quad(1.0, 1.0)), beam, o)
+        skull: w.spawn(bones.skull, bones.bone, o), jaw: w.spawn(bones.jaw, bones.bone, o), eyes: w.spawn(bones.eye, bones.ember, o)
+        cap: [w.spawn(w.mesh(c[0].clone()), paints.all[RED], o), w.spawn(w.mesh(c[1].clone()), paints.all[GREEN], o), w.spawn(w.mesh(c[2].clone()), paints.all[GOLD], o)]
+        spring: w.spawn(w.mesh(spring), paints.all[IRON], o), flag: w.spawn(w.mesh(flag), paints.all[LINEN], o)
+        bits: bxr.anim.Particles.new(mut w, bit, paper, 260, 11), lamps: w.spawn_batch(ball, red, lamp_at.len()), lamp_at, music: Player {}, heard: 0, flash: 0.0, clank: 0.0, frame
+    }
+    w.set_name(b.chest[0], "jack in the box")
+    let p = w.positions(b.lamps)
+    for i in 0..b.lamp_at.len() { p[i] = b.lamp_at[i] }
+    b
+}
+
+/// The head by itself, grinning, for the photograph.
+pub fn Brink.pose_head(b: Brink, mut w: bxr.World, p: Placed) {
+    let full = math.Vec3.splat(p.size)
+    for e in [b.skull, b.eyes, b.cap[0], b.cap[1], b.cap[2]] { w.set_shown(e, true); w.set_pos(e, p.at.pos); w.set_rot(e, p.at.rot); w.set_scale(e, full); w.set_param(e, 0.0) }
+    w.set_shown(b.jaw, true)
+    w.set_pos(b.jaw, p.of(v3(0.0, 0.052, 0.0)))
+    w.set_rot(b.jaw, p.at.rot.mul(math.Quat.from_rotation_x(-0.55)))
+    w.set_scale(b.jaw, full)
+    w.set_param(b.jaw, 0.0)
+}
+
+pub fn Brink.again(mut b: Brink) { b.heard = 0; b.flash = 0.0; b.music.on = false }
+priv fn Brink.once(mut b: Brink, k: u32) -> bool { let bit = 1u32 << k; if (b.heard & bit) != 0 { return false }; b.heard |= bit; true }
+
+/// How well the lantern burns: it goes out on the way up and comes back with the cathedral.
+pub fn lantern_left(at: f32) -> f32 {
+    if at < LIFT + 3.0 || at > DROP + 12.0 { return 1.0 }
+    if at > DROP { return ramp(DROP + 4.0, DROP + 12.0, at) }
+    let dying = 1.0 - ramp(LIFT + 3.0, LIFT + 9.0, at)
+    // A struggle, slow enough not to be a strobe.
+    dying * (0.72 + 0.28 * std.f32.sin(at * 9.0))
+}
+
+/// Says whether the photograph is to be taken, this very frame.
+pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool) -> bool {
+    b.flash = larger(b.flash - n.dt * 2.6, 0.0)
+    b.bits.step(mut w, n.dt)
+    b.room.show(mut w, on)
+    let t = n.stay[2]
+    let up = on && t > 0.4
+    w.show_first(b.lamps, if on { b.lamp_at.len() } else { 0 })
+    for e in b.chest { w.set_shown(e, up) }
+    for e in [b.lid, b.crank, b.chain] { w.set_shown(e, up) }
+    let out = up && !n.gentle && t > SCARE
+    let waved = up && t > LID
+    for e in [b.skull, b.jaw, b.eyes, b.spring] { w.set_shown(e, out) }
+    for e in b.cap { w.set_shown(e, out) }
+    w.set_shown(b.flag, waved)
+    w.set_shown(b.beam, up && t > LIGHT_UP)
+    if !on { b.music.on = false; return false }
+    let q = w.params(b.lamps)
+    // The red lamps go out behind one another as you pass them.
+    let level = ramp(LIFT + 16.0, LIFT + 11.0, n.at)
+    for i in 0..b.lamp_at.len() { q[i] = ramp(3.0, 0.5, n.at - (LIFT + 1.6 + i.to_f32() * 2.3)) * 1.1 - 1.0 }
+    b.room.level = level * 0.95 + 0.05 + 1.0 * b.flash
+    b.clank += n.speed * n.dt
+    if b.clank > 0.62 && n.at < BRINK { b.clank = 0.0; w.sound(snd.chain, n.car.point(v3(0.0, 0.0, -0.8)), 0.9, 0.85) }
+    if !up { return false }
+
+    // The box comes down on its chain, plays, and is drawn up again at the end.
+    let down = 1.0 - (1.0 - ramp(0.4, 1.7, t)) - ramp(SCARE + 1.7, SCARE + 2.5, t)
+    let shake = if t > SILENT + 0.7 && t < LID { 0.012 * std.f32.sin(t * 61.0) * ramp(SILENT + 0.7, LID, t) } else { 0.0 }
+    let own = v3(shake, 1.06 + (1.0 - down) * 2.3, -1.72)
+    let at = n.car.point(own)
+    let turn = n.car.rot.mul(math.Quat.from_rotation_y(0.05 * std.f32.sin(t * 1.4)))
+    let lit = larger(ramp(LIGHT_UP, LIGHT_UP + 0.25, t) * 0.95, b.flash)
+    for e in b.chest { w.set_pos(e, at); w.set_rot(e, turn); w.set_param(e, lit - 1.0) }
+    let burst = clamp01((t - SCARE) / 0.10)
+    let crack = 0.16 * ramp(LID - 0.05, LID, t) * (1.0 - burst)
+    w.set_pos(b.lid, at.add(turn.mul_vec3(v3(0.0, 0.205, -0.21))))
+    // It opens away from you, or it would be in the way of what comes out.
+    let swing = if t > SCARE { 1.9 + 0.25 * std.f32.exp(-(t - SCARE) * 3.0) * std.f32.sin((t - SCARE) * 24.0) } else { crack + shake * 3.0 }
+    w.set_rot(b.lid, turn.mul(math.Quat.from_rotation_x(-swing)))
+    w.set_param(b.lid, lit - 1.0)
+    w.set_pos(b.crank, at.add(turn.mul_vec3(v3(0.215, -0.02, 0.0))))
+    w.set_rot(b.crank, turn.mul(math.Quat.from_rotation_x(-b.music.beat * 2.1)))
+    w.set_param(b.crank, lit - 1.0)
+    w.set_pos(b.chain, at.add(v3(0.0, 0.2, 0.0)))
+    w.set_scale(b.chain, v3(1.0, 2.4, 1.0))
+    w.set_param(b.chain, lit * 0.5 - 1.0)
+    // The chain goes up behind the lid.
+    w.set_pos(b.chain, at.add(turn.mul_vec3(v3(0.0, 0.18, -0.22))))
+    let top = at.add(v3(0.0, 2.0, 0.0)).add(turn.mul_vec3(v3(0.0, 0.0, 0.55)))
+    w.set_pos(b.beam, top)
+    w.set_rot(b.beam, math.Quat.from_rotation_arc(math.Vec3.Y, at.sub(top).normalize_or_zero()))
+    w.set_scale(b.beam, v3(0.06, 2.4, 0.95))
+    w.set_color(b.beam, bxr.rgba(lit, lit, lit, 1.0))
+    if t > LIGHT_UP && b.once(0) { w.sound(snd.lever, top, 0.8, 1.3) }
+
+    // The end of the waltz, slower and slower, without its last note.
+    if t > TURNS && t < SILENT && !b.music.on && b.once(1) { b.music.start(35.99) }
+    if b.music.on {
+        let s = b.music.step(n.dt * between(2.7, 1.55, ramp(TURNS, SILENT, t)))
+        if b.music.beat > 44.9 || b.music.beat < 30.0 { b.music.on = false } else if s.tune != 0 { w.sound(snd.box, at, 0.95, pitch(s.tune + 12, 84)) }
+    }
+    if t > LID && b.once(2) {
+        // A lid that creeps open, and then only a flag.
+        w.sound(snd.creak, at, 0.9, 1.5)
+        w.sound(snd.pop, at, 0.7, 1.4)
+    }
+    let peek = ramp(LID, LID + 0.22, t)
+    let nod = 0.16 * std.f32.sin((t - LID) * 9.0) * std.f32.exp(-(t - LID) * 1.2)
+    w.set_pos(b.flag, at.add(turn.mul_vec3(v3(-0.06, -0.24 + 0.42 * peek, 0.12))))
+    w.set_rot(b.flag, turn.mul(math.Quat.from_rotation_x(0.35)).mul(math.Quat.from_rotation_z(nod - 0.1)))
+    w.set_param(b.flag, lit - 1.0)
+
+    if t > SCARE && b.once(3) {
+        if n.gentle {
+            w.sound(snd.honk, at, 1.0, 1.0)
+            w.sound(snd.pop, at, 1.0, 0.9)
+            for k in 0..5u64 {
+                let c = [math.Vec4.new(1.0, 0.25, 0.2, 1.0), math.Vec4.new(1.0, 0.8, 0.25, 1.0), math.Vec4.new(0.35, 0.9, 0.55, 1.0), math.Vec4.new(0.5, 0.6, 1.0, 1.0), math.Vec4.new(1.0, 0.95, 0.85, 1.0)][k]
+                b.bits.burst(at.add(v3(0.0, 0.25, 0.0)), n.car.rot.mul_vec3(v3((k.to_f32() - 2.0) * 0.18, 1.0, 0.35)).normalize_or_zero(), 44, bxr.anim.Burst { speed: 3.0, speed_vary: 0.6, spread: 0.5, life: 3.2, size: 1.0, size_end: 0.8, color: c, color_end: c, gravity: 1.6, drag: 1.6 })
+            }
+        } else {
+            // From out of the box and into your face, or nearly: it stops at arm's length.
+            w.sound(snd.sting, n.car.point(v3(0.0, 1.5, -0.9)), 1.0, 1.0)
+            w.sound(snd.boing, at, 0.8, 0.8)
+            for h in 0..2u32 { w.haptic(h, 1.0, 220.0) }
+        }
+    }
+    if out {
+        let since = t - SCARE
+        let leap = 1.0 + 0.22 * std.f32.exp(-since * 4.0) * std.f32.sin(since * 23.0) * (if since > 0.09 { 1.0f32 } else { 0.0 })
+        let there = clamp01(since / 0.09) * leap * ramp(1.75, 1.25, since)
+        let mouth = at.add(turn.mul_vec3(v3(0.0, 0.18, 0.0)))
+        let l = n.car.rot.conjugate().mul_vec3(n.eye.sub(n.car.pos))
+        let goal = n.car.point(v3(l.x * 0.7, l.y - 0.10, l.z - 0.80))
+        let head = mouth.lerp(goal, there)
+        let toward = n.eye.sub(head).normalize_or_zero()
+        let face = bxr.anim.look_rotation(toward, math.Vec3.Y).mul(math.Quat.from_rotation_z(0.22 * std.f32.sin(since * 14.0) * std.f32.exp(-since * 1.4) + 0.12))
+        let size: f32 = 1.75
+        let place = Placed { at: bxr.input.Pose { pos: head.sub(face.mul_vec3(v3(0.0, 0.16, 0.0))), rot: face }, size }
+        for e in [b.skull, b.eyes, b.cap[0], b.cap[1], b.cap[2]] { w.set_pos(e, place.at.pos); w.set_rot(e, face); w.set_scale(e, math.Vec3.splat(size)); w.set_param(e, larger(lit, 0.8) - 1.0) }
+        w.set_param(b.eyes, 1.4)
+        w.set_color(b.eyes, bxr.rgba(1.0, 0.35, 0.05, 1.0))
+        w.set_pos(b.jaw, place.of(v3(0.0, 0.052, 0.0)))
+        w.set_rot(b.jaw, face.mul(math.Quat.from_rotation_x(-0.75 + 0.35 * std.f32.sin(since * 21.0) * ramp(0.4, 0.7, since))))
+        w.set_scale(b.jaw, math.Vec3.splat(size))
+        w.set_param(b.jaw, larger(lit, 0.8) - 1.0)
+        let neck = place.of(v3(0.0, -0.02, 0.05))
+        let d = neck.sub(mouth)
+        w.set_pos(b.spring, mouth)
+        w.set_rot(b.spring, math.Quat.from_rotation_arc(math.Vec3.Y, d.normalize_or_zero()))
+        w.set_scale(b.spring, v3(1.0, larger(d.length(), 0.02), 1.0))
+        w.set_param(b.spring, lit - 1.0)
+    }
+    if t > SCARE + 0.9 && b.once(4) { w.sound(snd.chuckle, at, 1.0, if n.gentle { 1.5 } else { 0.7 }) }
+    // The last note, at last. And over it goes.
+    if t > SCARE + 2.0 && b.once(5) { w.sound(snd.box, n.car.point(v3(0.0, 1.5, -1.0)), 1.0, pitch(86, 84)) }
+    if t > FLASH && b.once(6) {
+        b.flash = if n.gentle { 0.35 } else { 1.0 }
+        w.sound(snd.flash, n.car.point(v3(-0.6, 2.0, -1.5)), 0.9, 1.0)
+        return true
+    }
+    false
+}

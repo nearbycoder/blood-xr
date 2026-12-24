@@ -1,0 +1,346 @@
+/// Building a room out of painted parts, and lighting it once and for all.
+///
+/// A room is put together in its own space, one mesh to a paint. Then every corner of it looks for the
+/// lamps, with shadows, and keeps what it finds in its vertices. What the lantern adds comes on top while
+/// the ride runs, so a lamp costs nothing however many there are, and the dark stays dark until you shine
+/// into it.
+namespace red_line
+
+/// What things are made of. Each is one material, and one mesh in each room that has any of it.
+pub const RED: u64 = 0
+pub const WOOD: u64 = 1
+pub const BRASS: u64 = 2
+pub const PLASTER: u64 = 3
+pub const STONE: u64 = 4
+pub const DARK: u64 = 5
+pub const BONE: u64 = 6
+pub const GREEN: u64 = 7
+pub const GOLD: u64 = 8
+pub const LINEN: u64 = 9
+pub const VIOLET: u64 = 10
+pub const CANDY: u64 = 11
+pub const IRON: u64 = 12
+pub const PAINTS: u64 = 13
+
+pub struct Paints { pub all: Vec<bxr.MaterialId> }
+
+priv fn worn(color: math.Vec3, rough: f32, metal: f32, chips: f32, grime: f32, wet: f32, stripes: f32) -> bxr.Material {
+    bxr.Material { shade: bxr.abi.SHADE_WORN, color, roughness: rough, metallic: metal, params: math.Vec4.new(chips, 0.0, grime, wet), emissive: v3(0.06, 0.0, stripes) }
+}
+
+pub fn Paints.new(mut w: bxr.World) -> Paints {
+    let all: Vec<bxr.MaterialId> = []
+    // In the order of the numbers above.
+    all.push(w.material(worn(v3(0.40, 0.012, 0.020), 0.85, 0.0, 0.0, 0.25, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.17, 0.062, 0.026), 0.55, 0.0, 0.10, 0.35, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.80, 0.42, 0.12), 0.28, 0.9, 0.0, 0.35, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.40, 0.30, 0.24), 0.9, 0.0, 0.0, 0.55, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.21, 0.20, 0.215), 0.75, 0.0, 0.0, 0.6, 0.35, 0.0)))
+    all.push(w.material(worn(v3(0.030, 0.022, 0.030), 0.7, 0.0, 0.05, 0.2, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.86, 0.72, 0.50), 0.55, 0.0, 0.0, 0.42, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.035, 0.14, 0.095), 0.85, 0.0, 0.0, 0.35, 0.0, 0.0)))
+    all.push(w.material(worn(v3(1.0, 0.62, 0.20), 0.38, 0.7, 0.0, 0.20, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.78, 0.72, 0.64), 0.95, 0.0, 0.0, 0.25, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.13, 0.045, 0.20), 0.85, 0.0, 0.0, 0.25, 0.0, 0.0)))
+    all.push(w.material(worn(v3(0.75, 0.10, 0.075), 0.6, 0.0, 0.06, 0.2, 0.0, 0.34)))
+    all.push(w.material(worn(v3(0.10, 0.10, 0.115), 0.35, 0.9, 0.0, 0.3, 0.0, 0.0)))
+    let names = ["red velvet", "wood", "brass", "plaster", "stone", "black", "bone", "green", "gold", "linen", "violet", "stripes", "iron"]
+    for i in 0..PAINTS { w.name_material(all[i], names[i]) }
+    Paints { all }
+}
+
+/// A lamp that is only there while the light is worked out.
+@derive(Copy)
+pub struct Lamp { pub at: math.Vec3, pub light: math.Vec3, pub reach: f32 }
+pub fn lamp(at: math.Vec3, light: math.Vec3, reach: f32) -> Lamp { Lamp { at, light, reach } }
+
+pub const CANDLE: math.Vec3 = math.Vec3 { x: 1.0, y: 0.46, z: 0.13 }
+
+pub struct Set {
+    parts: Vec<bxr.geo.Mesh>
+    pub lamps: Vec<Lamp>
+    /// Light from nowhere, above and below.
+    pub above: math.Vec3
+    pub below: math.Vec3
+    /// Where the room stands in the world.
+    pub frame: bxr.input.Pose
+}
+
+pub fn Set.new(frame: bxr.input.Pose) -> Set {
+    let parts: Vec<bxr.geo.Mesh> = []
+    for _ in 0..PAINTS { parts.push(bxr.geo.Mesh.new()) }
+    Set { parts, lamps: [], above: v3(0.010, 0.010, 0.016), below: v3(0.006, 0.004, 0.004), frame }
+}
+
+pub fn Set.put(mut s: Set, paint: u64, m: bxr.geo.Mesh, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ONE) {
+    s.parts[paint].append(m, math.Transform.from_scale_rotation_translation(size, turn, at))
+}
+
+/// A box by its middle and its size.
+pub fn Set.box(mut s: Set, paint: u64, at: math.Vec3, size: math.Vec3) { s.parts[paint].append(bxr.geo.cuboid(size), math.Transform.from_translation(at)) }
+
+/// A box with edges that catch the light, for what is seen from near.
+pub fn Set.block(mut s: Set, paint: u64, at: math.Vec3, size: math.Vec3, edge: f32) { s.parts[paint].append(bxr.geo.rounded_box(size, edge, 1), math.Transform.from_translation(at)) }
+
+/// A flat sheet from a corner along two sides, cut into cells no longer than `cell` so that light can change
+/// across it. It faces `along` cross `up`.
+pub fn Set.sheet(mut s: Set, paint: u64, corner: math.Vec3, along: math.Vec3, up: math.Vec3, cell: f32) {
+    let nx = std.num.max(std.f32.ceil(along.length() / cell).to_u64(), 1)
+    let ny = std.num.max(std.f32.ceil(up.length() / cell).to_u64(), 1)
+    let n = along.cross(up).normalize_or_zero()
+    let m = bxr.geo.Mesh.new()
+    for j in 0..=ny { for i in 0..=nx {
+        let _ = m.vertex(corner.add(along.scale(i.to_f32() / nx.to_f32())).add(up.scale(j.to_f32() / ny.to_f32())), n, 0.0, 0.0)
+    } }
+    let row = nx.to_u32() + 1
+    for j in 0..ny.to_u32() { for i in 0..nx.to_u32() {
+        let a = j * row + i
+        m.triangle(a, a + 1, a + row + 1)
+        m.triangle(a, a + row + 1, a + row)
+    } }
+    s.parts[paint].append(m)
+}
+
+/// The inside of a box, as a room: floor, walls and ceiling, seen from within. `low` and `high` are opposite
+/// corners. The two ends across the line, at -Z and +Z, have a doorway in them.
+pub fn Set.room(mut s: Set, floor: u64, wall: u64, ceiling: u64, low: math.Vec3, high: math.Vec3, cell: f32) {
+    let d = high.sub(low)
+    let x = v3(d.x, 0.0, 0.0)
+    let y = v3(0.0, d.y, 0.0)
+    let z = v3(0.0, 0.0, d.z)
+    s.sheet(floor, v3(low.x, low.y, high.z), x, z.neg(), cell)
+    s.sheet(ceiling, v3(low.x, high.y, low.z), x, z, cell)
+    s.sheet(wall, v3(low.x, low.y, high.z), z.neg(), y, cell)
+    s.sheet(wall, v3(high.x, low.y, low.z), z, y, cell)
+    s.doorway(wall, low, high, low.z, 1.0, cell)
+    s.doorway(wall, low, high, high.z, -1.0, cell)
+}
+
+/// Half the width of the doors, and their height above the rails.
+pub const DOOR_HALF: f32 = 1.05
+pub const DOOR_HIGH: f32 = 2.45
+
+/// A wall across the line with a hole the size of the doors in it, facing `way` along Z, and a frame round it.
+pub fn Set.doorway(mut s: Set, wall: u64, low: math.Vec3, high: math.Vec3, z: f32, way: f32, cell: f32) {
+    let x: f32 = DOOR_HALF
+    // The rails of a room can lie above its floor.
+    let top: f32 = DOOR_HIGH
+    let up = v3(0.0, high.y - low.y, 0.0)
+    let over = v3(0.0, high.y - top, 0.0)
+    let under = 0.0 - low.y
+    if way > 0.0 {
+        s.sheet(wall, v3(low.x, low.y, z), v3(-x - low.x, 0.0, 0.0), up, cell)
+        s.sheet(wall, v3(x, low.y, z), v3(high.x - x, 0.0, 0.0), up, cell)
+        s.sheet(wall, v3(-x, top, z), v3(2.0 * x, 0.0, 0.0), over, cell)
+        if under > 0.3 { s.sheet(wall, v3(-x, low.y, z), v3(2.0 * x, 0.0, 0.0), v3(0.0, under - 0.1, 0.0), cell) }
+    } else {
+        s.sheet(wall, v3(-x, low.y, z), v3(low.x + x, 0.0, 0.0), up, cell)
+        s.sheet(wall, v3(high.x, low.y, z), v3(x - high.x, 0.0, 0.0), up, cell)
+        s.sheet(wall, v3(x, top, z), v3(-2.0 * x, 0.0, 0.0), over, cell)
+        if under > 0.3 { s.sheet(wall, v3(x, low.y, z), v3(-2.0 * x, 0.0, 0.0), v3(0.0, under - 0.1, 0.0), cell) }
+    }
+    for side in [-1.0f32, 1.0] {
+        s.block(WOOD, v3(side * (x + 0.09), top * 0.5, z), v3(0.18, top, 0.24), 0.03)
+        s.block(GOLD, v3(side * (x + 0.02), top * 0.5, z + way * 0.10), v3(0.03, top, 0.06), 0.01)
+    }
+    s.block(WOOD, v3(0.0, top + 0.12, z), v3(2.0 * x + 0.5, 0.24, 0.28), 0.03)
+    s.block(GOLD, v3(0.0, top + 0.01, z + way * 0.12), v3(2.0 * x, 0.03, 0.06), 0.01)
+}
+
+/// How a passage looks across: a pointed arch, from the left foot over the top to the right one.
+priv const ARCH: u64 = 11
+
+/// A passage that follows the line, seen from inside, with a floor.
+pub fn Set.tunnel(mut s: Set, t: Track, wall: u64, floor: u64, from: f32, to: f32, wide: f32, high: f32, step: f32) {
+    let m = bxr.geo.Mesh.new()
+    let ground = bxr.geo.Mesh.new()
+    let n = std.num.max(((to - from) / step).to_u64(), 1)
+    for i in 0..=n {
+        let f = t.frame(between(from, to, i.to_f32() / n.to_f32()))
+        let turn = s.frame.rot.conjugate().mul(f.rot)
+        for k in 0..ARCH {
+            let u = k.to_f32() / (ARCH - 1).to_f32() * 2.0 - 1.0
+            let a = u.abs()
+            // Straight up to shoulder height, and round from there to a point.
+            let (x, y, nx, ny) = if a > 0.6 { (1.0f32, (1.0 - a) / 0.4 * 0.55, 1.0f32, 0.0f32) } else {
+                let c = a / 0.6
+                (std.f32.sin(c * std.f32.HALF_PI), 0.55 + 0.45 * std.f32.cos(c * std.f32.HALF_PI), c, 1.0 - c)
+            }
+            let side: f32 = if u < 0.0 { -1.0 } else { 1.0 }
+            let _ = m.vertex(to_local(s.frame, f.point(v3(side * x * wide, y * high - 0.08, 0.0))), turn.mul_vec3(v3(-side * nx, -ny, 0.0).normalize_or_zero()), 0.0, 0.0)
+        }
+        for k in 0..5u64 {
+            let _ = ground.vertex(to_local(s.frame, f.point(v3((k.to_f32() / 2.0 - 1.0) * wide, -0.08, 0.0))), math.Vec3.Y, 0.0, 0.0)
+        }
+    }
+    for i in 0..n.to_u32() {
+        for k in 0..ARCH.to_u32() - 1 {
+            let a = i * ARCH.to_u32() + k
+            let b = a + ARCH.to_u32()
+            m.triangle(a, b, b + 1)
+            m.triangle(a, b + 1, a + 1)
+        }
+        for k in 0..4u32 {
+            let a = i * 5 + k
+            let b = a + 5
+            ground.triangle(a, a + 1, b + 1)
+            ground.triangle(a, b + 1, b)
+        }
+    }
+    s.parts[wall].append(m)
+    s.parts[floor].append(ground)
+}
+
+pub fn Set.rails(mut s: Set, t: Track, from: f32, to: f32) {
+    let (iron, wood) = t.rails(from, to, s.frame)
+    s.parts[IRON].append(iron)
+    s.parts[WOOD].append(wood)
+}
+
+pub fn Set.lamp(mut s: Set, at: math.Vec3, light: math.Vec3, reach: f32) { s.lamps.push(Lamp { at, light, reach }) }
+
+priv fn channel(x: f32) -> u32 { (std.f32.sqrt(std.f32.clamp(x, 0.0, 3.9)) * 127.5 + 0.5).to_u32() }
+
+/// What the shader reads: light, then how open the place is, from 0 to 1.
+fn keep_light(mut m: bxr.geo.Mesh, i: u64, light: math.Vec3, open: f32) {
+    let rgb = channel(light.x) | (channel(light.y) << 8) | (channel(light.z) << 16)
+    m.set_uv(i, math.Vec2.new(rgb.to_f32(), std.f32.floor(clamp01(open) * 255.0) * 256.0))
+}
+
+/// Rooms whose light is still being worked out, in the order the line comes to them.
+///
+/// Doing it all at the start would keep people waiting for seconds, so only the station is lit then. The
+/// others are lit a little each frame, long before the carriage gets there.
+pub struct Bakery {
+    jobs: Vec<Bake>
+    next: u64
+    /// Counts rays and casts none, so that a test doesn't wait for light that nobody sees.
+    pub blind: bool = false
+}
+
+priv struct Bake {
+    parts: Vec<bxr.geo.Mesh>
+    ids: Vec<bxr.MeshId>
+    lamps: Vec<Lamp>
+    above: math.Vec3
+    below: math.Vec3
+    shade: bxr.geo.Bvh
+    k: u64
+    i: u64
+}
+
+pub fn Bakery.new() -> Bakery { Bakery { jobs: [], next: 0 } }
+pub fn Bakery.done(b: Bakery) -> bool { b.next >= b.jobs.len() }
+
+/// Casts about `rays` rays for whichever room is next.
+pub fn Bakery.step(mut b: Bakery, mut w: bxr.World, rays: u64) {
+    let left = rays
+    while b.next < b.jobs.len() {
+        let k = b.next
+        left = b.jobs[k].work(mut w, left, b.blind)
+        if left == 0 { return }
+        // What it was made from isn't needed again.
+        b.jobs[k].parts = []
+        b.jobs[k].shade = bxr.geo.Bvh.build(bxr.geo.Mesh.new())
+        b.next += 1
+    }
+}
+
+/// Finishes room `job` now, because somebody is there already.
+pub fn Bakery.hurry(mut b: Bakery, mut w: bxr.World, job: u64) { if job >= b.next { let _ = b.jobs[job].work(mut w, 0xffff_ffff_ffff, b.blind) } }
+
+/// Gives back how many rays are left over, which is none unless the room is done.
+priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64, blind: bool) -> u64 {
+    let left = rays
+    while b.k < b.parts.len() {
+        let k = b.k
+        let n = b.parts[k].vertex_count()
+        let i = b.i
+        while i < n {
+            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade, blind)
+            i += 1
+            if used >= left { b.i = i; return 0 }
+            left -= used
+        }
+        w.update_mesh(b.ids[k], b.parts[k].clone())
+        b.k += 1
+        b.i = 0
+    }
+    left
+}
+
+priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh, blind: bool) -> u64 {
+    let used: u64 = 3
+    let p = m.position(i)
+    let nor = m.normal(i)
+    let from = p.add(nor.scale(0.015))
+    // Corners are darker: a few short looks around.
+    let help = if nor.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let u = help.cross(nor).normalize_or_zero()
+    let v = nor.cross(u)
+    let open: f32 = 1.0
+    for (a, b) in [(0.8f32, 0.0f32), (-0.4, 0.7), (-0.4, -0.7)] {
+        if blind { break }
+        let dir = nor.scale(0.55).add(u.scale(a)).add(v.scale(b))
+        if shade.raycast(math.Ray.new(from, dir), 0.55) is .Some(h) { open -= 0.24 * (1.0 - h.t / 0.55) }
+    }
+    let c = below.lerp(above, nor.y * 0.5 + 0.5)
+    for l in lamps {
+        let d = l.at.sub(p)
+        let sq = d.length_sq()
+        let reach = l.reach * l.reach
+        if sq >= reach { continue }
+        let far = std.f32.sqrt(sq)
+        let dir = d.scale(1.0 / larger(far, 0.001))
+        // A little wraps round, as light does in dusty air.
+        let facing = larger(nor.dot(dir) * 0.88 + 0.12, 0.0)
+        let fall = 1.0 - sq / reach
+        let much = facing * fall * fall / (sq + 0.10)
+        let counts = much * larger(l.light.x, l.light.z)
+        if counts < 0.004 { continue }
+        // What hardly shows isn't worth looking for a shadow in.
+        if counts < 0.022 { c = c.add(l.light.scale(much * 0.6)); continue }
+        used += 1
+        // Lamps have a size, and stand in something: what is nearly there doesn't count.
+        let reaches = if far < 0.3 || blind { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
+        c = c.add(l.light.scale(much * reaches))
+    }
+    keep_light(mut m, i, c, open)
+    used
+}
+
+/// Puts the room in the world, one entity to a paint, and leaves its light to `bakery`.
+pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, mut bakery: Bakery, name: str) -> Room {
+    let whole = bxr.geo.Mesh.new()
+    if !bakery.blind { for m in s.parts { whole.append(m) } }
+    let shade = bxr.geo.Bvh.build(whole)
+    let out: Vec<bxr.Entity> = []
+    let parts: Vec<bxr.geo.Mesh> = []
+    let ids: Vec<bxr.MeshId> = []
+    for k in 0..PAINTS {
+        if s.parts[k].vertex_count() == 0 { continue }
+        parts.push(s.parts[k].clone())
+        let id = w.mesh(s.parts[k].clone())
+        ids.push(id)
+        let e = w.spawn(id, paints.all[k], s.frame.pos)
+        w.set_rot(e, s.frame.rot)
+        w.set_name(e, "$name ${NAMES[k]}")
+        out.push(e)
+    }
+    let job = bakery.jobs.len()
+    bakery.jobs.push(Bake { parts, ids, lamps: s.lamps.clone(), above: s.above, below: s.below, shade, k: 0, i: 0 })
+    Room { parts: out, job }
+}
+
+priv const NAMES: [str; 13] = ["velvet", "wood", "brass", "plaster", "stone", "black", "bone", "green", "gold", "linen", "violet", "stripes", "iron"]
+
+/// Light for something that moves about: from above and in front of it, wherever it is.
+fn stage_light(mut m: bxr.geo.Mesh, open: |math.Vec3, math.Vec3| -> f32) {
+    let key = v3(0.30, 0.72, -0.62)
+    let back = v3(-0.55, 0.35, 0.75)
+    for i in 0..m.vertex_count() {
+        let n = m.normal(i)
+        let c = v3(0.16, 0.15, 0.19).add(v3(1.25, 1.10, 0.92).scale(larger(n.dot(key) * 0.85 + 0.15, 0.0))).add(v3(0.35, 0.10, 0.12).scale(larger(n.dot(back), 0.0)))
+        keep_light(mut m, i, c, open(m.position(i), n))
+    }
+}
