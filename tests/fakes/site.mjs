@@ -44,6 +44,9 @@ const PAGES = {
     <a href="/file.bin" download style="position:absolute;left:800px;top:300px;width:200px;height:60px;background:#def">A download</a>
     <a href="/toy.glb" style="position:absolute;left:50px;top:400px;width:200px;height:60px;background:#def">A model</a>
     <button onclick="alert('hello');document.title='After'" style="position:absolute;left:300px;top:400px;width:200px;height:60px">Say hello</button>`),
+  // As GitHub has it: the link is to a page about the file.
+  '/code': page('Code', '<a href="/code/blob/toy.glb" style="position:absolute;left:50px;top:400px;width:200px;height:60px;background:#def">toy.glb</a>'),
+  '/code/blob/toy.glb': page('toy.glb', 'A file of 1 KB'),
   '/long': page('Long', '<div style="height:6000px;background:linear-gradient(#fff,#06c)">The top</div><script>addEventListener("scroll",()=>{document.title="At "+Math.round(scrollY)})</script>'),
   // How search pages show pictures: in a frame, fitted into a wider box, and under a link that takes the pointer.
   '/results': page('Results', `<iframe src="/opened" style="position:absolute;left:100px;top:40px;width:600px;height:320px;border:10px solid #ccc"></iframe>
@@ -83,7 +86,7 @@ export async function startSite(extra = {}) {
   const asked = [];
   // As heavy as a photo: small files are taken for empty tiles.
   const shelf = Object.fromEntries([1, 2, 3, 4, 5, 6].flatMap((n) => [[`/copy-${n}.png`, Buffer.concat([pear(120 + n), Buffer.alloc(4000)])], [`/full-${n}.png`, pear(600 + n)]]));
-  const files = { ...shelf, '/toy.glb': toy(), '/sign.png': pear(30), '/small.png': pear(120), '/large.png': pear(900), '/orders.png': pear(300), '/file.bin': Buffer.alloc(100_000, 1) };
+  const files = { ...shelf, '/toy.glb': toy(), '/code/raw/toy.glb': toy(), '/sign.png': pear(30), '/small.png': pear(120), '/large.png': pear(900), '/orders.png': pear(300), '/file.bin': Buffer.alloc(100_000, 1) };
   const server = createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname;
     asked.push(path);

@@ -225,9 +225,9 @@ test('squeezing a picture pulls it out, and letting go stands it in the world', 
   assert.equal(await page.evaluate(async () => (await app.live.screenshot(256)).image.length > 0), true);
 });
 
-test('a model that a page links to comes as it is, in its own colours', { skip }, async () => {
+for (const [from, how] of [['/', 'links to'], ['/code', 'has a page about']]) test(`a model that a page ${how} comes as it is, in its own colours`, { skip }, async () => {
   const run = (request) => page.evaluate((r) => app.live.command(r).then((x) => x.reply), request);
-  await go('/');
+  await go(from);
   await aim(150, 430);
   await until(() => page.evaluate(() => app.live.browse.under?.kind === 'model'), 'the model is under it');
   await page.evaluate(async () => {
@@ -242,6 +242,7 @@ test('a model that a page links to comes as it is, in its own colours', { skip }
   await w.shot(join(import.meta.dirname, '../../dist/shots/browser-model.png'));
   assert.ok((await run({ op: 'undo' })).ok);
   assert.equal((await things('model')).length, 0);
+  await go('/');
   await aim(100, 100);
 });
 
