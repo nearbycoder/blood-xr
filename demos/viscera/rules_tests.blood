@@ -114,6 +114,165 @@ test "it gets harder smoothly, and every wave fits" (seed: u64) {
     assert late > early && bad > 4 && early >= 8
 }
 
+/// Runs a round for `seconds` with nobody cutting, and returns what it threw.
+fn thrown_in(mut r: Round, seconds: f32) -> Vec<Throw> {
+    let all: Vec<Throw> = []
+    let n = (seconds / 0.0125).to_u64()
+    for _ in 0..n {
+        r.step(0.0125, 0.0125)
+        while r.next() is .Some(t) { all.push(t) }
+    }
+    all
+}
+
+test "what is thrown as a row is a row: highest at the same moment, and next to each other" (seed: u64) {
+    let l = Field.around(1.6)
+    for f in [Figure.Pair, Figure.Row, Figure.Column, Figure.Ring] {
+        let r = Round.new(.Calm, seed)
+        let n: u64 = match f { .Pair => 2, .Column => 3, .Ring => 5, _ => 4 }
+        r.fly(f, n, false, 0.5)
+        assert r.queued == n
+        for i in 0..n {
+            let a = r.queue[i]
+            let up = l.throw(a).vel.y / GRAVITY + a.after
+            assert a.after >= 0.0 && (up - 0.846).abs() < 0.03
+            for j in 0..i {
+                let b = r.queue[j]
+                let x = (a.to - b.to) * l.wide
+                let y = (a.high - b.high) * (l.over - l.under)
+                assert std.f32.hypot(x, y) > 0.12
+            }
+        }
+    }
+}
+
+test "every figure is seen in the first two minutes, and none of them overfills the queue" (seed: u64) {
+    let r = Round.new(.Timed, seed)
+    r.left = 1000.0
+    let seen: [bool; 10] = [false; 10]
+    for _ in 0..9600u64 {
+        r.step(0.0125, 0.0125)
+        while r.next().is_some() {}
+        assert r.queued <= QUEUE
+        seen[r.figure.place().to_u64()] = true
+    }
+    for i in 0..10u64 { assert seen[i] }
+}
+
+test "cuts in a row count more and more against the clock, and one mistake ends that" {
+    let r = Round.new(.Timed, 1)
+    let was: u32 = 0
+    for i in 0..45u32 {
+        let t = r.times()
+        assert t >= was && t <= 5
+        was = t
+        let had = r.score
+        let g = r.slice(HEART, (i % 2).to_u64(), 0.4)
+        assert g.points == trait_of(HEART).points * r.times() && r.score == had + g.points
+    }
+    assert was == 5 && r.most == 45
+    let _ = r.drop(HEART)
+    assert r.times() == 1 && r.lost == 0
+    for _ in 0..20u64 { let _ = r.slice(HEART, 0, 0.4) }
+    assert r.times() == 3
+    let _ = r.slice(MINE, 0, 0.0)
+    assert r.times() == 1 && !r.over
+    // In the others a cut is worth what it is worth.
+    let c = Round.new(.Classic, 1)
+    for _ in 0..45u64 { let _ = c.slice(HEART, 0, 0.4) }
+    assert c.times() == 1
+}
+
+test "to order, only what is called may be cut, and only that may not be missed" {
+    let r = Round.new(.Orders, 3)
+    let other = if r.want == HEART { LIVER } else { HEART }
+    assert !r.drop(other) && r.lost == 0
+    let g = r.slice(other, 0, 0.3)
+    assert g.wrong && g.points == 0 && r.lost == 1 && r.score == 0
+    let good = r.slice(r.want, 0, 0.3)
+    assert !good.wrong && good.points == trait_of(r.want).points * 2
+    assert r.drop(r.want) && r.lost == 2 && !r.over
+    let _ = r.slice(other, 1, 0.3)
+    assert r.over
+}
+
+test "every order can be filled, and is called before it comes" (seed: u64) {
+    let r = Round.new(.Orders, seed)
+    let want = r.want
+    let since: f32 = 0.0
+    let calls: u32 = 0
+    let good: u32 = 0
+    let other: u32 = 0
+    for _ in 0..12000u64 {
+        r.step(0.0125, 0.0125)
+        since += 0.0125
+        if r.want != want {
+            assert good > 0
+            want = r.want
+            since = 0.0
+            calls += 1
+            good = 0
+        }
+        while r.next() is .Some(t) {
+            assert plain(t.kind)
+            if t.kind == r.want {
+                // Long enough to have read it.
+                if good == 0 { assert since > 1.2 }
+                good += 1
+            } else { other += 1 }
+        }
+    }
+    assert calls >= 5 && other > 20
+}
+
+test "a giant ends an act, costs nobody anything, and has the air to itself" (seed: u64) {
+    let r = Round.new(.Classic, seed)
+    let giants: u32 = 0
+    for _ in 0..8000u64 {
+        r.step(0.0125, 0.0125)
+        while r.next() is .Some(t) {
+            if t.big { giants += 1 } else { assert !r.hacking() }
+        }
+    }
+    assert giants >= 3 && r.act == giants + if r.hacking() { 0 } else { 1 }
+    assert r.lost == 0 && r.score == 0 && !r.over
+}
+
+test "every hit on a giant is worth something, and bringing it down much more" {
+    let worth: [u32; 3] = [0; 3]
+    for k in 0..3u64 {
+        let r = Round.new(.Classic, 5)
+        r.summon()
+        r.step(0.01, 0.01)
+        assert r.hacking()
+        for _ in 0..[0u32, 5, HACKS][k] { assert r.hack() > 0 }
+        let bonus = r.giant_gone()
+        assert !r.hacking() && r.act == 2 && r.giant_gone() == 0
+        worth[k] = r.score
+        if k == 0 { assert bonus == 0 }
+    }
+    assert worth[0] == 0 && worth[1] > 25 && worth[2] > worth[1] * 3
+}
+
+test "more points never make a lower rank, and it says how far it is to the next" {
+    for m in MODES {
+        let (name, more) = rank(m, 0)
+        assert name == "Sweeper" && more > 0
+        let was = more
+        let ranks: u32 = 1
+        for s in 1..20000u32 {
+            let (now, left) = rank(m, s)
+            if now != name {
+                assert was == 1
+                name = now
+                ranks += 1
+            } else { assert left + 1 == was || (left == 0 && was == 0) }
+            was = left
+        }
+        assert ranks == 6 && was == 0
+    }
+}
+
 // ── Cutting ────────────────────────────────────────────────────────────────────────────────────
 
 test "a plane survives being packed, and its other side is exactly the other half" (seed: u64) {
@@ -167,6 +326,60 @@ test "a graze still takes a slice off" {
     let (g, i) = thrown(BRAIN)
     let (a, b, off) = g.part(i, v3(0.0, 1.6, -1.0), math.Vec3.Y, v3(4.0, 0.0, 0.0))
     assert off > 1.0 && g.all[a].one.d.abs() < 0.5 && g.all[b].one.d.abs() < 0.5
+}
+
+test "a giant comes up, hangs in reach for as long as it lasts, and swings from a hit" {
+    for eye in [1.15f32, 1.6, 1.85] {
+        let l = Field.around(eye)
+        let g = Flock.new()
+        let i = g.throw(l, Throw { kind: LIVER, big: true })
+        let time: f32 = 0.0
+        let fate: Fate = .Flies
+        while fate == .Flies && time < 9.0 {
+            fate = g.step(i, l, 0.0, 0.0125)
+            time += 0.0125
+            let p = g.all[i]
+            if time > 1.2 {
+                assert (p.pos.y - (eye - 0.12)).abs() < 0.45 && p.pos.x.abs() < 0.45
+                // A blade gets to it, and it stays out of the face.
+                assert -p.pos.z - p.size > 0.70 && -p.pos.z - p.size < 1.16
+            }
+            if time > 2.0 && time < 2.02 { g.all[i].vel = v3(1.2, 0.0, 0.0) }
+        }
+        assert fate == .Spent && (time - GIANT_LASTS).abs() < 0.05
+    }
+}
+
+test "a giant loses two slabs and no more, and bursts into lumps that are all there" {
+    let l = Field.around(1.6)
+    let g = Flock.new()
+    let i = g.throw(l, Throw { kind: HEART, big: true })
+    let p = g.all[i]
+    let a = g.carve(i, p.pos.add(v3(0.0, 0.1, 0.0)), math.Vec3.Y, v3(4.0, 0.0, 0.0))
+    let b = g.carve(i, p.pos.sub(v3(0.1, 0.0, 0.0)), math.Vec3.X, v3(0.0, -4.0, 0.0))
+    let c = g.carve(i, p.pos, math.Vec3.Y, v3(4.0, 0.0, 0.0))
+    assert a.is_some() && b.is_some() && c.is_none() && a != b
+    assert g.all[i].used && g.all[i].cuts == 0 && g.all[i].big > 0.0
+    // What is over the cut flies up and what is beside it flies aside.
+    assert g.all[a ?? 0].vel.y > 0.5 && g.all[b ?? 0].vel.x < -0.5
+    g.shatter(i, 9)
+    let lumps: u32 = 0
+    for k in 0..PIECES {
+        assert !(g.all[k].used && g.all[k].big > 0.0)
+        if g.all[k].used { lumps += 1 }
+    }
+    assert lumps == 11
+}
+
+test "a harder swing throws halves further, and never into the face" {
+    let was: f32 = 0.0
+    for fast in [1.5f32, 4.0, 9.0] {
+        let (g, i) = thrown(HEART)
+        let (a, b, _) = g.part(i, v3(0.0, 1.3, -1.0), math.Vec3.Y, v3(0.6, 0.0, 0.8).scale(fast))
+        let far = g.all[a].vel.distance(g.all[b].vel)
+        assert far > was && g.all[a].vel.z <= 0.2 && g.all[b].vel.z <= 0.2
+        was = far
+    }
 }
 
 test "a throw turns round where it was meant to, in reach, and comes back down" (seed: u64) {

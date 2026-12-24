@@ -59,6 +59,13 @@ pub struct Game {
     /// Seconds until each blade can hit a giant again, and until it can be heard in the air again.
     rests: [f32; 2]
     air: [f32; 2]
+    /// Seconds for which the blades go on playing by themselves, and whether they have in this round.
+    shows: f32
+    shown: bool
+    /// The swing each is in then: how far through it, where to and which way.
+    shows_at: [f32; 2]
+    shows_to: [math.Vec3; 2]
+    shows_way: [math.Vec3; 2]
     wakes: [Wake; 2]
     wake_owed: f32
     last_cut: [math.Vec3; 2]
@@ -238,7 +245,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     ]
     Game {
         stage: .Menu, round: Round.new(.Classic, 1), best: [0; 4], total: 0, before: 0, counted: true, set: Settings {}, paused: false, count: 0.0, wish: .None, rounds: 0, ending: 0.0, pace: 1.0, held: 0.0, strain: 0.0
-        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
+        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
         keys: 0, buttons: 0, mode: 99, blend: 0, home: here, eye: 1.6, placed: false, frames: 0, time: 0.0
         field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), gore, looks, place, crowd, menu, idle: 0.4
         steels, wields: 0, knives, handles, guards, streaks, glows, flashes: [Flash {}; 4], next_flash: 0
@@ -253,6 +260,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
+    if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); do_order(mut g, mut w, order) } }
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
     settle(mut g, mut w, f, dt)
@@ -527,6 +535,7 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
 
 /// Keeps this round's score if it is the best. Says whether it was.
 priv fn keep_best(mut g: Game, mut w: bxr.World) -> bool {
+    if g.shown { return false }
     if !g.counted {
         g.counted = true
         g.before = g.total
@@ -627,6 +636,8 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
     g.round = Round.new(mode, g.rounds * 7919 + (g.time * 1000.0).to_u64())
     g.round.together = steel_of(g.set.steel).together
     g.counted = false
+    g.shows = 0.0
+    g.shown = false
     g.told_act = 1
     g.told_want = NOTHING
     g.told_times = 1
@@ -784,7 +795,9 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let (half, tall) = page_half(f)
         let size = g.menu.extent()
         let far = larger(larger(size.x * 0.55 / half, size.y * 0.56 / tall), 1.0)
-        let ahead = f.head.pos.add(f.head.forward().scale(far))
+        // As low as fits, so that the sign over it can be read.
+        let drop = smaller(larger(tall * far * 0.94 - size.y * 0.5, 0.0), 0.10)
+        let ahead = f.head.point(v3(0.0, -drop, -far))
         g.menu.place(bxr.input.Pose { pos: ahead, rot: f.head.rot })
         // On a narrow page the sign would run over both sides.
         g.sign_scale = smaller(half * SIGN.z.abs() / 1.35, 1.0)
@@ -804,26 +817,68 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 // ── Blades ─────────────────────────────────────────────────────────────────────────────────────
 
+/// Where a blade that plays by itself points now, in the player's space. Each looks after its own side.
+priv fn show_how(mut g: Game, i: u64, dt: f32) -> math.Vec3 {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    if g.shows_at[i] > 1.0 {
+        let rest = v3(side * 0.34, g.eye - 0.30, -g.field.plane)
+        let found = false
+        for k in 0..PIECES {
+            let p = g.flock.all[k]
+            if !p.used || p.show || p.cuts > 0 || deadly(p.kind) || p.safe > 0.0 || p.age < 0.35 { continue }
+            if p.big == 0.0 && (p.vel.y > 1.2 || (p.pos.x < 0.0) != (i == 0) || (g.round.mode == .Orders && p.kind != g.round.want)) { continue }
+            let clear = true
+            for m in 0..PIECES {
+                let q = g.flock.all[m]
+                if q.used && deadly(q.kind) && q.pos.distance(p.pos) < 0.5 { clear = false }
+            }
+            if !clear { continue }
+            let turn = side * 0.5 + g.gore.rng.range(-0.8, 0.8)
+            g.shows_to[i] = p.pos.add(p.vel.scale(0.07))
+            g.shows_way[i] = v3(std.f32.cos(turn), std.f32.sin(turn), 0.0).scale(if g.gore.rng.unit() < 0.5 { 0.44 } else { -0.44 })
+            g.shows_at[i] = 0.0
+            found = true
+            break
+        }
+        if !found { return rest }
+    }
+    g.shows_at[i] += dt / 0.17
+    g.shows_to[i].add(g.shows_way[i].scale(g.shows_at[i] * 2.0 - 1.0))
+}
+
 /// Moves both blades to this frame's hands. In menus they are put away.
 priv fn move_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     if flat { w.point_at(PAGE_PLANE) }
     let out = g.stage == .Playing && !g.menu.up()
     let long = steel_of(g.set.steel).long
+    g.shows = larger(g.shows - dt, 0.0)
+    let alone = out && g.shows > 0.0
     for i in 0..2u64 {
         let s = g.tracker.hands[i]
-        if !out || !actors[i].active || w.rig != f.rig {
+        if !out || !(actors[i].active || alone) || w.rig != f.rig {
             g.blades[i].live = false
             continue
         }
         let b = g.blades[i]
-        if flat {
-            let dir = sight(f, actors, i)
+        if alone && !flat {
+            let to = show_how(mut g, i, dt)
+            b.reach = 0.85
+            b.hilt = v3(if i == 0 { -0.22 } else { 0.22 }, g.eye - 0.40, -0.34)
+            b.rot = along(to.sub(b.hilt).normalize_or_zero(), math.Quat.IDENTITY)
+            b.tip = b.hilt.add(b.rot.mul_vec3(v3(0.0, 0.0, -long)))
+            b.swing_to(Edge { from: b.hilt, to: b.tip }, dt)
+            b.handle = true
+        } else if flat {
+            let dir = if alone {
+                let d = at_home(g, show_how(mut g, i, dt)).sub(f.head.pos)
+                d.scale(1.0 / larger(d.dot(f.head.forward()), 0.1))
+            } else { sight(f, actors, i) }
             let edge = Edge { from: g.home.relative(at(f.head.pos.add(dir.scale(PAGE_NEAR)))).pos, to: g.home.relative(at(f.head.pos.add(dir.scale(PAGE_FAR)))).pos }
             b.reach = (PAGE_PLANE - PAGE_NEAR) / (PAGE_FAR - PAGE_NEAR)
             // The host reports no speed when the cursor or a finger landed somewhere new. That is not a
             // swing, whatever the distance.
-            if f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.05 { b.live = false }
+            if !alone && f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.05 { b.live = false }
             b.tip = edge.at(b.reach)
             // Held from below, off the page, as somebody standing here would.
             let side: f32 = if i == 0 { -1.0 } else { 1.0 }
@@ -914,11 +969,13 @@ fn hack(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math
     let points = g.round.hack()
     if points == 0 { return }
     let hits = g.round.hacks
+    // Whoever hits it has read that.
+    if g.news_low { g.news_age = larger(g.news_age, NEWS - 0.2) }
     let p = g.flock.all[k]
     let way = motion.normalize_or_zero()
     let hard = unit(motion.length() / 7.0)
     g.flock.all[k].hurt = 1.0
-    g.flock.all[k].vel = p.vel.add(way.scale(0.35 + 0.45 * hard))
+    g.flock.all[k].vel = p.vel.add(way.mul(v3(1.0, 0.5, 0.6)).scale(0.35 + 0.45 * hard))
     g.flock.all[k].spin = p.spin.scale(0.5).add(at.sub(p.pos).normalize_or_zero().cross(way).scale(2.4 + 2.0 * hard))
     if hits == 4 || hits == 8 { let _ = g.flock.carve(k, at, n, motion) }
     let turn = g.home.rot
@@ -1423,9 +1480,9 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let call = playing && r.mode == .Orders
     w.set_shown(g.called, call)
     if call {
-        w.set_pos(g.called, g.sign.point(v3(-0.78 * g.sign_scale, 0.0, 0.16)))
+        w.set_pos(g.called, g.sign.point(v3(-0.72 * g.sign_scale, 0.0, 0.16)))
         w.set_rot(g.called, g.sign.rot.mul(math.Quat.from_rotation_y(std.f32.sin(g.time * 0.9) * 0.6)))
-        w.set_scale(g.called, math.Vec3.splat(0.21 * g.sign_scale))
+        w.set_scale(g.called, math.Vec3.splat(0.24 * g.sign_scale))
     }
     if g.news_age <= NEWS {
         g.news_age += dt
@@ -1434,9 +1491,9 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         if on {
             let flat = f.mode == bxr.abi.MODE_FLAT
             // Above what flies, and behind it.
-            let at = if flat { f.head.point(v3(0.0, if g.news_low { -0.75 } else { 0.62 }, -2.4)) } else { at_home(g, v3(0.0, g.eye + if g.news_low { -1.0 } else { 0.17 }, -2.1)) }
+            let at = if flat { f.head.point(v3(0.0, 0.66, -2.4)) } else { at_home(g, v3(0.0, g.eye + if g.news_low { -1.0 } else { 0.17 }, -2.1)) }
             let land = 1.0 + 0.5 * std.f32.exp(-g.news_age * 14.0)
-            let size = 0.19 * land * (1.0 - ramp(NEWS - 0.25, NEWS, g.news_age)) * if flat { smaller(g.sign_scale * 1.2, 1.0) } else { 1.0 }
+            let size = 0.19 * land * (1.0 - ramp(NEWS - 0.2, NEWS, g.news_age)) * if flat { smaller(g.sign_scale * 1.2, 1.0) } else { 1.0 }
             g.news.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }, size / 0.1)
         }
     }
