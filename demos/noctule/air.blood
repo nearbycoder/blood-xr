@@ -1,0 +1,238 @@
+/// What floats: clouds in moonlight, mist between the mountains, smoke from the chimneys and the train, and now and then
+/// a star that falls. All but the star are pictures out of air.webp that turn to whoever looks.
+namespace noctule
+
+/// Clouds: the first lot far off behind the mountains, the second low enough to fly up to.
+const HEAPS: [u64; 2] = [14, 9]
+const MISTS: u64 = 24
+/// Puffs over each chimney, and behind the train.
+const PUFFS: u64 = 5
+const STEAM: u64 = 16
+
+pub struct Air {
+    heaps: [bxr.Batch; 2]
+    mist: bxr.Batch
+    smoke: bxr.Batch
+    /// Where each cloud and bank was put, and how wide it is.
+    heap_at: [Vec<math.Vec4>; 2]
+    mist_at: Vec<math.Vec4>
+    star: bxr.Entity
+    star_from: math.Vec3
+    star_way: math.Vec3
+    /// Seconds since a star began to fall, and until the next one.
+    star_age: f32
+    star_due: f32
+    seed: bxr.anim.Rng
+    turn: u64
+}
+
+/// A part of the picture, one metre wide and `tall` high about its middle, with its empty corners cut off. `at` is its
+/// middle in the picture and `half` half its size there.
+priv fn sprite(at: math.Vec2, half: math.Vec2, tall: f32, cut: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let c = 1.0 - cut
+    for p in [math.Vec2.new(-c, -1.0), math.Vec2.new(c, -1.0), math.Vec2.new(1.0, -c), math.Vec2.new(1.0, c), math.Vec2.new(c, 1.0), math.Vec2.new(-c, 1.0), math.Vec2.new(-1.0, c), math.Vec2.new(-1.0, -c)] {
+        let _ = m.vertex(v3(p.x * 0.5, p.y * 0.5 * tall, 0.0), math.Vec3.Z, at.x + p.x * half.x, at.y - p.y * half.y)
+    }
+    for i in 1..7u32 { m.triangle(0, i, i + 1) }
+    m
+}
+
+/// A streak along +X, one metre long, bright at its head.
+priv fn streak_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let _ = m.vertex(v3(-1.0, 0.0, 0.0), painted(math.Vec3.Z, math.Vec3.X, 0.0), 0.5, 0.5)
+    let _ = m.vertex(v3(-0.06, -0.012, 0.0), painted(math.Vec3.Z, math.Vec3.X, 0.0), 0.5, 0.5)
+    let _ = m.vertex(v3(0.0, 0.0, 0.0), painted(math.Vec3.Z, math.Vec3.X, 1.0), 0.5, 0.5)
+    let _ = m.vertex(v3(-0.06, 0.012, 0.0), painted(math.Vec3.Z, math.Vec3.X, 0.0), 0.5, 0.5)
+    let _ = m.vertex(v3(0.012, 0.0, 0.0), painted(math.Vec3.Z, math.Vec3.X, 0.0), 0.5, 0.5)
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    m.triangle(1, 4, 2)
+    m.triangle(2, 4, 3)
+    m
+}
+
+pub fn Air.new(mut w: bxr.World, p: Plan) -> Air {
+    let look = bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, texture: w.load_texture("../../demos/noctule/air.webp")
+        flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
+    }
+    // In layers, far ones first, because each layer goes out in one piece.
+    let high = w.material(look)
+    let between = w.material(bxr.Material { layer: 1, ..look })
+    let low = w.material(bxr.Material { layer: 2, ..look })
+    let near = w.material(bxr.Material { layer: 3, ..look })
+    let a = w.mesh(sprite(math.Vec2.new(0.255, 0.225), math.Vec2.new(0.235, 0.20), 0.85, 0.5))
+    let b = w.mesh(sprite(math.Vec2.new(0.745, 0.26), math.Vec2.new(0.235, 0.12), 0.51, 0.4))
+    let bank = w.mesh(sprite(math.Vec2.new(0.5, 0.665), math.Vec2.new(0.47, 0.08), 0.17, 0.12))
+    let r = bxr.anim.Rng.new(404)
+    let heap_at: [Vec<math.Vec4>; 2] = [[], []]
+    for h in 0..2u64 {
+        for i in 0..HEAPS[h] {
+            let (sn, cs) = std.f32.sin_cos((i.to_f32() + r.range(-0.3, 0.3)) * 2.39996)
+            if h == 0 {
+                let out = r.range(560.0, 760.0)
+                heap_at[h].push(math.Vec4.new(sn * out, r.range(215.0, 400.0), cs * out, r.range(190.0, 380.0)))
+            } else {
+                let out = r.range(110.0, 310.0)
+                heap_at[h].push(math.Vec4.new(sn * out, r.range(118.0, 158.0), cs * out, r.range(62.0, 105.0)))
+            }
+        }
+    }
+    let mist_at: Vec<math.Vec4> = []
+    for i in 0..MISTS {
+        let turn = (i.to_f32() + r.range(-0.2, 0.2)) * 2.39996
+        let (sn, cs) = std.f32.sin_cos(turn)
+        // Three rings of them, one behind another.
+        let out = [345.0f32, 455.0, 590.0][i % 3] + r.range(-25.0, 25.0)
+        let wide = [250.0f32, 340.0, 460.0][i % 3] * r.range(0.8, 1.25)
+        mist_at.push(math.Vec4.new(sn * out, alp(p.land, sn * out, cs * out) * 0.8 + wide * 0.06, cs * out, wide))
+    }
+    let n = p.stacks.len() * PUFFS + STEAM
+    let puff = w.mesh(sprite(math.Vec2.new(0.375, 0.875), math.Vec2.new(0.12, 0.12), 1.0, 0.5))
+    let star = w.spawn(w.mesh(streak_mesh()), soft_light(mut w, 6.0), v3(0.0, -90.0, 0.0))
+    w.set_pickable(star, false)
+    w.set_shown(star, false)
+    Air {
+        heaps: [w.spawn_batch(a, high, HEAPS[0]), w.spawn_batch(b, low, HEAPS[1])], mist: w.spawn_batch(bank, between, MISTS)
+        smoke: w.spawn_batch(puff, near, n)
+        heap_at, mist_at, star, star_from: math.Vec3.Y, star_way: math.Vec3.X, star_age: 9.0, star_due: 14.0, seed: r, turn: 0
+    }
+}
+
+/// Upright, and facing back along `d`.
+priv fn facing_back(d: math.Vec3) -> math.Quat {
+    let flat = std.f32.hypot(d.x, d.z)
+    math.Quat.from_rotation_y(std.f32.atan2(-d.x, -d.z)).mul(math.Quat.from_rotation_x(std.f32.atan2(d.y, flat)))
+}
+
+/// How bright a cloud `d` away is, brightest round the moon, and rosy when the night is over.
+priv fn cloud_light(d: math.Vec3, far: f32, much: f32, up: f32) -> u32 {
+    let near = larger(d.dot(MOON) / far, 0.0)
+    let n4 = near * near * near * near
+    let k = 0.42 + 0.25 * near + 0.75 * n4 * n4 * n4
+    let c = v3(k, k, k).lerp(v3(1.6, 0.85, 0.72).scale(0.5 + 0.5 * k), 0.85 * up)
+    bxr.rgba(smaller(c.x, 1.0), smaller(c.y, 1.0), smaller(c.z, 1.0), much)
+}
+
+/// Lets it all drift, seen from `eye`. `train` is where its chimney is.
+pub fn Air.step(mut a: Air, mut w: bxr.World, p: Plan, eye: math.Vec3, yaw: f32, train: math.Vec3, time: f32, dt: f32, dawn: f32) {
+    let up = dawn * dawn
+    for h in 0..2u64 {
+        let here: [math.Vec3; 14] = [math.Vec3.ZERO; 14]
+        let n = HEAPS[h]
+        let (sn, cs) = std.f32.sin_cos(time * if h == 0 { 0.0013f32 } else { 0.0045 })
+        for i in 0..n {
+            let c = a.heap_at[h][i]
+            // The whole sky turns, a little faster up close.
+            here[i] = v3(c.x * cs + c.z * sn, c.y, c.z * cs - c.x * sn)
+        }
+        let at = w.positions(a.heaps[h])
+        for i in 0..n { at[i] = here[i] }
+        let rot = w.rotations(a.heaps[h])
+        for i in 0..n { rot[i] = facing_back(here[i].sub(eye)) }
+        let size = w.scales(a.heaps[h])
+        for i in 0..n {
+            let d = here[i].sub(eye)
+            // Its bright side to the moon.
+            let side = if d.x * MOON.z - d.z * MOON.x > 0.0 { -1.0f32 } else { 1.0 }
+            // Flying into one, it parts, and costs nothing to draw.
+            let wide = if d.length() < 24.0 { 0.0 } else { a.heap_at[h][i].w }
+            size[i] = v3(wide * side, wide, wide)
+        }
+        let tint = w.colors(a.heaps[h])
+        for i in 0..n {
+            let d = here[i].sub(eye)
+            let far = d.length()
+            tint[i] = cloud_light(d, far, 0.92 * std.f32.smoothstep(24.0, 85.0, far), up)
+        }
+    }
+    let at = w.positions(a.mist)
+    for i in 0..MISTS { at[i] = v3(a.mist_at[i].x + 14.0 * std.f32.sin(time * 0.021 + i.to_f32()), a.mist_at[i].y, a.mist_at[i].z) }
+    let rot = w.rotations(a.mist)
+    for i in 0..MISTS { rot[i] = math.Quat.from_rotation_y(std.f32.atan2(eye.x - a.mist_at[i].x, eye.z - a.mist_at[i].z)) }
+    let size = w.scales(a.mist)
+    for i in 0..MISTS { size[i] = v3(a.mist_at[i].w * if i % 2 == 0 { 1.0 } else { -1.0 }, a.mist_at[i].w, 1.0) }
+    let tint = w.colors(a.mist)
+    for i in 0..MISTS {
+        let d = v3(a.mist_at[i].x, a.mist_at[i].y, a.mist_at[i].z).sub(eye)
+        let far = d.length()
+        tint[i] = cloud_light(d, far, 0.75 * std.f32.smoothstep(50.0, 150.0, far), up)
+    }
+    a.fume(mut w, p, eye, train, time)
+    a.fall(mut w, eye, yaw, dt)
+}
+
+/// Smoke, puff by puff. What is far off moves every fourth frame.
+priv fn Air.fume(mut a: Air, mut w: bxr.World, p: Plan, eye: math.Vec3, train: math.Vec3, time: f32) {
+    a.turn += 1
+    let turn = a.turn
+    let stacks: [math.Vec3] = p.stacks
+    let n = stacks.len() * PUFFS
+    let count = a.smoke.len()
+    w.edit_batch(a.smoke, { mut at, mut rot, mut size =>
+        for g in 0..count {
+            let own = std.f32.fract(g.to_f32() * 0.618)
+            if g >= n {
+                let age = std.f32.fract(time * 0.19 + (g - n).to_f32() / STEAM.to_f32())
+                let q = v3(train.x - age * 58.0, train.y + 1.0 + 9.0 * std.f32.sqrt(age) + own, train.z - 5.0 * age)
+                at[g] = q
+                rot[g] = facing_back(q.sub(eye)).mul(math.Quat.from_rotation_z(own * 5.0))
+                size[g] = math.Vec3.splat((1.6 + 9.0 * age) * unit((1.0 - age) * 6.0))
+                continue
+            }
+            let from = stacks[g / PUFFS]
+            let d = from.sub(eye)
+            if d.x * d.x + d.z * d.z > 9000.0 && (g + turn) % 4 != 0 { continue }
+            let age = std.f32.fract(time * 0.052 + (g % PUFFS).to_f32() / PUFFS.to_f32() + (g / PUFFS).to_f32() * 0.371)
+            let y = 25.0 * age * (1.25 - 0.25 * age)
+            let sway = 1.3 * age * std.f32.sin(time * 0.6 + own * 6.0 + y * 0.2)
+            let q = v3(from.x + DRIFT.x * y + sway, from.y + y - 0.2, from.z + DRIFT.z * y)
+            at[g] = q
+            rot[g] = facing_back(q.sub(eye)).mul(math.Quat.from_rotation_z(own * 5.0))
+            size[g] = math.Vec3.splat(0.9 + 8.0 * age)
+        }
+    })
+    let tint = w.colors(a.smoke)
+    for g in 0..count {
+        if (g + turn) % 2 != 0 { continue }
+        if g >= n {
+            let age = std.f32.fract(time * 0.19 + (g - n).to_f32() / STEAM.to_f32())
+            tint[g] = bxr.rgba(0.9, 0.95, 1.0, 0.75 * (1.0 - age) * (1.0 - age))
+            continue
+        }
+        let d = stacks[g / PUFFS].sub(eye)
+        let age = std.f32.fract(time * 0.052 + (g % PUFFS).to_f32() / PUFFS.to_f32() + (g / PUFFS).to_f32() * 0.371)
+        // Whoever hangs in it sees through it.
+        let near = 0.25 + 0.75 * std.f32.smoothstep(8.0, 30.0, d.length())
+        tint[g] = bxr.rgba(0.62, 0.66, 0.78, 0.62 * unit(age * 9.0) * (1.0 - age) * (1.15 - 0.35 * age) * near)
+    }
+}
+
+/// A star falls ahead of whoever looks, for a second.
+pub fn Air.wish(mut a: Air, yaw: f32) {
+    let side = yaw + a.seed.range(-0.6, 0.6)
+    a.star_from = turned(math.Vec3.NEG_Z, side).add(v3(0.0, a.seed.range(0.55, 0.95), 0.0)).normalize_or_zero()
+    let across = a.star_from.cross(math.Vec3.Y).normalize_or_zero().scale(if a.seed.unit() < 0.5 { -1.0 } else { 1.0 })
+    a.star_way = across.add(v3(0.0, a.seed.range(-0.75, -0.35), 0.0)).normalize_or_zero()
+    a.star_age = 0.0
+}
+
+priv fn Air.fall(mut a: Air, mut w: bxr.World, eye: math.Vec3, yaw: f32, dt: f32) {
+    a.star_due -= dt
+    if a.star_due < 0.0 { a.star_due = a.seed.range(22.0, 60.0); a.wish(yaw) }
+    let t = a.star_age / 0.85
+    a.star_age += dt
+    if t > 1.0 { if w.shown(a.star) { w.set_shown(a.star, false) }; return }
+    let at = a.star_from.add(a.star_way.scale(0.42 * t)).normalize_or_zero()
+    let way = a.star_way.sub(at.scale(a.star_way.dot(at))).normalize_or_zero()
+    let back = at.neg()
+    w.set_shown(a.star, true)
+    w.set_pos(a.star, eye.add(at.scale(FAR * 0.9)))
+    w.set_rot(a.star, bxr.anim.look_rotation(at, back.cross(way)))
+    let long = FAR * 0.16 * unit(t * 5.0)
+    w.set_scale(a.star, v3(long, FAR * 0.16, 1.0))
+    let left = smaller(1.0, (1.0 - t) * 2.0)
+    w.set_color(a.star, bxr.rgba(left, left, left, 1.0))
+}
