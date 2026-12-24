@@ -1,0 +1,340 @@
+namespace noctule
+
+fn visitor(saves: [(str, str)]) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    for (key, value) in saves { w.restore(key, value) }
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    p.w = move w
+    p.g = move g
+    fly_on(mut p, 60)
+    p
+}
+
+test "what older nights saved still opens, and is worth stars" {
+    let p = visitor([("hunt", "2600"), ("owl", "1200"), ("bells", "1301"), ("river", "1100"), ("bowls", "7"), ("learnt", "15"), ("comfort", "1")])
+    assert p.g.best == [2600, 1301, 1100, 1200] && p.g.bowls.count() == 3
+    assert p.g.book.stars[0] == 2 && p.g.book.stars[1] == 1 && p.g.book.stars[2] == 2 && p.g.book.stars[3] == 3
+    assert p.g.book.bells == 0 && p.g.book.wear == 0
+    // And what is damaged is nothing.
+    let q = visitor([("stars", "banana"), ("rung", "-4"), ("wings", "77"), ("deeds", "4000000000")])
+    assert q.g.book.wear <= skin_for(full(q.g)) && q.g.book.star_count() <= 12 && q.g.book.bells.popcount() <= BELLS
+}
+
+test "the book comes back the next night" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Free)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    for d in 0..6u32 { deed(mut p.g, mut p.w, d) }
+    // Best times have names of their own among what is kept, and the book leaves those alone.
+    for key in BEST_KEYS { assert p.w.saved(key) is .None }
+    // Once is enough.
+    deed(mut p.g, mut p.w, 2)
+    p.g.book.stars = [1, 0, 3, 2]
+    keep_book(mut p.g, mut p.w)
+    assert full(p.g) == 12 && p.g.book.wear == 1
+    let kept: Vec<(str, str)> = []
+    for key in ["rung", "ways", "deeds", "stars", "wings"] { if p.w.saved(key) is .Some(s) { kept.push((key.clone(), "$s")) } }
+    let q = visitor(kept)
+    assert q.g.book.stars == p.g.book.stars && q.g.book.deeds == p.g.book.deeds && q.g.book.wear == 1
+}
+
+test "wings are won in order, and none can be worn before" {
+    assert skin_for(0) == 0 && skin_for(5) == 0 && skin_for(6) == 1 && skin_for(43) == 3 && skin_for(FULL_BOOK) == 4
+    let p = visitor([])
+    obey(mut p.g, mut p.w, .Wear(2))
+    assert p.g.book.wear == 0
+    p.g.book.bells = 0xff
+    p.g.book.ways = 0x7f
+    obey(mut p.g, mut p.w, .Wear(2))
+    assert p.g.book.wear == 2
+    obey(mut p.g, mut p.w, .Wear(0))
+    assert p.g.book.wear == 0
+}
+
+test "there is always something next until the book is full" {
+    let b = Book {}
+    for turn in 0..40u32 { assert b.next(0, turn) is .Some(_) }
+    b.bells = 0xff
+    b.ways = 0x7f
+    b.deeds = 0xfb
+    for turn in 0..40u32 { if b.next(9, turn) is .Some(s) { assert s == asked(2) } else { assert false } }
+    b.deeds = 0xff
+    b.stars = [3; 4]
+    assert b.next(9, 3) is .None && b.count(9) == FULL_BOOK
+}
+
+test "ways are found by flying through and not past" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let g = p.g.plan.gaps[WAYS[1]]
+    let side = g.way.cross(math.Vec3.Y).normalize_or_zero().scale(g.wide * 3.0)
+    look_for_ways(mut p.g, mut p.w, g.at.sub(g.way).add(side), g.at.add(g.way).add(side))
+    assert p.g.book.ways == 0
+    look_for_ways(mut p.g, mut p.w, g.at.add(g.way), g.at.sub(g.way))
+    assert p.g.book.ways == 2
+}
+
+test "only one's own call teaches calling, and lessons come one by one" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    // It cried out as it let go.
+    assert p.g.echo.age < 2.0 && (p.g.learnt & 4) == 0
+    fly_on(mut p, 72)
+    beat(mut p, 0.16)
+    assert (p.g.learnt & 1) == 1
+    fly_on(mut p, 72 * 2)
+    // The next one asks for a turn, and has its moths out there.
+    assert p.g.taught == 1 && p.g.words.left > 0.0 && p.g.words.shows == .Tilt
+    arms(mut p, 0.62, 0.0, 0.5)
+    fly_on(mut p, 80)
+    arms(mut p, 0.62, 0.0, 0.0)
+    assert (p.g.learnt & 7) == 3
+    fly_on(mut p, 72 * 2)
+    p.f.hands[0].squeeze = 1.0
+    p.f.hands[0].buttons = bxr.abi.BTN_SQUEEZE
+    fly_on(mut p, 3)
+    p.f.hands[0].squeeze = 0.0
+    p.f.hands[0].buttons = 0
+    assert (p.g.learnt & 7) == 7
+    fly_on(mut p, 72 * 2)
+    arms(mut p, 0.07, -0.10, 0.0)
+    fly_on(mut p, 60)
+    assert p.g.learnt == ALL_LEARNT
+}
+
+test "a louder line isn't talked over, and goes by itself" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.words.tell(mut p.w, 900, "Behind you!", .Alarm, 1.0)
+    p.g.words.tell(mut p.w, 901, "Nice view", .Lesson, 5.0)
+    assert p.g.words.told == 900 && p.g.words.left == 1.0
+    p.g.learnt = ALL_LEARNT
+    fly_on(mut p, 72 * 2)
+    assert p.g.words.left == 0.0
+    p.g.words.tell(mut p.w, 901, "Nice view", .Lesson, 5.0)
+    assert p.g.words.told == 901
+}
+
+test "the hawk moth gets away from who dawdles, and tires for who follows" {
+    let plan = Plan.new()
+    for comfort in 0..3u64 {
+        let k = pace(comfort)
+        for quick in [true, false] {
+            let prey = Prey.new(5)
+            let f = Flight.new(v3(-60.0, 45.0, 60.0), 0.6)
+            f.flying = true
+            for _ in 0..90u64 { f.step(plan.land, plan.solids, k, Wish {}, 1.0 / 60.0) }
+            assert prey.wake_hawk(plan, f.pos, forward(f.heading), k.cruise)
+            assert !prey.wake_hawk(plan, f.pos, forward(f.heading), k.cruise)
+            let time: f32 = 0.0
+            let got = false
+            while prey.hawk.live && !got && time < 60.0 {
+                let w = steer(f, k, prey.hawk.at)
+                if quick { w.pace = larger(w.pace, 0.0) } else { w.bank = 0.3 }
+                f.step(plan.land, plan.solids, k, w, 1.0 / 60.0)
+                got = prey.chase(plan, f.pos, k.cruise, 1.0 / 60.0)
+                time += 1.0 / 60.0
+            }
+            dbg("comfort ${comfort}, following ${quick}: caught ${got} after ${time} s")
+            assert got == quick && time < 40.0
+            assert prey.points == if got { HAWK } else { 0 }
+        }
+    }
+}
+
+test "the last light turns every moth to gold and holds the night up no longer" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Hunt)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    fly_on(mut p, 72)
+    p.g.clock = 10.0
+    fly_on(mut p, 2)
+    assert p.g.prey.rush
+    for m in p.g.prey.moths { assert !m.live || m.gold }
+    let left = p.g.clock
+    eat(mut p.g, mut p.w, Catch { at: math.Vec3.ZERO, gold: true, points: 50, run: 1 })
+    assert p.g.clock == left
+    begin(mut p.g, mut p.w, .Hunt)
+    assert !p.g.prey.rush
+    eat(mut p.g, mut p.w, Catch { at: math.Vec3.ZERO, gold: true, points: 50, run: 1 })
+    assert p.g.clock > HUNT
+}
+
+test "a first race has an old bat to follow, and splits are honest" {
+    let plan = Plan.new()
+    for route in [Route.Bells, Route.River] {
+        let list = rings(plan, route)
+        for comfort in 0..3u64 {
+            let cruise = pace(comfort).cruise
+            assert par(list, cruise, 1) > par(list, cruise, 2) && par(list, cruise, 2) > par(list, cruise, 3)
+            let time = par(list, cruise, 2)
+            let bat = old_bat(list, time)
+            assert (bat.len().to_f32() * 0.4 - time).abs() < 2.0
+            // It is at its rings when its trace says so.
+            for r in list {
+                if ghost_time(bat, r.at) is .Some(t) {
+                    if ghost_at(bat, t) is .Some(q) { assert q.sub(r.at).length() < 6.0 }
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "beating, rings and stone make it faster for a while, and never faster than a dive" {
+    let p = Plan.new()
+    for comfort in 0..3u64 {
+        let k = pace(comfort)
+        let f = Flight.new(v3(0.0, 100.0, 0.0), 0.0)
+        f.flying = true
+        for _ in 0..240u64 { f.step(p.land, p.solids, k, Wish {}, 1.0 / 60.0) }
+        let calm = f.speed
+        f.urge(1.0)
+        let top = calm
+        for _ in 0..240u64 {
+            f.urge(0.05)
+            let was = f.velocity
+            f.step(p.land, p.solids, k, Wish {}, 1.0 / 60.0)
+            top = larger(top, f.speed)
+            assert f.velocity.sub(was).length() * 60.0 < k.push * 1.6
+        }
+        assert top > calm * 1.2 && top <= k.dive * 1.11
+        for _ in 0..60 * 12u64 { f.step(p.land, p.solids, k, Wish {}, 1.0 / 60.0) }
+        assert (f.speed - calm).abs() < k.cruise * 0.06
+    }
+}
+
+test "smoke lifts, and only over a chimney" {
+    let p = Plan.new()
+    assert p.stacks.len() > 5
+    for s in p.stacks { assert p.warmth(s.add(v3(DRIFT.x * 6.0, 6.0, DRIFT.z * 6.0))) > 0.6 && p.warmth(s.add(v3(DRIFT.x * 6.0, 60.0, DRIFT.z * 6.0))) < 0.6 }
+    let f = Flight.new(v3(0.0, 100.0, 0.0), 0.0)
+    f.flying = true
+    for _ in 0..180u64 { f.step(p.land, p.solids, pace(1), Wish {}, 1.0 / 60.0, 6.0) }
+    assert f.pos.y > 106.0
+}
+
+/// How high a capital stands in somebody's sight, in degrees.
+fn degrees(p: Player, at: math.Vec3, size: f32) -> f32 { std.f32.atan(size / at.sub(p.w.rig.to_world(p.f.head).pos).length()) * 180.0 / std.f32.PI }
+
+test "in flight the words are large enough, stand on their plates, and leave the way ahead free" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.prey.run = 3
+    p.g.quiet = 0.0
+    for line in ["Beat your arms to climb", "Through the west gate, 7 of 7\nNew wings: Moonlight", "Through the rings, before the old bat"] {
+        p.g.learnt = ALL_LEARNT
+        p.g.words.tell(mut p.w, 7000 + line.len().to_u32(), line, .Find, 3.0)
+        p.g.prey.run = 3
+        p.g.prey.since = 0.0
+        p.g.quiet = 0.0
+        fly_on(mut p, 40)
+        let eye = p.w.rig.to_world(p.f.head).pos
+        let tip = p.w.pos(p.g.words.advice.face)
+        let board = p.w.pos(p.g.words.board.face)
+        assert p.w.shown(p.g.words.advice.face) && p.w.shown(p.g.words.board.face)
+        assert degrees(p, tip, TIP_SIZE) > 1.0 && degrees(p, board, NOTE_SIZE) > 0.9
+        // Plates are as wide as the words on them, and more.
+        let r = p.w.scale(p.g.words.advice.face).x
+        let half = r * (1.0 + LONG_WORDS * p.w.param(p.g.words.advice.face))
+        assert half > p.g.words.tip.block.width * 0.5 + 0.02 && r > p.g.words.tip.block.height * 0.5 + 0.015
+        // No more than 32 degrees wide, below the way ahead, and clear of each other.
+        assert half < 0.44
+        let far = tip.sub(eye).length()
+        let top = std.f32.asin((tip.y + r - eye.y) / far) * 180.0 / std.f32.PI
+        assert top < -6.0
+        assert tip.y - r > board.y + p.w.scale(p.g.words.board.face).x
+    }
+}
+
+test "on a page of any shape the words fit" {
+    for (wide, touch) in [(16.0f32 / 9.0, false), (2.16f32, true), (0.46f32, true)] {
+        let p = player(bxr.abi.MODE_FLAT, 0)
+        if touch { p.f.device = bxr.abi.DEVICE_PHONE }
+        p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, wide, 0.05, 1200.0)
+        p.f.desktop.keys = bxr.abi.KEY_SPACE
+        fly_on(mut p, 5)
+        p.f.desktop.keys = 0
+        fly_on(mut p, 40)
+        p.g.words.tell(mut p.w, 7001, "Fall sixty metres in one dive", .Alarm, 3.0)
+        fly_on(mut p, 40)
+        let head = p.w.rig.to_world(p.f.head)
+        let (half, tall) = page_half(p.f)
+        for plate in [p.g.words.advice.face, p.g.words.board.face] {
+            let q = head.rot.inverse().mul_vec3(p.w.pos(plate).sub(head.pos))
+            let r = p.w.scale(plate).x
+            let long = r * (1.0 + LONG_WORDS * p.w.param(plate))
+            if p.w.shown(plate) { assert long < half * -q.z && q.y.abs() + r < tall * -q.z }
+        }
+    }
+}
+
+/// Holds the left stick so that the bat flies at `to`.
+fn stick_to(mut p: Player, to: math.Vec3) {
+    let w = steer(p.g.flight, pace(p.g.set.comfort.to_u64()), to)
+    p.f.hands[0].stick = math.Vec2.new(w.bank, -w.climb)
+    p.f.hands[1].stick = math.Vec2.new(0.0, -w.pace)
+}
+
+test "a whole race against the old bat, with splits on the board and stars at the end" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .River)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    assert p.g.rival.len() > 100 && p.g.ghosts[1].len() == 0
+    let time: f32 = 0.0
+    let splits: u32 = 0
+    let told: u32 = 0
+    while p.g.stage == .Flying && time < 200.0 {
+        let g = p.g.run.rings[std.num.min(p.g.run.next, p.g.run.rings.len() - 1)]
+        let back = std.f32.clamp(g.at.sub(p.g.flight.pos).dot(g.way), 0.0, 9.0)
+        stick_to(mut p, g.at.sub(g.way.scale(back * 0.8)))
+        fly_on(mut p, 1)
+        time += DT
+        if p.g.words.side_told != told { told = p.g.words.side_told; if told >= 1000 { splits += 1 } }
+    }
+    dbg("river home in ${p.g.run.time} s, ${p.g.run.missed} missed, ${splits} splits, stars ${p.g.book.stars[2]}, best ${p.g.best[2]}")
+    // A thumb turns it less sharply than the steering in the rules' test, so it may miss a few.
+    assert p.g.stage == .Over && p.g.run.over() && p.g.best[2] > 0 && p.g.run.missed <= 3
+    assert splits > 20 && p.g.book.stars[2] >= 1
+    // The next one is against oneself.
+    begin(mut p.g, mut p.w, .River)
+    assert p.g.ghosts[1].len() > 100 && p.g.rival.len() == p.g.ghosts[1].len()
+}
+
+/// Plays a whole hunt at one comfort setting, after the nearest moth ahead and any hawk moth.
+fn whole_hunt(comfort: u32) {
+    let p = visitor([("learnt", "15"), ("comfort", "$comfort")])
+    begin(mut p.g, mut p.w, .Hunt)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    let time: f32 = 0.0
+    let hawks: u32 = 0
+    let rush: f32 = 0.0
+    while p.g.stage == .Flying && time < 400.0 {
+        let at = p.g.flight.pos
+        let way = forward(p.g.flight.heading)
+        let to = at.add(way.scale(30.0))
+        let best: f32 = 1e9
+        for m in p.g.prey.moths {
+            if !m.live { continue }
+            let d = m.at.sub(at)
+            let cost = d.length() * (1.6 - way.dot(d.normalize_or_zero()))
+            if cost < best { best = cost; to = m.at }
+        }
+        if p.g.prey.hawk.live { to = p.g.prey.hawk.at }
+        stick_to(mut p, to)
+        // Who brakes behind a hawk moth never gets it.
+        if p.g.prey.hawk.live { p.f.hands[1].stick = math.Vec2.new(0.0, 0.0) }
+        fly_on(mut p, 1)
+        time += DT
+        hawks = std.num.max(hawks, p.g.hawks)
+        if p.g.prey.rush { rush += DT }
+    }
+    dbg("comfort ${comfort}: ${time} s, ${p.g.best[0]} points, ${p.g.prey.caught} moths, ${hawks} hawk moths, last light ${rush} s, stars ${p.g.book.stars[0]}")
+    assert p.g.stage == .Over && hawks == 2 && rush > 13.0 && rush < 17.0
+    // Somebody good gets longer, but never a night without end.
+    assert time > HUNT && time < 240.0
+}
+
+test "a gentle hunt brings hawk moths and a last light, and comes to an end" { whole_hunt(0) }
+
+test "a free hunt brings hawk moths and a last light, and comes to an end" { whole_hunt(2) }

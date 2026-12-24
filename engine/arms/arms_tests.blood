@@ -57,6 +57,23 @@ test "a movement loads in half the time" {
     assert fast.loading == slow.loading * 0.5
 }
 
+test "rounds loaded by a movement are told apart from the others" {
+    for by_hand in [true, false] {
+        let h = Held { rounds: 2, ..Held.new(.Revolver) }
+        assert h.step(true, true, 0.02) == .Fire && !h.bright
+        assert h.load(by_hand)
+        for _ in 0..80u64 { let _ = h.step(false, false, 0.02) }
+        assert h.rounds == 6
+        assert h.silver == (if by_hand { 6u32 } else { 0 })
+        for n in 0..6u32 {
+            for _ in 0..40u64 { let _ = h.step(false, false, 0.02) }
+            assert h.step(true, true, 0.02) == .Fire
+            assert h.bright == by_hand
+            assert h.silver == (if by_hand { 5 - n } else { 0 })
+        }
+    }
+}
+
 test "guns are found by the names people use" {
     assert gun_named("uzi") is .Some(_)
     assert gun_named("banana") is .None
@@ -285,6 +302,95 @@ test "a lantern takes along whoever stands by it" {
     a.hits.push(Hit { id: 0, part: AT_LANTERN, at: h.dead[0].joints[WRIST], normal: math.Vec3.Z, dir: math.Vec3.NEG_Z, harm: 0.6, shove: 0.5, hand: 1, gun: .Machine, hard: true, distance: 6.0 })
     h.step(mut w, mut a, eye, 0.02)
     assert !h.dead[0].stands() && !h.dead[1].stands() && h.dead[2].stands()
+}
+
+/// Pellets of one shot into the chest of the first one.
+fn pellets(mut a: Arms, h: Horde, many: u64, distance: f32) {
+    a.hits.clear()
+    let at = h.dead[0].joints[NECK].sub(v3(0.0, 0.2, -0.1))
+    for _ in 0..many { a.hits.push(Hit { id: 0, part: AT_CHEST, at, normal: math.Vec3.Z, dir: math.Vec3.NEG_Z, harm: 0.7, shove: 1.0, hand: 1, gun: .Shotgun, distance }) }
+}
+
+test "a whole load of shot from near by takes a body apart, and from far away it doesn't" {
+    let w = bxr.World.new()
+    let a = Arms.new(mut w)
+    let eye = v3(0.0, 1.6, 0.0)
+    for (many, far, apart) in [(9u64, 3.0f32, true), (6, 6.0, true), (5, 3.0, false), (9, 9.0, false)] {
+        let h = someone(mut w, mut a, .Walker, 4, 3.0)
+        pellets(mut a, h, many, far)
+        h.step(mut w, mut a, eye, 0.01)
+        let torn: u32 = 0
+        let killed: u32 = 0
+        for n in h.news { if n.what == .Killed { killed += 1; if n.torn { torn += 1 } } }
+        assert killed == 1 && !h.dead[0].stands()
+        assert (torn == 1) == apart
+        // In pieces is what it looks like, too.
+        assert (!h.dead[0].has(AT_UPPER) && !h.dead[0].has(AT_UPPER + 1) && !h.dead[0].has(AT_HEAD)) == apart
+    }
+}
+
+test "a hit shows where it was, and only if blood may be seen" {
+    let w = bxr.World.new()
+    let a = Arms.new(mut w)
+    let eye = v3(0.0, 1.6, 0.0)
+    for blood in [1.0f32, 0.0] {
+        let h = someone(mut w, mut a, .Ringer, 4, 3.0)
+        a.fx.blood = blood
+        let chest = h.dead[0].joints[NECK].sub(v3(0.0, 0.25, 0.0))
+        let whole = h.puts[P_STUMP].len()
+        let health = h.dead[0].health
+        a.hits.clear()
+        a.hits.push(Hit { id: 0, part: AT_CHEST, at: chest.add(v3(0.05, 0.0, 0.3)), normal: math.Vec3.Z, dir: math.Vec3.NEG_Z, harm: 1.0, shove: 1.0, hand: 0, gun: .Revolver, distance: 5.0 })
+        h.step(mut w, mut a, eye, 0.01)
+        assert h.dead[0].health < health
+        assert h.puts[P_STUMP].len() == whole + (if blood > 0.0 { 1u64 } else { 0 })
+        assert (h.dead[0].soaked > 0.0) == (blood > 0.0)
+        if blood > 0.0 {
+            // On the skin, not where the wider shape was hit, and it goes along with the body.
+            let first = h.puts[P_STUMP][whole].pos
+            assert first.distance(chest) < 0.32
+            for _ in 0..60u64 { a.hits.clear(); h.step(mut w, mut a, eye, 0.02) }
+            let moved = h.dead[0].joints[NECK].distance(h.puts[P_STUMP][whole].pos)
+            assert moved < 0.45
+        }
+    }
+}
+
+test "nobody goes below a floor, whatever hits them" {
+    let w = bxr.World.new()
+    let a = Arms.new(mut w)
+    let h = someone(mut w, mut a, .Ringer, 4, 3.0)
+    let eye = v3(0.0, 1.6, 0.0)
+    h.dead[0].health = 10.0
+    h.dead[0].floor = 6.0
+    for _ in 0..12u64 { pellets(mut a, h, 9, 3.0); h.step(mut w, mut a, eye, 0.02) }
+    h.blast(mut w, mut a, h.dead[0].joints[PELVIS], 3.0, 90.0)
+    assert h.dead[0].stands() && h.dead[0].health == 6.0
+    h.dead[0].floor = -1.0e9
+    for _ in 0..40u64 { pellets(mut a, h, 9, 3.0); h.step(mut w, mut a, eye, 0.02) }
+    assert !h.dead[0].stands()
+}
+
+test "rounds that burst reach whoever stands close, and only while they are asked for" {
+    let w = bxr.World.new()
+    let a = Arms.new(mut w)
+    let eye = v3(0.0, 1.6, 0.0)
+    for bursts in [1.6f32, 0.0] {
+        let h = Horde.new(mut w, 6)
+        h.scores = false
+        let _ = h.raise(.Walker, v3(0.0, 0.0, -7.0), math.Vec3.ZERO)
+        let _ = h.raise(.Walker, v3(0.7, 0.0, -7.1), math.Vec3.ZERO)
+        let _ = h.raise(.Walker, v3(6.0, 0.0, -7.0), math.Vec3.ZERO)
+        a.bursts = 0.0
+        for _ in 0..130u64 { a.hits.clear(); h.step(mut w, mut a, eye, 0.02) }
+        a.bursts = bursts
+        let was = [h.dead[1].health, h.dead[2].health]
+        a.hits.clear()
+        a.hits.push(Hit { id: 0, part: AT_CHEST, at: h.dead[0].joints[NECK].sub(v3(0.0, 0.2, 0.0)), normal: math.Vec3.Z, dir: math.Vec3.NEG_Z, harm: 0.3, shove: 0.5, hand: 1, gun: .Machine, distance: 6.0 })
+        h.step(mut w, mut a, eye, 0.02)
+        assert (h.dead[1].health < was[0]) == (bursts > 0.0)
+        assert h.dead[2].health == was[1]
+    }
 }
 
 // ── The world ──────────────────────────────────────────────────────────────────────────────────

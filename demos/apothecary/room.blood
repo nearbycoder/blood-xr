@@ -67,7 +67,8 @@ priv fn patch(mut m: bxr.geo.Mesh, from: f32, to: f32, n: u64, rows: u64, low: |
 pub struct Room {
     pub parts: Vec<bxr.Entity>
     /// The hills, which are a long way down on a good day.
-    pub beyond: Vec<bxr.Entity>
+    pub beyond: bxr.Batch
+    pub books: bxr.Batch
     /// Light in the air and on the floor, dimmed when the afternoon is.
     pub rays: bxr.Batch
     pub patches: bxr.Batch
@@ -79,6 +80,8 @@ pub struct Room {
 }
 
 const RAYS: u64 = 5
+const HILLS: u64 = 4
+const BOOKS: u64 = 220
 const PATCHES: u64 = 9
 const PANES: u64 = 120
 const LEAVES: u64 = 320
@@ -91,10 +94,8 @@ pub fn build_room(mut w: bxr.World, l: Look) -> Room {
     parts.push(timber(mut w, l))
     parts.push(stones(mut w, l))
     parts.push(lead(mut w, l))
-    let beyond: Vec<bxr.Entity> = []
-    outside(mut w, l, mut beyond)
-    for e in beyond { parts.push(e) }
-    furniture(mut w, l, mut parts)
+    let beyond = outside(mut w)
+    let books = furniture(mut w, l, mut parts)
 
     // The sun's shafts and the patches they make.
     let shaft = w.material(bxr.Material {
@@ -130,7 +131,9 @@ pub fn build_room(mut w: bxr.World, l: Look) -> Room {
     w.set_scale(sun, math.Vec3.splat(3.2))
     w.set_color(sun, bxr.rgba(1.0, 0.8, 0.45, 1.0))
     w.set_param(sun, 2.0)
-    Room { parts, beyond, rays, patches, panes: glass_panes(mut w, l), leaves, motes, sun, mote_at }
+    let room = Room { parts, beyond, books, rays, patches, panes: glass_panes(mut w, l), leaves, motes, sun, mote_at }
+    room.rise(mut w, 0.0)
+    room
 }
 
 /// Sets one of a batch.
@@ -147,6 +150,8 @@ pub fn dye(mut w: bxr.World, b: bxr.Batch, i: u64, color: u32) { let c = w.color
 
 pub fn Room.show(r: Room, mut w: bxr.World, on: bool) {
     for e in r.parts { w.set_shown(e, on) }
+    w.show_first(r.beyond, if on { HILLS } else { 0 })
+    w.show_first(r.books, if on { BOOKS } else { 0 })
     w.show_first(r.rays, if on { RAYS } else { 0 })
     w.show_first(r.patches, if on { PATCHES } else { 0 })
     w.show_first(r.panes, if on { PANES } else { 0 })
@@ -155,7 +160,9 @@ pub fn Room.show(r: Room, mut w: bxr.World, on: bool) {
 }
 
 /// Lets the hills and the other towers sink away as this one goes up by `metres`.
-pub fn Room.rise(r: Room, mut w: bxr.World, metres: f32) { for e in r.beyond { w.set_pos(e, v3(0.0, -metres, 0.0)) } }
+pub fn Room.rise(r: Room, mut w: bxr.World, metres: f32) {
+    for k in 0..HILLS { let (at, far) = hill(k, metres); place(mut w, r.beyond, k, at, math.Quat.IDENTITY, math.Vec3.splat(far)) }
+}
 
 /// Dust in the light drifts. `day` is 1 in the afternoon and 0 at night.
 pub fn Room.step(mut r: Room, mut w: bxr.World, time: f32, day: f32) {
@@ -424,42 +431,40 @@ priv fn glass_panes(mut w: bxr.World, l: Look) -> bxr.Batch {
     b
 }
 
-/// Hills, a river's worth of mist, and other people's crooked towers.
-priv fn outside(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
-    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
-    let shades = [v3(1.55, 0.95, 0.52), v3(0.80, 0.62, 0.42), v3(0.36, 0.40, 0.28), v3(0.13, 0.19, 0.12)]
-    for k in 0..4u64 {
-        let far = 40.0 - k.to_f32() * 9.0
-        let m = bxr.geo.Mesh.new()
-        for i in 0..41u32 {
-            let x = (i.to_f32() - 20.0) * far * 0.09
-            let y = 1.5 + far * (0.135 - 0.05 * k.to_f32()) + bxr.geo.fbm2(k.to_u32() + 3, i.to_f32() * 0.16, 0.0, 3) * far * 0.05
-            let _ = m.vertex(v3(x, -8.0, -far), math.Vec3.Z, 1.0, 0.0)
-            let _ = m.vertex(v3(x, y, -far), math.Vec3.Z, 1.0, 0.0)
-        }
-        for i in 0..40u32 { let a = i * 2; m.triangle(a, a + 2, a + 3); m.triangle(a, a + 3, a + 1) }
-        // Roofs on the nearer hills.
-        if k == 2 || k == 1 {
-            for i in 0..5u64 {
-                let x = (vary(i + k * 10) - 0.5) * far * 0.9
-                let h = far * (0.05 + vary(i + k * 20) * 0.06)
-                let foot = 1.2 + far * (0.12 - 0.05 * k.to_f32())
-                let wide = far * 0.014
-                m.append(bxr.geo.cylinder(wide, h, 6), at(v3(x, foot + h * 0.5, -far + 0.4)))
-                m.append(bxr.geo.cone(wide * 1.7, h * 0.7, 6), at(v3(x, foot + h * 1.35, -far + 0.4), math.Quat.from_rotation_z((vary(i) - 0.5) * 0.3)))
-            }
-        }
-        let e = w.spawn(w.mesh(move m), flat, math.Vec3.ZERO)
-        w.set_color(e, glow_tint(shades[k].scale(0.6)))
-        w.set_pickable(e, false)
-        parts.push(e)
+/// Hills, a river's worth of mist, and other people's crooked towers. It is the same ridge four times, each
+/// further off, larger, and with another part of it in the window.
+priv fn outside(mut w: bxr.World) -> bxr.Batch {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..81u32 {
+        let x = (i.to_f32() - 40.0) * 0.09
+        let _ = m.vertex(v3(x, -1.2, 0.0), math.Vec3.Z, 1.0, 0.0)
+        let _ = m.vertex(v3(x, bxr.geo.fbm2(5, i.to_f32() * 0.16, 0.0, 3) * 0.05, 0.0), math.Vec3.Z, 1.0, 0.0)
     }
+    for i in 0..80u32 { let a = i * 2; m.triangle(a, a + 2, a + 3); m.triangle(a, a + 3, a + 1) }
+    for i in 0..11u64 {
+        let x = (i.to_f32() - 5.0) * 0.30 + (vary(i + 10) - 0.5) * 0.18
+        let h = 0.05 + vary(i + 20) * 0.06
+        m.append(bxr.geo.cylinder(0.014, h, 6), at(v3(x, h * 0.5 - 0.015, 0.01)))
+        m.append(bxr.geo.cone(0.024, h * 0.7, 6), at(v3(x, h * 1.35 - 0.015, 0.01), math.Quat.from_rotation_z((vary(i) - 0.5) * 0.3)))
+    }
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
+    let b = w.spawn_batch(w.mesh(move m), flat, HILLS)
+    let shades = [v3(1.55, 0.95, 0.52), v3(0.80, 0.62, 0.42), v3(0.36, 0.40, 0.28), v3(0.13, 0.19, 0.12)]
+    for k in 0..HILLS { dye(mut w, b, k, glow_tint(shades[k].scale(0.6))) }
+    b
+}
+
+priv fn hill(k: u64, down: f32) -> (math.Vec3, f32) {
+    let far = 40.0 - k.to_f32() * 9.0
+    (v3([0.0f32, 1.1, -0.9, 0.5][k] * far, 1.5 + far * (0.135 - 0.05 * k.to_f32()) - down, -far), far)
 }
 
 /// Books, jars, drawers, herbs hung to dry, a rug. The things round the edges that make it somebody's.
-priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
+priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) -> bxr.Batch {
     let wood = Pile {}
-    let shelves: Vec<Pile> = [Pile {}, Pile {}, Pile {}, Pile {}]
+    // One book, bound many times: oxblood, bottle green, ink and calf.
+    let books = w.spawn_batch(w.mesh(opened(bxr.geo.rounded_box(math.Vec3.ONE, 0.04, 1), 0.0, 0.55, 1.0)), l.matt, BOOKS)
+    let many: u64 = 0
     // Bookcases on both sides, following the wall.
     for side in 0..2u64 { for shelf in 0..4u64 {
         let a = if side == 0 { 3.05f32 } else { -3.1 }
@@ -478,7 +483,12 @@ priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
                 let thick = 0.026 + v * 0.03
                 let tall = 0.21 + v * 0.13
                 let tilt = if v > 0.86 { 0.22f32 } else { 0.0 }
-                if v < 0.88 { shelves[(shade + (v * 23.0).to_u64() / 4) % 4].block(q.add(turn.mul_vec3(v3(x + thick * 0.5, tall * 0.5 + 0.018, 0.01 + v * 0.02))), v3(thick * 0.92, tall, 0.17), 0.0, 0.55, turn.mul(math.Quat.from_rotation_z(tilt))) }
+                if v < 0.88 && many < BOOKS {
+                    let there = q.add(turn.mul_vec3(v3(x + thick * 0.5, tall * 0.5 + 0.018, 0.01 + v * 0.02)))
+                    place(mut w, books, many, there, turn.mul(math.Quat.from_rotation_z(tilt)), v3(thick * 0.92, tall, 0.17))
+                    dye(mut w, books, many, tint([0x8a3428u32, 0x3f5a40, 0x34425c, 0xb08048][(shade + (v * 23.0).to_u64() / 4) % 4], lightness(there) * (0.8 + 0.4 * vary(many + 7))))
+                    many += 1
+                }
                 x += thick + (if v > 0.8 { 0.05 } else { 0.0 })
             }
         }
@@ -502,13 +512,7 @@ priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
     for i in 0..2u64 { wood.block(door.add(ajar.mul_vec3(v3(0.0, i.to_f32() * 1.2 - 0.6, 0.045))), v3(0.92, 0.14, 0.03), 1.0, 0.9, ajar) }
     wood.light { q => lightness(q) }
     parts.push(wood.done(mut w, l.oak, tint(0xc89a6c)))
-    // Four bindings: oxblood, bottle green, ink and calf.
-    let k: u64 = 0
-    for pile in move shelves {
-        pile.light { q => lightness(q) }
-        parts.push(pile.done(mut w, l.matt, tint([0x8a3428u32, 0x3f5a40, 0x34425c, 0xb08048][k])))
-        k += 1
-    }
+    for k in many..BOOKS { place(mut w, books, k, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)) }
 
     let metal = Pile {}
     // Pans and a lantern on the crooked beam.
@@ -565,6 +569,7 @@ priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
         clay.add(pot, at(v3(x, WIN_SILL, MIDDLE.z - ROOM + 0.02), math.Quat.IDENTITY, math.Vec3.splat(k)), 0.0, 0.8, 1.0)
     }
     parts.push(clay.done(mut w, l.glaze, tint(0xb4603a)))
+    books
 }
 
 /// Ivy round the window and over the beam, ferns in the pots.

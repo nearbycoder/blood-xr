@@ -1,4 +1,5 @@
-/// Moths in strings through the air, to be swept up in one go, and the bowls that gargoyles hold.
+/// Moths in strings through the air, to be swept up in one go, the hawk moth that has to be chased, and the bowls
+/// that gargoyles hold.
 namespace noctule
 
 pub const TRAILS: u64 = 9
@@ -12,6 +13,20 @@ const PULL: f32 = 5.5
 /// Seconds after a catch in which the next one still counts to the same run.
 pub const RUN: f32 = 4.5
 pub const TOP_TIMES: u32 = 8
+/// What the hawk moth is worth, before it is multiplied.
+pub const HAWK: u32 = 200
+
+/// A large one that flees over the roofs. It is quicker than a glide at first, and tires.
+@derive(Copy)
+pub struct Hawk {
+    pub at: math.Vec3 = math.Vec3 { x: 0.0, y: -80.0, z: 0.0 }
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub live: bool = false
+    /// Seconds since it came.
+    pub age: f32 = 0.0
+}
+/// Seconds until it is away.
+const HAWK_STAYS: f32 = 26.0
 
 @derive(Copy)
 pub struct Moth {
@@ -44,6 +59,11 @@ pub struct Prey {
     pub since: f32 = 9.0
     /// Seconds for which a sip still counts everything twice.
     pub warm: f32 = 0.0
+    pub hawk: Hawk = Hawk {}
+    /// The last light of a hunt: every moth is a gold one.
+    pub rush: bool = false
+    /// How far a hunt has come, 0 to 1. Strings bend more, and hang lower between the roofs.
+    pub hard: f32 = 0.0
     time: f32 = 0.0
     seed: bxr.anim.Rng
 }
@@ -60,6 +80,70 @@ pub fn Prey.reset(mut p: Prey) {
     p.longest = 0
     p.since = 9.0
     p.warm = 0.0
+    p.hawk = Hawk {}
+    p.hard = 0.0
+    if p.rush { for i in 0..MOTHS { p.moths[i].gold = i % STRING == STRING - 1 } }
+    p.rush = false
+}
+
+/// From now on they are all of gold.
+pub fn Prey.last_light(mut p: Prey) {
+    p.rush = true
+    for i in 0..MOTHS { p.moths[i].gold = true }
+}
+
+/// The hawk moth comes out ahead, if there is room for it: a few seconds away for whoever glides at `cruise`.
+pub fn Prey.wake_hawk(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, cruise: f32) -> bool {
+    if p.hawk.live { return false }
+    let at = mouth.add(turned(way, p.seed.range(-0.5, 0.5)).scale(cruise * 2.6))
+    at.y = larger(mouth.y - 5.0, plan.land.floor(at.x, at.z) + 9.0)
+    if plan.solids.clear(plan.land, at).far < 3.0 || std.f32.hypot(at.x, at.z) > EDGE - 70.0 { return false }
+    p.hawk = Hawk { at, vel: way.scale(cruise * 0.7), live: true }
+    true
+}
+
+/// Moves it. `cruise` is how fast whoever hunts it glides. True when it is caught.
+pub fn Prey.chase(mut p: Prey, plan: Plan, mouth: math.Vec3, cruise: f32, dt: f32) -> bool {
+    let h = p.hawk
+    if !h.live || dt <= 0.0 { return false }
+    h.age += dt
+    let d = h.at.sub(mouth)
+    let far = d.length()
+    // Away from the mouth, weaving, and low over whatever is below.
+    let flat = v3(d.x, 0.0, d.z).normalize_or_zero()
+    let to = turned(flat, 0.75 * std.f32.sin(h.age * 0.9) + 0.35 * std.f32.sin(h.age * 2.3))
+    let out = std.f32.hypot(h.at.x, h.at.z)
+    if out > EDGE - 90.0 { to = to.sub(v3(h.at.x, 0.0, h.at.z).scale(1.6 / out)).normalize_or_zero() }
+    let left = h.age > HAWK_STAYS
+    let below = plan.solids.below(plan.land, h.at, 14.0)
+    to.y = if left { 1.2 } else { std.f32.clamp((7.0 - below) * 0.14, -0.35, 0.8) }
+    // It waits for nobody, but a chase that is any good comes nearer every second.
+    let quick = mix(1.12, 0.72, unit(h.age / 16.0)) + if far < 9.0 { 0.14 * unit(1.0 - h.age / 14.0) } else { 0.0 }
+    if far > 45.0 { quick *= 0.7 }
+    let want = to.normalize_or_zero().scale(cruise * if left { 1.6 } else { quick })
+    h.vel = h.vel.lerp(want, 1.0 - std.f32.exp(-3.0 * dt))
+    h.at = h.at.add(h.vel.scale(dt))
+    let _ = plan.solids.push_out(plan.land, mut h.at, 1.4)
+    if h.age > HAWK_STAYS + 5.0 || far > 160.0 { h.live = false }
+    let got = far < SNAP + 0.5
+    if got {
+        h.live = false
+        p.run += 1
+        p.longest = std.num.max(p.longest, p.run)
+        p.since = 0.0
+        p.points += HAWK * p.times()
+    }
+    p.hawk = h
+    got
+}
+
+/// Hangs string `t` along a path somebody is meant to fly next: from `mouth` along `way`, bending by `bend` and
+/// rising by `rise` from one moth to the next.
+pub fn Prey.lead(mut p: Prey, plan: Plan, t: u64, mouth: math.Vec3, way: math.Vec3, bend: f32, rise: f32) {
+    let along = v3(way.x, 0.0, way.z).try_normalize() ?? math.Vec3.NEG_Z
+    let from = mouth.add(along.scale(15.0)).add(v3(0.0, rise * 2.0, 0.0))
+    along.y = rise
+    let _ = p.hang(plan, t, from, along, bend)
 }
 
 /// Moves them and catches those that come near `mouth`. `way` is where the flight goes. New strings appear ahead of it.
@@ -120,29 +204,40 @@ priv fn Prey.string(mut p: Prey, plan: Plan, t: u64, mouth: math.Vec3, way: math
         if d.length() < 25.0 || d.length() > 125.0 || d.dot(way) < 0.0 { return }
         for k in 0..TRAILS { if k != t && p.trails[k].left > 0 && p.moths[k * STRING + 3].home.sub(g.at).length() < 12.0 { return } }
         along = if g.way.dot(d) > 0.0 { g.way } else { g.way.neg() }
-        from = g.at.sub(along.scale(3.0 * 3.6))
+        from = g.at.sub(along.scale(3.0 * APART))
     } else {
         let flat = v3(way.x, 0.0, way.z).try_normalize() ?? math.Vec3.NEG_Z
         let dir = turned(flat, p.seed.range(-0.75, 0.75))
         let at = mouth.add(dir.scale(p.seed.range(28.0, 78.0)))
         let floor = plan.land.floor(at.x, at.z)
-        at.y = std.f32.clamp(mouth.y + p.seed.range(-16.0, 9.0), floor + 7.0, 100.0)
+        // From high up they lead down to the roofs, where flying is best.
+        at.y = std.f32.clamp(mouth.y - 16.0 * unit((mouth.y - floor - 30.0) / 30.0) + p.seed.range(-16.0 - 14.0 * p.hard, 9.0 - 14.0 * p.hard), floor + 7.0, 100.0)
         if std.f32.hypot(at.x, at.z) > EDGE - 60.0 { return }
         along = turned(dir, p.seed.range(-0.9, 0.9))
         along.y = p.seed.range(-0.35, 0.3)
-        bend = p.seed.range(-0.16, 0.16)
+        bend = p.seed.range(-0.16, 0.16) * (1.0 + p.hard)
         from = at
     }
+    let _ = p.hang(plan, t, from, along, bend)
+}
+
+/// Metres between one moth and the next.
+const APART: f32 = 3.6
+
+/// Hangs a string there, if all of it is in the open.
+priv fn Prey.hang(mut p: Prey, plan: Plan, t: u64, from: math.Vec3, along: math.Vec3, bend: f32) -> bool {
     let q = from
+    let way = along
     let spots: [math.Vec3; 7] = [math.Vec3.ZERO; 7]
     for k in 0..STRING {
-        if plan.solids.clear(plan.land, q).far < 1.9 { return }
+        if plan.solids.clear(plan.land, q).far < 1.9 { return false }
         spots[k] = q
-        q = q.add(along.scale(3.6))
-        along = turned(along, bend)
+        q = q.add(way.scale(APART))
+        way = turned(way, bend)
     }
-    for k in 0..STRING { p.moths[t * STRING + k] = Moth { at: spots[k], home: spots[k], live: true, gold: k == STRING - 1 } }
+    for k in 0..STRING { p.moths[t * STRING + k] = Moth { at: spots[k], home: spots[k], live: true, gold: p.rush || k == STRING - 1 } }
     p.trails[t] = Trail { left: STRING }
+    true
 }
 
 // ── Bowls ──────────────────────────────────────────────────────────────────────────────────────
