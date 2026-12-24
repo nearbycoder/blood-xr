@@ -1,5 +1,6 @@
-// Makes every sound of the ride from arithmetic and writes them beside it: node demos/red-line/sounds.mjs
+// Makes every sound of the ride from arithmetic and writes them beside it: node demos/red-line/sounds.mjs (needs ffmpeg)
 // The instruments are one note each. The waltz in tune.blood plays them higher and lower.
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { biquad, finish, highpass, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
 
@@ -137,9 +138,10 @@ names.forEach((name, i) => {
   const out = seconds(length);
   make(out, seeded(7919 * (i + 1)));
   highpass(out, 32);
-  const file = wav(halve(finish(out, level)), RATE / 2);
+  // Bit for bit the same each time, so that only a sound that was changed shows up as changed.
+  const file = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '64k', '-fflags', '+bitexact', '-flags:a', '+bitexact', '-map_metadata', '-1', '-f', 'ogg', 'pipe:1'], { input: wav(halve(finish(out, level)), RATE / 2) });
   total += file.length;
-  writeFileSync(new URL(`${name}.wav`, here), file);
+  writeFileSync(new URL(`${name}.ogg`, here), file);
 });
 writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
 namespace red_line
@@ -151,7 +153,7 @@ ${names.map((n) => `    pub ${n}: u32`).join('\n')}
 
 pub fn Sounds.load(mut w: bxr.World) -> Sounds {
     Sounds {
-${names.map((n) => `        ${n}: w.load_sound("sounds/${n}.wav")`).join('\n')}
+${names.map((n) => `        ${n}: w.load_sound("sounds/${n}.ogg")`).join('\n')}
     }
 }
 `);
