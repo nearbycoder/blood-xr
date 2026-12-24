@@ -1,0 +1,160 @@
+/// Makes a round something the whole body does. `pattern.blood` says when something is heard and roughly what it
+/// was; this decides which hand answers and where, so that a song has quiet verses, choruses with both arms out,
+/// and one great clot where everything comes in.
+///
+/// Nothing here moves a shape in time, and nothing is left to chance: a line that comes back is cut the same way.
+namespace slicer
+
+/// How long a hand needs between two cuts, in seconds. The chart keeps the same distance.
+const REST: f32 = 0.385
+/// Below this much going on, a hand takes two in a row and the other answers. Above the other, both work.
+const SPARE: f32 = 0.42
+const ALL_IN: f32 = 0.70
+/// How far everything leans to one side and back over four bars, as a share of the reach. Less than the innermost
+/// lane, so the left hand never has to go past the middle, nor the right.
+const LEAN_QUIET: f32 = 0.14
+const LEAN_FULL: f32 = 0.33
+/// Nobody else is near the middle for this many seconds before and after a heart.
+const CLEARING: f32 = 0.62
+
+/// What a hand did last.
+@derive(Copy)
+priv struct Last { beat: f32 = -99.0, y: f32 = 0.0, axis: u32 = 9, stale: u32 = 0 }
+
+/// The way a seam runs, as one of four: level, up to the right, upright, up to the left.
+priv fn axis_of(angle: f32) -> u32 { (std.f32.round(angle / (std.f32.PI * 0.25)) + 8.0).to_u32() % 4 }
+
+/// Goes over a round that has just been written.
+fn dance(t: Track, s: Setup, mut out: Vec<Note>) {
+    let hands: [Last; 2] = [Last {}; 2]
+    let turn: u32 = if out.len() > 0 { out[0].hand } else { LEFT }
+    let phrase: u64 = 9999
+    let nth: u32 = 0
+    let paired: f32 = -99.0
+    let pairs: u64 = 0
+    // Shapes the left hand has had more than the right.
+    let ahead: i64 = 0
+    // Between two pairs that aren't in the chart.
+    let apart: f32 = match s.level { .Gentle => 2.6, .Usual => 1.4, .Busy => 1.0 }
+    let i: u64 = 0
+    while i < out.len() {
+        let n = out[i]
+        let two = i + 1 < out.len() && out[i + 1].beat == n.beat
+        let bar = (n.beat / 4.0).to_u64()
+        let force = t.force(bar)
+        if bar / 4 != phrase {
+            phrase = bar / 4
+            nth = 0
+        }
+        // Which hand. In a quiet phrase two for one and two for the other, if there is time.
+        if !s.one && !two {
+            let hand = 1 - turn
+            if force < SPARE {
+                let want = (nth / 2) % 2
+                if want == turn && (n.beat - hands[turn.to_u64()].beat) * t.spb() >= REST + 0.06 { hand = turn }
+            }
+            // Neither hand gets away with less than its share.
+            let other = 1 - hand
+            let extra = if hand == LEFT { ahead } else { -ahead }
+            if extra >= 3 && (n.beat - hands[other.to_u64()].beat) * t.spb() >= REST { hand = other }
+            ahead += if hand == LEFT { 1 } else { -1 }
+            turn = hand
+            nth += 1
+            // The chart has it the other way round for the other hand.
+            if hand != n.hand { n = Note { hand, shape: n.shape % 2 + hand * 2, x: -n.x, angle: std.f32.PI - n.angle, ..n } }
+        }
+        let h = n.hand.to_u64()
+        // A hand that would cut the same cut again goes the whole way up instead, or down, and leans the third one.
+        let axis = axis_of(n.angle)
+        let was = hands[h]
+        let same = axis == was.axis && (n.y - was.y).abs() < 0.5
+        if same {
+            n.y = if was.y < 0.0 { was.y + 1.25 } else { was.y - 1.25 }
+            if was.stale % 3 == 2 && axis % 2 == 0 {
+                // Out and up, for either hand.
+                n.angle = if n.hand == LEFT { std.f32.PI * 0.75 } else { std.f32.PI * 0.25 }
+            }
+        }
+        if force > ALL_IN { n.y += 0.12 }
+        n.y = std.f32.clamp(n.y, -1.0, 1.0)
+        let lean = if force > ALL_IN { LEAN_FULL } else { LEAN_QUIET + (LEAN_FULL - LEAN_QUIET) * force * 0.7 }
+        let sway = lean * std.f32.sin(n.beat * std.f32.TAU / 16.0)
+        n.x = if s.one { std.f32.clamp(n.x + sway * 0.7, -0.75, 0.75) } else { inside(n.hand, n.x + sway) }
+        hands[h] = Last { beat: n.beat, y: n.y, axis: axis_of(n.angle), stale: if same { was.stale + 1 } else { 0 } }
+        out[i] = n
+        i += 1
+        if s.one { continue }
+
+        // Where it is loud, both hands come down on what is struck hardest.
+        let before = if i >= 2 { (n.beat - out[i - 2].beat) * t.spb() } else { 9.0 }
+        let after = if i < out.len() { (out[i].beat - n.beat) * t.spb() } else { 9.0 }
+        let hard = t.hit(std.f32.round(n.beat * 4.0).to_u64()) >= 5 || n.shape % 2 == 1
+        let both = two || (force > ALL_IN && hard && before >= REST && after >= REST && (n.beat - paired) * t.spb() >= apart)
+        if !both { continue }
+        let other = 1 - n.hand
+        let m = Note { hand: other, shape: n.shape % 2 + other * 2, x: inside(other, sway * 2.0 - n.x), angle: std.f32.PI - n.angle, ..n }
+        match pairs % 4 {
+            1 => {
+                // Both the same way, one over the other, as with a scythe.
+                m.angle = n.angle
+                let high = std.f32.clamp(n.y, -0.55, 0.55)
+                out[i - 1].y = high + if n.hand == LEFT { 0.42 } else { -0.42 }
+                m.y = high + if other == LEFT { 0.42 } else { -0.42 }
+            }
+            3 => {
+                // Arms wide and high.
+                out[i - 1].x = inside(n.hand, if n.hand == LEFT { -0.95f32 } else { 0.95 })
+                m.x = inside(other, if other == LEFT { -0.95f32 } else { 0.95 })
+                out[i - 1].y = 0.8
+                m.y = 0.8
+            }
+            _ => {}
+        }
+        if two { out[i] = m } else {
+            out.insert(i, m) catch { std.NotFound { .. } => {} }
+            // It was one hand's, and now it is both's, so the other hand goes on from here.
+            ahead += if other == LEFT { 1 } else { -1 }
+            turn = other
+        }
+        pairs += 1
+        paired = n.beat
+        i += 1
+        for k in [i - 2, i - 1] { hands[out[k].hand.to_u64()] = Last { beat: n.beat, y: out[k].y, axis: axis_of(out[k].angle), stale: 0 } }
+    }
+    hearts(t, s, mut out)
+}
+
+/// Keeps a shape on its own hand's side, and within reach.
+priv fn inside(hand: u32, x: f32) -> f32 { if hand == LEFT { std.f32.clamp(x, -1.0, -0.08) } else { std.f32.clamp(x, 0.08, 1.0) } }
+
+/// Where everything comes in, and on the last thing that is heard, one great clot takes the place of whatever was
+/// there. Either blade will do.
+priv fn hearts(t: Track, s: Setup, mut out: Vec<Note>) {
+    for bar in 1..t.energy.len() {
+        if !t.drops(bar) { continue }
+        let from = bar.to_f32() * 4.0
+        // Not every bar of a song that stops and starts.
+        let at = out.find_index { n => n.beat > from - 0.2 && n.beat < from + 1.2 } ?? continue
+        let last = out.find_index { n => n.big && (n.beat - from).abs() < 30.0 }
+        if last.is_none() { heart(t, s, mut out, at) }
+    }
+    if s.stop == NEVER && out.len() > 0 { heart(t, s, mut out, out.len() - 1) }
+}
+
+priv fn heart(t: Track, s: Setup, mut out: Vec<Note>, at: u64) {
+    let i = at
+    let beat = out[i].beat
+    if i + 1 < out.len() && out[i + 1].beat == beat { let _ = out.remove(i + 1) ?? out[i] }
+    if i > 0 && out[i - 1].beat == beat {
+        let _ = out.remove(i) ?? out[i - 1]
+        i -= 1
+    }
+    let n = out[i]
+    out[i] = Note { big: true, shape: GLOBE, x: 0.0, y: 0.1, ..n }
+    if s.one { return }
+    for k in 0..out.len() {
+        if k == i || (out[k].beat - beat).abs() * t.spb() > CLEARING || out[k].big { continue }
+        let side: f32 = if out[k].hand == LEFT { -1.0 } else { 1.0 }
+        out[k].x = side * std.f32.max(out[k].x.abs(), 0.86)
+    }
+}

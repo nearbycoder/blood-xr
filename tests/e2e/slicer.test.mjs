@@ -210,6 +210,9 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   await press(page, 'songs');
   await page.waitForTimeout(600);
   assert.equal((await screen(page)).screen, 'songs');
+  // A stranger is offered the gentle pace. This one is after more.
+  await press(page, 'pace', 1);
+  assert.equal(await page.evaluate(() => window.saved('pace')), '2');
   await press(page, 'play');
   await page.waitForFunction(() => window.look().beat > -20 && window.look().beat < 0, null, { timeout: 20_000 });
   await page.evaluate(() => { window.heard = {}; });
@@ -246,6 +249,9 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   assert.equal((await screen(page)).screen, 'results');
   assert.ok(heard[abi.SND_SLICE] > 80, `cut ${heard[abi.SND_SLICE]}`);
   assert.ok(best > 8000, `scored ${best}`);
+  // The grade goes on the list of songs, and nobody has to be shown how again.
+  assert.ok(Number(await page.evaluate((key) => window.saved(key), `mark ${song.file} 1`)) > 40);
+  assert.equal(await page.evaluate(() => window.saved('learnt')), '1');
 
   // Project observed depth back to the cutting plane on the host audio clock.
   // The mouse uses the single-hand chart, including unquantised attacks.
@@ -375,14 +381,15 @@ test('settings are kept for the next visit', async (t) => {
   await press(page, 'pace', 2);
   await press(page, 'words', 1);
   await press(page, 'calm', 0);
+  await press(page, 'losing', 1);
   await press(page, 'timing', 1);
   await press(page, 'volume', 8);
   await page.waitForTimeout(400);
   await shot(page, 'settings');
-  const kept = () => page.evaluate(() => ['pace', 'no-words', 'calm', 'timing', 'volume'].map((k) => window.saved(k)));
+  const kept = () => page.evaluate(() => ['pace', 'no-words', 'calm', 'timing', 'no-losing', 'volume'].map((k) => window.saved(k)));
   const all = await kept();
-  assert.deepEqual(all.slice(0, 4), ['3', '1', '1', '261']);
-  assert.ok(Number(all[4]) >= 5 && Number(all[4]) <= 7, `volume ${all[4]}`);
+  assert.deepEqual(all.slice(0, 5), ['3', '1', '1', '261', '1']);
+  assert.ok(Number(all[5]) >= 5 && Number(all[5]) <= 7, `volume ${all[5]}`);
   assert.deepEqual(errors, []);
 });
 

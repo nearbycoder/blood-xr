@@ -1,14 +1,17 @@
-/// The light a blade leaves behind it: strands along the way the edge went, brightest at the tip.
+/// The light a blade leaves behind it: one sheet along the way the edge went, brightest at the tip, and a hot
+/// thread where the tip was.
 ///
-/// Every strand is a run of long soft lights that overlap six deep, so there is no edge to see
-/// between one and the next, however fast the swing or low the frame rate.
+/// The sheet is close to the eyes and large, so it covers each pixel once. It fades by its normals: a glow is as
+/// bright as it faces the eye, so a corner that should be dark is turned away from it.
 namespace slicer
 
 const MARKS: u64 = 16
 /// Seconds it stays.
 const FADE: f32 = 0.17
 const SAMPLES: u64 = 22
-const STRANDS: u64 = 10
+/// Across the sheet, from the hilt to just past the tip: how far along the edge, and how bright.
+const ACROSS: [(f32, f32); 5] = [(0.0, 0.0), (0.45, 0.10), (0.80, 0.34), (0.99, 1.0), (1.05, 0.0)]
+const COLUMNS: u64 = 5
 
 @derive(Copy)
 priv struct Mark {
@@ -21,6 +24,9 @@ priv struct Mark {
 pub struct Trail { marks: Vec<Mark>, used: u64 }
 
 pub fn Trail.new() -> Trail { Trail { marks: Vec.filled(MARKS, Mark {}), used: 0 } }
+
+/// Room for one sheet.
+pub fn sheet_mesh(mut w: bxr.World) -> bxr.MeshId { w.stream_mesh((SAMPLES + 1) * COLUMNS, SAMPLES * (COLUMNS - 1) * 6, 4.0) }
 
 pub fn Trail.clear(mut t: Trail) { t.used = 0 }
 
@@ -62,29 +68,62 @@ priv fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, u: f32) ->
     b.scale(2.0 * u3 - 3.0 * u2 + 1.0).add(one.scale(u3 - 2.0 * u2 + u)).add(c.scale(3.0 * u2 - 2.0 * u3)).add(two.scale(u3 - u2))
 }
 
-pub fn Trail.draw(t: Trail, mut k: Kit, mut w: bxr.World, fire: math.Vec3, hot: math.Vec3) {
-    if t.used < 3 { return }
+/// Lays `sheet`, which is drawn with `mesh`, and the thread. `eye` is the player's head.
+pub fn Trail.draw(t: Trail, mut k: Kit, mut w: bxr.World, sheet: bxr.Entity, mesh: bxr.MeshId, eye: math.Vec3, fire: math.Vec3, hot: math.Vec3) {
+    let seen = t.used >= 3 && t.marks.any { m => m.age < FADE && m.fast > 0.02 }
+    w.set_shown(sheet, seen)
+    if !seen { return }
     let end = std.f32.min(FADE, t.marks[t.used - 1].age)
     let step = end / SAMPLES.to_f32()
-    let last = t.at(0.0)
+    // Written from the eye, so that the numbers stay small and the ball round it is where it is seen.
+    w.set_pos(sheet, eye)
+    w.set_color(sheet, tint(fire))
+    w.write_stream(mesh) { mut verts, mut tris =>
+        for i in 0..=SAMPLES {
+            let m = t.at(step * i.to_f32())
+            let left = 1.0 - i.to_f32() / SAMPLES.to_f32()
+            let shown = std.f32.clamp(m.fast, 0.0, 1.0) * left * left * (if i == 0 { 0.6f32 } else { 1.0 })
+            let side = m.b.sub(m.a).normalize_or_zero()
+            for c in 0..COLUMNS {
+                let (along, bright) = ACROSS[c]
+                let p = m.a.add(m.b.sub(m.a).scale(along)).sub(eye)
+                let to_eye = p.neg().normalize_or_zero()
+                let across = to_eye.cross(side).normalize_or_zero()
+                let faces = std.f32.sqrt(bright * shown)
+                let n = to_eye.scale(faces).add(across.scale(std.f32.sqrt(1.0 - faces * faces)))
+                let v = (i * COLUMNS + c) * 8
+                verts[v] = p.x
+                verts[v + 1] = p.y
+                verts[v + 2] = p.z
+                verts[v + 3] = n.x
+                verts[v + 4] = n.y
+                verts[v + 5] = n.z
+            }
+        }
+        let at: u64 = 0
+        for i in 0..SAMPLES {
+            for c in 0..COLUMNS - 1 {
+                let a = (i * COLUMNS + c).to_u32()
+                let b = a + COLUMNS.to_u32()
+                for x in [a, a + 1, b + 1, a, b + 1, b] {
+                    tris[at] = x
+                    at += 1
+                }
+            }
+        }
+        ((SAMPLES + 1) * COLUMNS, at)
+    }
+    let last = t.at(0.0).b
     for i in 1..=SAMPLES {
         let next = t.at(step * i.to_f32())
         let left = 1.0 - (i.to_f32() - 0.5) / SAMPLES.to_f32()
         let shown = next.fast * left * left
         if shown > 0.01 {
-            for s in 0..STRANDS {
-                // From the tip inwards, wider and fainter.
-                let in = s.to_f32() / (STRANDS - 1).to_f32()
-                let from = last.b.lerp(last.a, in)
-                let to = next.b.lerp(next.a, in)
-                let middle = from.lerp(to, 0.5)
-                let reach = to.sub(from).scale(3.0)
-                let wide = (if s == 0 { 0.012f32 } else { 0.085 + 0.045 * in }) * (0.35 + 0.65 * left)
-                let bright = if s == 0 { 1.1f32 } else { 0.016 * (1.0 - 0.75 * in) }
-                k.streak(mut w, middle.sub(reach), middle.add(reach), wide, if s == 0 { hot } else { fire }, bright * shown)
-            }
+            let reach = next.b.sub(last).scale(1.6)
+            let middle = last.lerp(next.b, 0.5)
+            k.streak(mut w, middle.sub(reach), middle.add(reach), 0.012 * (0.35 + 0.65 * left), hot, 1.6 * shown)
         }
-        last = next
+        last = next.b
     }
 }
 

@@ -85,6 +85,45 @@ const SOUNDS = {
       noise(out, random, { gain: 0.12, attack: 0.004, decay: 0.02, from: 260, q: 1, type: 'low' });
     },
   },
+  DEEP: {
+    says: 'Something large and heavy is opened.', rate: 7000, length: 0.42, level: -15,
+    make(out, random) {
+      thump(out, { gain: 1, from: 150, to: 44, drop: 0.04, decay: 0.09, drive: 2.6 });
+      squish(out, random, { slap: 1700, squelch: 260, bubbles: 10, length: 0.4 });
+    },
+  },
+  POP: {
+    says: 'An eye.', rate: 11000, length: 0.2, level: -16,
+    make(out, random) {
+      voice(out, { length: 0.05, hz: (t) => 240 + 9000 * t, gain: 1, overtones: [1, 0.3] });
+      noise(out, random, { at: 0.03, gain: 0.9, attack: 0.0008, decay: 0.02, from: 3000, to: 900, sweep: 0.05, q: 0.8 });
+      for (let i = 0; i < 5; i++) { const from = 600 + random() * 900; voice(out, { at: 0.06 + random() * 0.1, length: 0.02, hz: (t) => from * (1 + t * 30), gain: 0.3, overtones: [1] }); }
+    },
+  },
+  WHEEZE: {
+    says: 'The air goes out of a lung.', rate: 8000, length: 0.36, level: -18,
+    make(out, random) {
+      noise(out, random, { gain: 0.8, attack: 0.001, decay: 0.014, from: 3000, to: 900, sweep: 0.03, q: 0.7 });
+      noise(out, random, { at: 0.02, gain: 0.9, hump: 0.3, from: 1500, to: 480, sweep: 0.3, q: 2.2, flutter: 1.6 });
+      voice(out, { at: 0.03, length: 0.28, hz: (t) => 330 - 620 * t, gain: 0.35, overtones: [0.7, 0.5, 0.35, 0.2], rough: 0.7 });
+    },
+  },
+  CLAPS: {
+    says: 'A few pairs of gloves, some way off.', rate: 9000, length: 0.32, level: -19,
+    make(out, random) {
+      for (let i = 0; i < 6; i++) noise(out, random, { at: i * 0.046 + random() * 0.03, gain: 0.5 + random() * 0.5, attack: 0.001, decay: 0.012 + random() * 0.01, from: 900 + random() * 900, to: 700, q: 1.3 });
+    },
+  },
+  OOH: {
+    says: 'A house full of people draws its breath.', rate: 7000, length: 0.42, level: -17,
+    make(out, random) {
+      for (let i = 0; i < 7; i++) {
+        const from = 150 + random() * 190;
+        voice(out, { at: random() * 0.05, length: 0.3 + random() * 0.07, hz: (t) => from * (1.12 - 0.8 * t), gain: 0.2, overtones: [0.7, 1, 0.55, 0.16, 0.1], rough: 0.15 });
+      }
+      noise(out, random, { gain: 0.18, hump: 0.36, from: 900, to: 600, sweep: 0.3, q: 1 });
+    },
+  },
   HISS: {
     says: 'Acid on tile.', rate: 11000, length: 0.27, level: -20,
     make(out, random) {
