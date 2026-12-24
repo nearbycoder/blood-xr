@@ -111,7 +111,7 @@ export const parts = {
       return some.length ? `<div class="vein">
           <h3>${name}</h3>
           <ul>
-            ${some.map((w) => `<li><a class="drop" href="${up}site/demos/#${w.id}"><span>${picture(w, up, '160px')}</span>${text(w.name)}${w.fresh ? ' <em>new</em>' : ''}</a></li>`).join('\n            ')}
+            ${some.map((w) => `<li><a class="drop" href="${up}site/demos/#${w.id}"><span>${picture(w, up, '160px')}</span><b>${text(w.name)}</b>${w.fresh ? ' <em>new</em>' : ''}</a></li>`).join('\n            ')}
           </ul>
         </div>` : '';
     }).join('\n        ');

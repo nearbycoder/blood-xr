@@ -90,6 +90,9 @@ export class Gallery {
       const chamber = box.querySelector('.chamber');
       chamber.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') { this.#over = world; this.look(); } });
       chamber.addEventListener('pointerleave', () => { if (this.#over === world) this.#over = null; });
+      // Of worlds side by side only one is in the middle, so keys can choose between them as a pointer does.
+      box.addEventListener('focusin', () => { if (!still.matches) { this.#over = world; this.look(); } });
+      box.addEventListener('focusout', () => { if (this.#over === world) this.#over = null; });
       box.querySelector('.chamber > button')?.addEventListener('click', (e) => this.show(world, e));
       for (const b of box.querySelectorAll('[data-open]')) b.addEventListener('click', (e) => this.show(world, e));
       for (const b of box.querySelectorAll('[data-shut]')) b.addEventListener('click', (e) => this.hide(e));
@@ -110,7 +113,10 @@ export class Gallery {
       world.away = bottom < -40 || top > h + 40;
       const off = Math.abs((top + bottom) / 2 - h / 2);
       if (off < least) [best, least] = [world, off];
-      if (world.away) world.stop();
+      if (world.away) {
+        world.stop();
+        if (this.#over === world) this.#over = null;
+      }
     }
     const want = this.#over ?? (still.matches || navigator.connection?.saveData || document.documentElement.classList.contains('tired') ? null : best);
     if (want === this.#due) return;

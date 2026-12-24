@@ -123,7 +123,7 @@ test('the front page runs, wet, and without an error', async (t) => {
 
 /** What can't be read of what is in the window now: words on something too close to their own colour. */
 async function unreadable(p, where) {
-  const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go, .drop, .drop em):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
+  const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go, .drop b, .drop em):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
     // Where its letters are: a button's corners are not behind any.
     const range = document.createRange();
     range.selectNodeContents(e);
@@ -257,7 +257,15 @@ test('worlds wake as they are reached, never more than two at once', async (t) =
   const running = () => p.evaluate(() => [...document.querySelectorAll('blood-xr')].filter((v) => v.state !== 'idle').length);
   const many = await p.locator('.world').count();
   for (let i = 0; i < many; i++) {
-    await p.locator('.world').nth(i).locator('.chamber').evaluate((e) => e.scrollIntoView({ block: 'center' }));
+    const world = p.locator('.world').nth(i), chamber = world.locator('.chamber');
+    await chamber.evaluate((e) => e.scrollIntoView({ block: 'center' }));
+    // One alone wakes by itself. Of those side by side, the one that is pointed at or that keys have come to.
+    if (await world.evaluate((e) => e.classList.contains('first'))) await p.mouse.move(2, 360);
+    else if (i % 2) await chamber.hover();
+    else {
+      await p.mouse.move(2, 360);
+      await world.locator('.about [data-open]').focus();
+    }
     await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i);
     assert.ok(await running() <= 2);
   }
@@ -301,7 +309,7 @@ test('the pencil is there once a world is opened, and Escape leaves it before it
   await settled(p);
   const world = p.locator('.world').last();
   const pencil = world.locator('blood-xr .change');
-  await world.scrollIntoViewIfNeeded();
+  await world.locator('.chamber').hover();
   await p.waitForFunction(() => [...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').state === 'running');
   assert.equal(await pencil.isVisible(), false, 'not on a picture of a world');
   await world.locator('[data-open]').click();
