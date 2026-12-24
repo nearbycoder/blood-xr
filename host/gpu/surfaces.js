@@ -3,6 +3,10 @@
 
 export const SURFACES = /* wgsl */ `
 @group(1) @binding(3) var noise: texture_2d<f32>;
+// The other pictures of SHADE_FINE: which way it leans, its finish, and the room around it.
+@group(1) @binding(4) var shape: texture_2d<f32>;
+@group(1) @binding(5) var finish_tex: texture_2d<f32>;
+@group(1) @binding(6) var room_tex: texture_2d<f32>;
 
 const WORN = 80u;
 const STONE = 8u;
@@ -10,6 +14,7 @@ const WATER = 9u;
 const BEAM = 10u;
 const THIN = 11u;
 const INLAY = 12u;
+const FINE = 90u;
 
 // Turns a unit quad towards the eye around its own Y axis. Gives the point in the world.
 fn beam_corner(at: vec3f, axis: vec3f, eye: vec3f, size: vec3f, corner: vec2f) -> vec3f {
@@ -27,14 +32,15 @@ fn pattern(p: vec2f) -> vec4f { return textureSample(noise, tex_sampler, p); }
 // the middle, so the ray is followed to the wall first and that place is looked up. The mip level comes
 // from how fast the direction turns, because the folds of the picture would throw off the texture unit.
 fn look(room: i32, at: vec3f, dir: vec3f, rough: f32) -> vec3f {
-  if (!TEXTURED || textureDimensions(tex, 0).x < 2u) { return vec3f(sky(real(dir.y), real(rough))); }
+  let wide = select(textureDimensions(tex, 0), textureDimensions(room_tex, 0), SHADE == FINE);
+  if (!TEXTURED || wide.x < 2u) { return vec3f(sky(real(dir.y), real(rough))); }
   let half_size = view.rooms[room * 2 + 1].xyz;
   let p = at - view.rooms[room * 2].xyz;
   let inv = 1.0 / (dir + select(vec3f(0.0), vec3f(2e-5), abs(dir) < vec3f(1e-5)));
   let far = max((half_size - p) * inv, (-half_size - p) * inv);
   var d = p + dir * max(min(far.x, min(far.y, far.z)), 0.0);
   d /= max(length(d), 1e-4);
-  let size = f32(textureDimensions(tex, 0).y);
+  let size = f32(wide.y);
   let turned = max(length(dpdx(d)), length(dpdy(d))) * size * 0.5;
   let level = max(log2(max(turned, 1.0)), rough * 6.5);
   var o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
@@ -42,7 +48,9 @@ fn look(room: i32, at: vec3f, dir: vec3f, rough: f32) -> vec3f {
   // Off the edge, where a small mip mixes in the light map next to it.
   let edge = 1.0 - 1.5 * exp2(level) / size;
   o = clamp(o, vec2f(-edge), vec2f(edge)) * 0.5 + 0.5;
-  return unfold_light(textureSampleLevel(tex, tex_sampler, vec2f(0.5 + 0.5 * o.x, o.y), level).rgb);
+  let place = vec2f(0.5 + 0.5 * o.x, o.y);
+  if (SHADE == FINE) { return unfold_light(textureSampleLevel(room_tex, tex_sampler, place, level).rgb); }
+  return unfold_light(textureSampleLevel(tex, tex_sampler, place, level).rgb);
 }
 
 // The moving lamp on a surface: how much arrives, and a highlight in x.
@@ -262,5 +270,88 @@ fn inlay(tint: vec3f, uv: vec2f, world: vec3f, n: vec3f, v: vec3f) -> vec4f {
   // A dark seam where the metal meets the stone.
   c *= smoothstep(0.42, 0.54, edge);
   return vec4f(c, smoothstep(0.42 - w, 0.42 + w, edge));
+}
+
+// Unpacks the tangent that a mesh for SHADE_FINE keeps in the last bits of its uvs.
+fn tangent_of(normal: vec3f, uv: vec2f) -> vec4f {
+  let last = fract(uv * 32768.0);
+  let n = normalize(normal);
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let turn = last.x * 6.2831853;
+  return vec4f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x) * cos(turn) + vec3f(b, s + n.y * n.y * a, -n.y) * sin(turn), select(-1.0, 1.0, last.y < 0.5));
+}
+
+fn bright(n: vec3f, h: vec3f, lh: f32, a: f32) -> f32 {
+  let nxh = cross(n, h);
+  let nh = max(dot(n, h), 0.0);
+  let d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  return min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+}
+
+fn fine(tint: vec3f, uv: vec2f, local: vec3f, world: vec3f, flat_n: vec3f, tangent: vec4f, v: vec3f) -> vec3f {
+  var base = tint * textureSample(tex, tex_sampler, uv).rgb;
+  let lean = textureSample(shape, tex_sampler, uv);
+  let finish = textureSample(finish_tex, tex_sampler, uv).rgb;
+  var slope = select(vec2f(0.0), (lean.ra * 255.0 - 128.0) / 127.0, textureDimensions(shape, 0).x > 1u);
+  let open = finish.r;
+  let metal = finish.b;
+
+  // The grain that shows when it is held up to the eye, laid on from the side it faces most.
+  let axis = abs(cross(dpdx(local), dpdy(local)));
+  let q = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z)) / material.params.z;
+  let grain = pattern(q);
+  let smear = pattern(q * 0.11 + 0.37).g - 0.5;
+  slope += (grain.ba - 0.5) * material.params.w * mix(0.55, 0.22, metal);
+  // Metal shows where it was touched. The rest is only a little uneven.
+  var rough = finish.g * material.roughness + ((grain.g - 0.5) * 0.30 + smear * mix(0.10, 0.34, metal)) * material.params.w * finish.g;
+  rough = clamp(rough, 0.10, 1.0);
+  base *= 1.0 + (grain.g - 0.5) * 0.35 * material.params.w * (1.0 - metal);
+
+  let t = normalize(tangent.xyz - flat_n * dot(flat_n, tangent.xyz));
+  let b = cross(flat_n, t) * tangent.w;
+  let n = normalize(t * slope.x + b * slope.y + flat_n * sqrt(max(1.0 - dot(slope, slope), 0.04)));
+
+  // Widen the highlight where the normal turns quickly inside a pixel, or it shimmers in a headset.
+  let dx = dpdx(n);
+  let dy = dpdy(n);
+  let turning = min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18);
+  let a = sqrt(min(rough * rough * rough * rough + turning, 1.0));
+  rough = sqrt(a);
+
+  let f0 = mix(vec3f(0.04), base, metal);
+  let diffuse = base * (1.0 - metal);
+  let nv = clamp(dot(n, v), 0.0, 1.0);
+  let room = i32(material.params.y) - 1;
+  let r = reflect(-v, n);
+  var around = vec3f(ambient(real(n.y)));
+  var mirror = mix(vec3f(sky(real(r.y), real(rough))), vec3f(ambient(real(r.y))), rough * rough);
+  if (room >= 0) {
+    around = look(room, world, n, 1.0);
+    mirror = look(room, world, r, rough);
+  }
+  // Light goes round between bright surfaces, so they darken less.
+  var c = diffuse * around * open / (1.0 - (1.0 - open) * diffuse * 0.8);
+  // Karis's fit of the environment BRDF, and Lagarde's of how much of a mirror a hollow leaves open.
+  let k = rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+  let edge = min(k.x * k.x, exp2(-9.28 * nv)) * k.x + k.y;
+  let shine = clamp(pow(nv + open, exp2(-14.0 * rough - 1.0)) - 1.0 + open, 0.0, 1.0);
+  c += mirror * (f0 * (k.z - 1.04 * edge) + (k.w + 1.04 * edge)) * shine;
+
+  // The sun, and the lamp that moves.
+  let hollow = smoothstep(0.08, 0.5, open);
+  var h = normalize(view.to_sun + v);
+  c += (diffuse + f0 * bright(n, h, max(dot(view.to_sun, h), 0.0), a)) * view.sun_color * max(dot(n, view.to_sun), 0.0) * hollow;
+  let to = view.lamp.xyz - world;
+  let d2 = dot(to, to);
+  if (d2 * view.lamp.w < 1.0) {
+    var fall = 1.0 - d2 * view.lamp.w;
+    fall = fall * fall / (d2 + 0.12);
+    let l = to * inverseSqrt(d2 + 1e-6);
+    h = normalize(l + v);
+    c += (diffuse + f0 * bright(n, h, max(dot(l, h), 0.0), a)) * view.lamp_color.rgb * fall * max(dot(n, l), 0.0) * hollow;
+  }
+  return c;
 }
 `;

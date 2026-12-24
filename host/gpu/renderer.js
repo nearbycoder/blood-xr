@@ -203,7 +203,7 @@ class GPURenderer {
         { binding: 0, visibility: VS | FS, buffer: { minBindingSize: abi.MATERIAL_STRIDE * 4 } },
         { binding: 1, visibility: FS, sampler: {} },
         { binding: 2, visibility: FS, texture: {} },
-        { binding: 3, visibility: FS, texture: {} },
+        ...[3, 4, 5, 6].map((binding) => ({ binding, visibility: FS, texture: {} })),
       ],
     });
     this.layout = device.createPipelineLayout({ bindGroupLayouts: [this.viewLayout, this.materialLayout] });
@@ -395,8 +395,8 @@ class GPURenderer {
       this.#fillDefaults(shade, to);
       const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
-      if (shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
-      const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
+      if (shade === abi.SHADE_WORN || shade === abi.SHADE_FINE || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
+      const material = (this.materials[i] ??= { key: -1, texture: -1, room: -1, transparent: false, morph: false, group: null });
       const flags = table[from + abi.MAT_FLAGS];
       const key = pipelineKey(shade, flags, texture > 0, table[from + abi.MAT_PARAMS + 1]) | (flags & abi.MATF_ROUND ? ROUND : 0);
       if (material.key !== key) {
@@ -408,8 +408,11 @@ class GPURenderer {
           this.#usePipelines(set);
         }
       }
-      if (material.texture !== texture) {
+      // The other two pictures of a fine thing come after its texture, and a parameter names the room's.
+      const room = shade === abi.SHADE_FINE ? table[from + abi.MAT_PARAMS] : -1;
+      if (material.texture !== texture || material.room !== room) {
         material.texture = texture;
+        material.room = room;
         this.#bindMaterial(i);
       }
       if (texture === abi.TEX_FONT) this.#loadFont();
@@ -457,6 +460,8 @@ class GPURenderer {
         { binding: 1, resource: font ? this.fontSampler : this.imageSampler },
         { binding: 2, resource: texture.createView() },
         { binding: 3, resource: (this.noise ?? this.white).createView() },
+        ...[material.texture + 1, material.texture + 2, material.room].map((id, k) => (
+          { binding: 4 + k, resource: ((material.room >= 0 && this.textures[id]) || this.white).createView() })),
       ],
     });
     this.epoch++;
@@ -481,7 +486,10 @@ class GPURenderer {
     }
     if (texture === old) return;
     this.textures[id] = texture;
-    for (let i = 0; i < this.materials.length; i++) if (this.materials[i]?.texture === id) this.#bindMaterial(i);
+    for (let i = 0; i < this.materials.length; i++) {
+      const { texture: of = -1, room = -1 } = this.materials[i] ?? {};
+      if (of === id || (room >= 0 && (room === id || of + 1 === id || of + 2 === id))) this.#bindMaterial(i);
+    }
     old?.destroy();
   }
 
