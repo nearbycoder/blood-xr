@@ -57,6 +57,9 @@ pub struct Range {
     pub blocks: Vec<Block>
     pub fixed: Vec<bxr.Entity> = []
     pub tail: f32 = 0.0
+    /// The bowl of sky, by its place in `fixed`, and its picture.
+    sky: u64 = 0
+    picture: u32 = 0
 }
 
 /// One side of a box, as a grid of points about `cell` metres apart.
@@ -303,7 +306,9 @@ priv fn heap(mut s: Shell, a: math.Vec3, b: math.Vec3, back: math.Vec3, high: f3
             let v = j.to_f32() / rows.to_f32()
             let p = a.add(along.scale(u))
             let rough = bxr.geo.fbm2(7, p.x * 0.35 + v * 3.0, p.z * 0.35 + v * 1.7, 3)
-            let rise = std.f32.sin(v * std.f32.HALF_PI) * high * (1.0 + rough * 0.28)
+            // It runs out into the grass at its ends.
+            let end = std.f32.clamp(std.f32.min(u, 1.0 - u) * along.length() / 5.0, 0.0, 1.0)
+            let rise = std.f32.sin(v * std.f32.HALF_PI) * high * (1.0 + rough * 0.28) * end * end * (3.0 - 2.0 * end)
             points.push(p.add(back.scale(v * deep + rough * 0.4 * v)).add(v3(0.0, rise, 0.0)))
         }
     }
@@ -333,6 +338,7 @@ priv fn heap(mut s: Shell, a: math.Vec3, b: math.Vec3, back: math.Vec3, high: f3
 
 /// Ways to look, spread evenly over a half ball about +Y and closer together near it, so each counts the same.
 priv const RAYS: u64 = 40
+priv const SOFT: u64 = 16
 priv fn directions() -> Vec<math.Vec3> {
     let out: Vec<math.Vec3> = []
     for i in 0..RAYS {
@@ -429,12 +435,13 @@ priv fn light(mut m: bxr.geo.Mesh, screens: [math.Aabb], sky: [math.Vec3], open_
         let c = sum.scale(1.0 / RAYS.to_f32())
         let faces = n.dot(toward)
         if faces > 0.0 {
-            // Three rays for a soft edge.
+            // The light around the corner of the grid and not only at it, or the edge of a shadow climbs in steps.
             let lit: f32 = 0.0
-            for k in 0..3u64 {
-                let a = k.to_f32() * 2.094
-                let way = toward.add(v3(0.0, std.f32.cos(a), std.f32.sin(a)).scale(0.006)).normalize_or_zero()
-                if meets(screens, from, way) > 1.0e8 { lit += 0.3333 }
+            let side = frame(n, v3(0.31, 0.77, 0.55))
+            for k in 0..SOFT {
+                let r = std.f32.sqrt((k.to_f32() + 0.5) / SOFT.to_f32()) * 0.17
+                let a = k.to_f32() * 2.399963
+                if meets(screens, from.add(side.mul_vec3(v3(r * std.f32.cos(a), r * std.f32.sin(a), 0.0))), toward) > 1.0e8 { lit += 1.0 / SOFT.to_f32() }
             }
             if open_air { lit *= dapple(p) }
             c = c.add(SUNLIGHT.scale(lit * faces))
@@ -509,7 +516,7 @@ priv fn Range.around(mut r: Range, mut w: bxr.World) {
             let u = i.to_f32() / across.to_f32()
             let a = u * std.f32.TAU
             let d = v3(std.f32.sin(a) * std.f32.cos(up), std.f32.sin(up), -std.f32.cos(a) * std.f32.cos(up))
-            let _ = m.vertex(d.scale(96.0), d.neg(), u, v)
+            let _ = m.vertex(d.scale(96.0), d.neg(), u, 1.0 - v)
             if i > 0 && j > 0 {
                 let k = m.vertex_count().to_u32() - 1
                 let low = k - across - 1
@@ -518,10 +525,19 @@ priv fn Range.around(mut r: Range, mut w: bxr.World) {
             }
         }
     }
-    let paint = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED, texture: w.load_texture("around.webp"), color: math.Vec3.splat(6.0 / 0.92) })
+    r.picture = w.load_texture("around.webp")
+    let paint = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED, texture: r.picture, color: math.Vec3.splat(6.0 / 0.92) })
     let e = w.spawn(w.mesh(move m), paint, v3(0.0, 1.55, 0.0))
     w.set_name(e, "sky")
+    // A picture that hasn't come yet is white, and a white sky is worse than the plain one behind it.
+    w.set_shown(e, false)
+    r.sky = r.fixed.len()
     r.fixed.push(e)
+}
+
+pub fn Range.arrive(r: Range, mut w: bxr.World) {
+    let e = r.fixed[r.sky]
+    if !w.shown(e) && w.texture_ready(r.picture) { w.set_shown(e, true) }
 }
 
 /// Grass that stands up, thick along the lane and thinner further out. All of it is a few meshes.
