@@ -25,7 +25,7 @@ const REFRESH = 2000;
 export class Companion {
   #live; #app; #sent = {}; #log; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
   #target = null; #choices = []; #tries = new Map(); #page = 0;
-  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false; #before = null;
+  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = 'truefalse'; #busy = false; #doing = false; #talked = false; #before = null;
   /** The job whose steps are in the place of the conversation, and what the list of jobs last said. */
   #job = null; #jobs = ''; #listed = 0;
   panel = null;
@@ -38,7 +38,7 @@ export class Companion {
     live.log.addEventListener('change', () => this.#show());
     live.jobs.addEventListener('change', () => { if (this.#job && !live.jobs.get(this.#job)) this.#back(); this.#show(); });
     live.addEventListener('state', () => {
-      const { asks } = live.state.agent;
+      const { agent } = live.state, asks = `${agent.asks}${agent.always}`;
       if (asks !== this.#asks) {
         this.#asks = asks;
         // The list it was changed in shows how it is now.
@@ -233,7 +233,7 @@ export class Companion {
       name: this.#job ? this.#live.jobs.get(this.#job).title : name, model: state.agent.model ?? '', voice: this.#voiceName(state), status, about, change: state.change || 'Nothing has been changed yet.',
       phase: PHASES[state.phase], speech: !mute, button: mute ? 'No speech here' : state.talking ? 'Listening' : 'Hold to talk',
       undo: state.canUndo, redo: state.canRedo, stop: state.agent.working, switch: state.agents.length > 1,
-      ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text },
+      ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text, yes: state.ask.yes, no: state.ask.no },
       wrist: this.#wrist(state, name, about, status),
       jobs: this.#job ? 'Back' : this.#live.jobs.sign,
       mark: state.agent.id && state.agent.asks === false ? 'Approves everything' : '',
@@ -450,7 +450,12 @@ export class Companion {
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);
-      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: live.state.agent.web ? 'On, but it asks after reading the web' : 'On. It never asks', chosen: true }],
+      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: live.state.agent.always ? 'On. It never asks' : 'On, except after reading the web', chosen: true }],
+      // Apart, so that nobody who wants to end the one turns on the other.
+      ...(live.state.agent.asks ? [] : [['After the web too', () => {
+        this.#asked = performance.now();
+        live.setAsking(false, !live.state.agent.always);
+      }, live.state.agent.always ? { about: 'A page could mislead it', chosen: true } : { about: 'Off. It asks you once' }]]),
       ['Show', () => this.#levels(), { about: LEVELS.find(([level]) => level === live.log.level)[1] }],
       ['New conversation', () => { live.renew(); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
       // Wanted rarely, so after all else.

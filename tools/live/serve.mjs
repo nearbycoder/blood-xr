@@ -72,9 +72,10 @@ export async function serveLive(argv) {
 
   // Without --agent nothing can be started from a page.
   let pending = null;
+  const asks = new Map();
   if (asked.agent || own) {
     const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort, allowAll: asked.allowAll });
-    const warn = () => say(host.state.asks ? 'It asks before it runs a command or changes a file outside the tools for the world.' : 'It does NOT ask first: whoever is paired can have it run commands and change files on this computer. The agent\'s panel in the world can change that.');
+    const warn = () => say(host.state.asks ? 'It asks before it runs a command or changes a file outside the tools for the world.' : 'It does NOT ask first: whoever is paired can have it run commands and change files on this computer. The agent\'s panel in the world can change that.' + (host.state.always ? ' That goes for after it has read the web too.' : ' After it has read the web, you are asked once whether that goes on.'));
     if (!host.state.asks) warn();
     host.on('asking', warn);
     host.on('allowed', (r) => say(`${r.name}, without asking: ${r.title}${r.text ? `\n${r.text}` : ''}`));
@@ -86,8 +87,8 @@ export async function serveLive(argv) {
       last = s.state;
     });
     host.on('model', (m) => say(`${m.name} uses ${m.model}${m.effort ? `, ${m.effort} effort` : ''}.`));
-    host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${[r.text, r.details].filter(Boolean).join('\n')}\nAnswer in the page or the headset, or type yes or no here.`); });
-    host.on('resolved', (id, allowed) => { if (pending === id) pending = null; say(allowed ? 'Allowed, this once.' : 'Refused.'); });
+    host.on('request', (r) => { pending = r.id; asks.set(r.id, r.what); say(`\n${r.name} asks: ${r.title}\n${[r.text, r.details].filter(Boolean).join('\n')}\nAnswer in the page or the headset, or type yes or no here.`); });
+    host.on('resolved', (id, allowed) => { const what = asks.get(id); asks.delete(id); if (pending === id) pending = null; say(what === 'standing' ? (allowed ? 'It goes on without asking.' : 'It asks each time.') : allowed ? 'Allowed, this once.' : 'Refused.'); });
     host.on('trouble', (text) => say(text));
     host.find();
     if (own || asked.agent !== 'ask') await host.choose(own?.id ?? asked.agent);

@@ -248,7 +248,12 @@ test('a list with a chosen one and small print, and approving everything', { tim
   await page.evaluate(() => me.frames(10));
   await png('approves');
   assert.deepEqual(await page.evaluate(() => used), ['sonnet', false]);
+  await page.evaluate(() => app.live.addEventListener('asking', (e) => { used.push(e.detail.always); app.live.setAgent({ always: e.detail.always === true }); }));
+  await press(item(n, 8, 1, [3]));
+  await page.evaluate(() => me.frames(10));
+  await png('approves-after-the-web');
+  assert.deepEqual(await page.evaluate(() => used), ['sonnet', false, false, true]);
   await press(item(n, 7, 1, [3]));
-  assert.deepEqual(await page.evaluate(() => used), ['sonnet', false, true]);
+  assert.deepEqual(await page.evaluate(() => used.slice(4)), [true, undefined], 'the first ends both');
   assert.deepEqual(errors, []);
 });

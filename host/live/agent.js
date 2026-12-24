@@ -7,9 +7,9 @@
 //   'state'     { state, agent, name, queued, choices, error }   state: off, starting, ready, working, waiting, failed
 //   'models'    { agent, model, effort, models }   what it can use and uses now
 //   'progress'  { turn, text } or { turn, doing } or { turn, done, stopped }
-//   'request'   { id, name, what, title, text, details, seconds }
+//   'request'   { id, name, what, title, text, details, seconds, yes, no }   the last two only when the buttons say something else
 //   'resolved'  { id, allowed }
-//   agent.choose(id), agent.stop(), agent.use(model, effort), agent.asking(on), agent.renew(), agent.answer(id, allow)
+//   agent.choose(id), agent.stop(), agent.use(model, effort), agent.asking(on, always), agent.renew(), agent.answer(id, allow)
 
 const BUSY = ['starting', 'working', 'waiting'];
 
@@ -33,7 +33,7 @@ class Agent extends EventTarget {
     live.addEventListener('lost', () => this.#drop());
     live.addEventListener('choose', (e) => { if (e.detail.id) this.choose(e.detail.id); });
     live.addEventListener('model', ({ detail }) => this.use(detail.model, detail.effort));
-    live.addEventListener('asking', ({ detail }) => this.asking(detail.on));
+    live.addEventListener('asking', ({ detail }) => this.asking(detail.on, detail.always));
     live.addEventListener('stop', () => this.stop());
     live.addEventListener('renew', () => this.renew());
     live.addEventListener('decision', ({ detail }) => {
@@ -67,7 +67,7 @@ class Agent extends EventTarget {
     if (!agent && agents.length) agents.unshift({ id: '', name: 'Choose an agent' });
     const m = this.models?.agent === agent ? this.models : null;
     this.#live?.setAgent({
-      id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents, model: this.state.model ?? '', asks: this.state.asks !== false, web: this.state.web === true,
+      id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents, model: this.state.model ?? '', asks: this.state.asks !== false, always: this.state.always === true,
       models: { list: m?.models ?? [], model: m?.model ?? '', effort: m?.effort ?? '' },
     });
   }
@@ -80,6 +80,7 @@ class Agent extends EventTarget {
     this.#asked = next.id;
     this.#live.ask({
       id: next.id, title: `${next.name} asks: ${next.title}`, text: [next.text, next.details].filter(Boolean).join('\n\n'),
+      ...(next.yes ? { yes: next.yes, no: next.no } : {}),
       seconds: Math.max(0, (next.until - performance.now()) / 1000),
     });
   }
@@ -92,8 +93,8 @@ class Agent extends EventTarget {
   #send(message) { this.#live?.send({ type: 'agent', ...message }); }
   choose(agent) { this.#send({ do: 'choose', agent }); }
   use(model, effort) { this.#send({ do: 'model', model, effort }); }
-  /** Off, whatever the agent wants to do on the computer is allowed without a question. */
-  asking(on) { this.#send({ do: 'asking', on: on !== false }); }
+  /** Off, whatever the agent wants to do on the computer is allowed without a question. `always` says whether after reading the web too. */
+  asking(on, always) { this.#send({ do: 'asking', on: on !== false, ...(typeof always === 'boolean' ? { always } : {}) }); }
   stop() { this.#send({ do: 'stop' }); }
   /** A new conversation with the same agent. */
   renew() { this.#send({ do: 'new' }); }

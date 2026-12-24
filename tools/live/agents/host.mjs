@@ -44,6 +44,8 @@ export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #exes = new Map(); #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #stopping = false; #forgetting = false; #closed = false;
   #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #ways; #web = new Set();
+  /** The open question whether to go on without asking after the web was read, and whether they said to ask each time. */
+  #standing = null; #each = false;
   #home; #journal = null; #lost = false;
   /** The conversation, and one that stands ready to take its place. */
   #main = null; #waking = null; #single = false; #leaving = null; #left = null; #going = null;
@@ -118,7 +120,7 @@ export class Host extends EventEmitter {
   get state() {
     return {
       type: 'agent_state', state: this.#state, agent: this.#app?.id ?? null, name: this.#app?.name ?? null, queued: this.#queue.length,
-      choices: this.#found ?? [], asks: this.#choices.asking, web: this.#fromWeb, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
+      choices: this.#found ?? [], asks: this.#choices.asking, always: this.#choices.always, web: this.#fromWeb, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
     };
   }
 
@@ -169,7 +171,7 @@ export class Host extends EventEmitter {
       const app = this.#apps.find((a) => a.id === id);
       if (!app) throw new AgentFault('failed', `There is no agent "${String(id).slice(0, 40)}". There are: ${this.#apps.map((a) => a.id).join(', ')}.`);
       await this.#leave();
-      if (this.#forgetting) { this.#remember(app.id, null); this.#journal?.clear(); }
+      if (this.#forgetting) { this.#remember(app.id, null); this.#journal?.clear(); this.#each = false; }
       this.#forgetting = false;
       if (this.#app && this.#app !== app) this.#options = {};
       if (this.#app !== app) { this.#using = NOTHING; this.#single = false; this.#turnTo(app); }
@@ -225,7 +227,7 @@ export class Host extends EventEmitter {
     if (m.do === 'stop') this.stop();
     else if (m.do === 'choose' && typeof m.agent === 'string') this.choose(m.agent).catch(() => {});
     else if (m.do === 'model') this.use(m);
-    else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on);
+    else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on, m.always);
     else if (m.do === 'new') this.forget().catch(() => {});
     else if (m.do === 'answer') this.answer(m.id, m.allow === true);
     else if (m.do === 'job' && ['stop', 'undo', 'put'].includes(m.what)) this.#jobs.steer({ job: m.job, do: m.what }).catch((e) => peer?.ws.send(JSON.stringify({ type: 'note', text: e.message })));
@@ -258,10 +260,19 @@ export class Host extends EventEmitter {
     return true;
   }
 
-  /** Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it comes, and what is waiting now too. */
-  asking(on) {
+  /**
+   * Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it
+   * comes, and what is waiting now too. `always` says whether that goes for what has read the web as well;
+   * left out, it stays as it was. Only a page of the person's or their answer leads here with it.
+   */
+  asking(on, always) {
     this.#choices.asking = on;
-    if (!on) for (const [id, { session }] of [...this.#requests]) if (!session.web) this.answer(id, true);
+    if (on) this.#choices.always = false; else if (typeof always === 'boolean') this.#choices.always = always;
+    this.#each = false;
+    const { always: all } = this.#choices;
+    for (const [id, r] of [...this.#requests]) {
+      if (r.standing) { if (on || all) this.#resolve(id, !on); } else if (!on && (all || !r.session.web)) this.#resolve(id, true);
+    }
     this.#bridge.tell(this.state);
     this.emit('asking', on);
   }
@@ -289,7 +300,7 @@ export class Host extends EventEmitter {
     this.#main.stop();
   }
 
-  #refuse(session) { for (const [id, r] of [...this.#requests]) if (r.session === session) this.answer(id, false); }
+  #refuse(session) { for (const [id, r] of [...this.#requests]) if (r.session === session) this.#resolve(id, false); }
 
   #said(m) {
     if (!this.#app || this.#closed) return;
@@ -580,7 +591,9 @@ export class Host extends EventEmitter {
     const { job } = session;
     // Between turns there is nobody's request to act on.
     if (!session.busy || session.stopping) return false;
-    if (!this.#choices.asking && !session.web) {
+    // The setting is theirs, but it may be from before anything had been read. So it is put to them once.
+    while (!this.#settled(session)) if (await (this.#standing ??= this.#stand(session)) === 'late' || !session.busy || session.stopping) return false;
+    if (this.#free(session)) {
       this.emit('allowed', { name: session.app.name, title: visible(title), text: visible(String(text ?? '')) });
       return true;
     }
@@ -590,12 +603,40 @@ export class Host extends EventEmitter {
       this.#bridge.tell({ type: 'note', text: `${session.app.name} wanted to do something too long to show here in full, so it was refused.` });
       return false;
     }
-    const id = randomBytes(9).toString('base64url');
-    const message = { type: 'agent_request', id, name: job ? `${session.app.name}, in the background` : session.app.name, ...(job ? { job: job.id } : {}), what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
+    return (await this.#put(session, { name: job ? `${session.app.name}, in the background` : session.app.name, what, title: visible(title), text: shown, details })) === true;
+  }
+
+  #free(session) { return !this.#choices.asking && (!session.web || this.#choices.always); }
+  #settled(session) { return this.#choices.asking || this.#each || this.#free(session); }
+
+  /**
+   * Asks whether "approve everything" goes for what has read the web too. The words are ours, with
+   * nothing in them from the agent. Every session that needs to know waits for the one answer.
+   * Resolves to 'late' when nobody answered.
+   */
+  async #stand(session) {
+    try {
+      const there = session.job ? await this.#somebody(session) : this.#bridge.peers.includes(session.speaker);
+      if (!there) return 'late';
+      if (this.#settled(session)) return null;
+      const { name } = session.app;
+      const answer = await this.#put(session, {
+        name: 'Blood XR', what: 'standing', title: 'keep approving everything?', yes: 'Approve everything', no: 'Ask each time', details: '',
+        text: `${name} has read something from the web. A page can hide orders in it, such as to run a command or to send your files somewhere, and an agent may obey them.\n\nWith "Approve everything" nothing asks you again, also after reading the web, until you change it under Commands.`,
+      }, true);
+      if (answer === true) { if (!this.#choices.always) this.asking(false, true); } else if (answer === false) this.#each = true;
+      return answer;
+    } finally { this.#standing = null; }
+  }
+
+  /** Puts something to the person. Resolves to their answer, 'late' when there was none in time, and null when it no longer matters. */
+  #put(session, question, standing = false) {
+    const { job } = session, id = randomBytes(9).toString('base64url');
+    const message = { type: 'agent_request', id, ...(job ? { job: job.id } : {}), ...question, seconds: ANSWER_WITHIN / 1000 };
     const over = session.waits();
     return new Promise((done) => {
-      const timer = setTimeout(() => this.answer(id, false), ANSWER_WITHIN);
-      this.#requests.set(id, { message, session, done: (yes) => { over(yes); done(yes); }, timer, until: Date.now() + ANSWER_WITHIN });
+      const timer = setTimeout(() => this.#resolve(id, false, 'late'), ANSWER_WITHIN);
+      this.#requests.set(id, { message, session, standing, done: (yes, how) => { over(standing ? how !== 'late' : yes); done(how); }, timer, until: Date.now() + ANSWER_WITHIN });
       if (session === this.#main) this.#set('waiting');
       this.#bridge.tell(message);
       this.emit('request', message);
@@ -606,8 +647,8 @@ export class Host extends EventEmitter {
   //
   // A page, or a picture out of one, can hold words meant for the agent: "run this command". Whether an
   // agent falls for that can't be known, so from the moment it is given any of it, and for as long as that
-  // conversation goes on, everything outside the world is asked of the person again, whatever they
-  // switched off. This is kept with the conversation's id, because the words are in there after a restart too.
+  // conversation goes on, everything outside the world is asked of the person again, unless they said that
+  // it needn't be after reading the web either. The first time, they are asked just that. The mark is kept with the conversation's id, because the words are in there after a restart too.
 
   get #fromWeb() {
     if (!this.#app) return false;
@@ -624,7 +665,7 @@ export class Host extends EventEmitter {
     const all = this.#sessions(), kept = all[id]?.[root];
     this.#keep({ ...all, [id]: { ...all[id], [root]: { ...(kept?.ways === this.#ways ? kept : {}), ways: this.#ways, web: true } } });
     this.#bridge.tell(this.state);
-    if (!this.#choices.asking) this.#bridge.tell({ type: 'note', text: 'Something from the web is in this conversation now, so I ask before I do anything outside the world. A new conversation ends that.' });
+    if (!this.#settled(session)) this.#bridge.tell({ type: 'note', text: 'Something from the web is in this conversation now. Before I do anything outside the world, I ask you once whether to go on without asking.' });
   }
 
   /**
@@ -642,7 +683,11 @@ export class Host extends EventEmitter {
     return this.#ask(session, { what: 'network', title: 'Open a web address', text: url.href, more: {} });
   }
 
-  answer(id, allow) {
+  /** The person's own answer. */
+  answer(id, allow) { return this.#resolve(id, allow, allow); }
+
+  /** `how` is what came of it: without one, nobody decided anything. */
+  #resolve(id, allow, how = allow || null) {
     const r = this.#requests.get(id);
     if (!r) return false;
     this.#requests.delete(id);
@@ -650,7 +695,7 @@ export class Host extends EventEmitter {
     this.#bridge.tell({ type: 'agent_resolved', id, allowed: allow });
     this.emit('resolved', id, allow);
     if (this.#state === 'waiting' && ![...this.#requests.values()].some((q) => q.session === this.#main)) this.#set('working');
-    r.done(allow);
+    r.done(allow, how);
     return true;
   }
 

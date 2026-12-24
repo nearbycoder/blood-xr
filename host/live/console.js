@@ -105,6 +105,8 @@ export function createConsole(live) {
   const which = make('select', { ariaLabel: 'Model' }), effort = make('select', { ariaLabel: 'How hard it thinks' });
   const free = make('input', { type: 'checkbox' });
   const freely = make('label', { className: 'free', hidden: true, title: 'It can then run commands and change files on your computer without a question.' }, free, 'Approve everything');
+  const ever = make('input', { type: 'checkbox' });
+  const forever = make('label', { className: 'free', hidden: true, title: 'A page can hide orders for an agent. With this it isn\'t asked about what it does after reading one.' }, ever, 'Also after reading the web');
   const model = make('div', { className: 'model', hidden: true }, make('span', { textContent: 'Model' }), which, effort);
   const log = make('ol', { ariaLive: 'polite', tabIndex: 0, ariaLabel: 'Conversation' });
   const latest = make('button', { type: 'button', className: 'latest', textContent: 'Latest ↓', hidden: true });
@@ -131,7 +133,7 @@ export function createConsole(live) {
     permit.hidden = await live.voice.allow();
     live.dispatchEvent(new CustomEvent('note', { detail: { text: permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.' } }));
   };
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, browsing, show, of, talkLog, jobLog, jobs, asking, chosen, hearing, permit, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, forever, browsing, show, of, talkLog, jobLog, jobs, asking, chosen, hearing, permit, form));
   if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
@@ -163,6 +165,7 @@ export function createConsole(live) {
   which.onchange = () => live.useModel(which.value);
   effort.onchange = () => live.useModel(undefined, effort.value);
   free.onchange = () => live.setAsking(!free.checked);
+  ever.onchange = () => live.setAsking(false, ever.checked);
   much.onchange = () => { live.log.level = much.value; };
   live.log.addEventListener('change', () => { much.value = live.log.level; });
   anew.onclick = () => live.renew();
@@ -205,8 +208,10 @@ export function createConsole(live) {
     offer(s.models);
     freely.hidden = show.hidden = !s.agent.id;
     free.checked = !s.agent.asks;
+    forever.hidden = freely.hidden || s.agent.asks;
+    ever.checked = s.agent.always;
     asking.hidden = !s.ask;
-    if (s.ask) { asks.textContent = s.ask.title ?? `${name} asks for permission`; wish.textContent = s.ask.text; }
+    if (s.ask) { asks.textContent = s.ask.title ?? `${name} asks for permission`; wish.textContent = s.ask.text; refuse.textContent = s.ask.no ?? 'Refuse'; allow.textContent = s.ask.yes ?? 'Allow once'; }
     dot.className = s.connected ? 'on' : '';
     title.textContent = !s.connected ? 'Reconnecting' : s.phase === 'thinking' ? `${name} is working` : s.agentListening ? `${name} is listening` : 'Connected';
     title.title = s.connected && !s.agentListening ? 'Messages are kept until the agent looks. Ask it to wait for you.' : '';

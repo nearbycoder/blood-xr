@@ -170,7 +170,7 @@ A job says one sentence when it is finished. If you are in another world, or the
 
 A job can also build in the world itself, such as a large model. Those steps are its own. **Undo** always passes over them, also when the job is done. Taking the job back in the list takes back all of them, as long as no later change stands on them and no new code has come in since.
 
-Builds and commands of a job run at a low priority. A job asks for what it may do like any other turn, and if the conversation it comes from had read the web, it asks about everything outside the world too. After a restart of the server it goes on where it was, as far as its app can.
+Builds and commands of a job run at a low priority. A job asks for what it may do like any other turn, and if the conversation it comes from had read the web, it counts as having read it too. After a restart of the server it goes on where it was, as far as its app can.
 
 On this project the copy takes half a second and next to no room on a Mac, whose disk shares files between copies. Elsewhere it is about 100 MB for each job, until it has ended.
 
@@ -180,7 +180,7 @@ It runs in the project folder, with its own permission questions on. Blood XR ne
 
 - **Allowed:** the tools in the next section, which includes editing the experience's own `.blood` files.
 - **Asked each time:** what the app asks about, such as commands, other files and the internet, and changes to files that run in the page, such as `index.html`. You see the real text. A yes is for that one request.
-- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, where the panel says so for as long as it is on, or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. Asking the agent to ask you first turns it off again. The agent can't turn it on, because words in a world could have talked it into that. The app itself still runs with its questions on; Blood XR answers them.
+- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, where the panel says so for as long as it is on, or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. After the agent has read something from the web, you are [asked once](#what-a-page-can-make-an-agent-do) whether that goes on. It is off until you turn it on, and is remembered on this computer. Asking the agent to ask you first turns it off again. The agent can't turn it on, because words in a world could have talked it into that. The app itself still runs with its questions on; Blood XR answers them.
 - **Refusing** is also what happens when you close the panel, don't answer for 5 minutes, or lose the connection on the page you spoke from. The app is told no.
 
 What an app does without asking is up to its makers, and differs. Codex can read files anywhere on the computer without a question, in a sandbox that can't write or use the internet. The others read at least the project freely. Your own settings for an app count too: rules there that allow something can mean it doesn't ask. For Claude Code and OpenCode, Blood XR adds rules for the session that ask again.
@@ -517,11 +517,15 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 - When you point at the page, it hears which kind of thing that is and how large, and nothing the page says. That is enough for "I want this", so bringing things in takes no freedom away.
 - One thing more: a `.glb` that you took out has a name, and agents read the names of things. **The page can choose a word of ours, and can't write one.** `tools/live/browse/words.mjs` lists about 950 plain words for things, colours and materials, with no orders among them and nothing about computers, files, people or permission. A name is at most two of these, and the last one is a thing. What you looked for comes first, because those are your words. A picture is called by what you looked for or by the recogniser's own words.
 - If taking something out goes wrong, it hears that it did. The error itself, which could quote a file from the web, is shown only in the terminal.
-- It sees more only through `browser_look`, or a screenshot with something from the web in it. From then on, **Approve everything** doesn't count in that conversation: whatever goes beyond changing the world is put to you again, and so are changes to source files and visits to addresses that you didn't name. The panel says so. This is enforced by the server and doesn't rely on the agent.
+- It sees more only through `browser_look`, or a screenshot with something from the web in it. The next time it wants to do something beyond changing the world, to change a source file or to visit an address that you didn't name, you are asked whether **Approve everything** goes on.
+  - **Approve everything** means what it says: nothing asks you again, in this conversation or any other, in the background too, until you turn it off. Then only the agent's own judgement stands between orders on a page and your computer. It can run commands and send your files somewhere.
+  - **Ask each time** puts each such thing to you, for as long as the conversation goes on. So does closing the panel.
+  - You can change it at any time: with **After the web too** under **Commands** in the headset, or **Also after reading the web** on the page. Both are there while **Approve everything** is on. The question is the server's, with nothing in it that an agent or a page wrote, and an agent can't answer it.
+  - With **Approve everything** off, everything is asked each time as ever.
 - When it has something found, somebody has to look at pictures from the web, and it isn't the agent. It is the same app once more, for one short turn: Claude Code with no tools, servers, settings, hooks, skills or memory, in an empty folder, and nothing of it is kept. If it says that it has any tool or server, it isn't used. It is shown up to ten small pictures, and all that is taken from its answer is up to four numbers, checked against the pictures there are. A picture with orders in it can at worst have itself chosen. The agent hears where the thing stands and how many more there are, and so keeps its freedom. The words it looks for go to the search engine.
 - Other apps can't all be stripped like that, so with them nobody looks: pictures are taken in the order of the search, and the agent is told so.
 - What it did is shown to you as plain text and pictures, and a page's words in there do nothing. The words that came back from a page aren't written to disk with the conversation, and a screenshot with the panel in it counts as something from the web while such lines are on it.
-- It stays that way until you say "new conversation", because the words stay in the conversation as long. A restart doesn't end it. If work in the background that has read a page reports to a new conversation, you hear it, but its words aren't passed on to further work.
+- It counts as having read the web until you say "new conversation", because the words stay in the conversation as long. A restart doesn't end it. If work in the background that has read a page reports to a new conversation, you hear it, but its words aren't passed on to further work.
 
 **What it leaves for the next conversation**
 
@@ -544,9 +548,9 @@ From the server:
 
 | `type` | Fields |
 | --- | --- |
-| `agent_state` | `state` (`off`, `starting`, `ready`, `working`, `waiting` or `failed`), `agent`, `name`, `queued`, `choices: [{ id, name, version, signed_in }]`, and `error: { kind, text }` when there is one |
+| `agent_state` | `state` (`off`, `starting`, `ready`, `working`, `waiting` or `failed`), `agent`, `name`, `queued`, `asks` (whether it asks first), `always` (whether not asking holds after reading the web too), `web`, `choices: [{ id, name, version, signed_in }]`, and `error: { kind, text }` when there is one |
 | `agent_progress` | `turn`, and one of `text` (a piece of what it is saying), `doing` (a few words) or `done` with `stopped` |
-| `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
+| `agent_request` | `id`, `name`, `what` (`command`, `file`, `network`, `tool`, or `standing` for whether to go on without asking), `title`, `text`, `details`, `seconds` left to answer, and `yes` and `no` where the buttons say something else |
 | `agent_resolved` | `id`, `allowed` |
 | `agent_lines` | `talk` (a number for the conversation), `start` (its first line), `last` when the newest is among them, and `lines`: `[{ n, who, text, name, ref, title, state, ms, peek }]`. `who` is `you`, `agent`, `remark`, `news` or `step`, and a line that comes again has changed |
 | `agent_step` | `talk`, `n` and `parts` of what is inside a step: `[{ part, title, kind, from, text, size }]`, or a picture with `data` and `type`. `gone` when it is no longer kept |

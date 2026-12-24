@@ -136,7 +136,8 @@ export class Panel {
    *   notice                        seconds to show the wrist panel for, while the large one is closed
    *   caption { text, note, seconds } | null   words low in view with a quiet line under them, for whoever doesn't have
    *                                 the panel in front of them. Without `seconds` they stay as long as they take to read
-   *   ask { title, text } | null    a question; the actions 'allow' and 'refuse' answer it
+   *   ask { title, text, yes, no } | null   a question; the actions 'allow' and 'refuse' answer it. The last two
+   *                                 are what those buttons say, if not "Allow once" and "Refuse"
    *   list { title, note, items }   a list; the action 'chose' answers it with a number. Null closes it. An item is its
    *                                 words, or { text, about, chosen }: with a small second line, or marked as the one in use.
    *                                 With `again` it only takes the place of a list that is still open

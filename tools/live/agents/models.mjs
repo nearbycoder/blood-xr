@@ -25,6 +25,10 @@ export class Choices {
   get asking() { return this.#all().asking !== false; }
   set asking(on) { this.#write({ ...this.#all(), asking: on }); }
 
+  /** Whether not having to ask also holds for a conversation that has read the web. Only a plain `true` means yes. */
+  get always() { return this.#all().always === true; }
+  set always(on) { this.#write({ ...this.#all(), always: on }); }
+
   #write(all) {
     mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });

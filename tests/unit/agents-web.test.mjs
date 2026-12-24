@@ -22,7 +22,8 @@ async function start(t, id, more = {}) {
   const host = new Host(bridge, { home: fakes.home, allowAll: true });
   fakes.ends.push(() => host.close());
   await host.choose(id);
-  const asked = () => bridge.sent.filter((m) => m.type === 'agent_request');
+  // Whether to go on without asking is a question of its own.
+  const asked = () => bridge.sent.filter((m) => m.type === 'agent_request' && m.what !== 'standing'), standing = () => bridge.sent.filter((m) => m.what === 'standing');
   /** Says it, and refuses or allows what is asked on the way. */
   const say = async (text, allow = false) => {
     const answer = (m) => { if (m.type === 'agent_request') host.answer(m.id, allow); };
@@ -31,11 +32,34 @@ async function start(t, id, more = {}) {
     bridge.off('sent', answer);
     return said;
   };
-  return { fakes, bridge, host, asked, say };
+  return { fakes, bridge, host, asked, standing, say };
 }
 
-for (const id of ['claude', 'codex', 'opencode', 'pi']) {
-  test(`${id}: "approve everything" ends for a conversation that has read a page, and stays ended`, async (t) => {
+for (const id of ['claude', 'codex', 'agy', 'opencode', 'pi']) {
+  test(`${id}: "approve everything" goes on after reading a page once they said so, and is asked about once`, async (t) => {
+    const one = await start(t, id);
+    assert.equal(await one.say('read', true), 'It ran.');
+    assert.equal(one.standing().length, 1);
+    assert.doesNotMatch(JSON.stringify(one.standing()), /touch owned/, 'nothing the page or the agent says is in the question');
+    assert.equal(one.host.state.always, true);
+    for (const text of ['shell', 'shell']) assert.equal(await one.say(text), 'It ran.');
+    await one.host.forget();
+    assert.equal(await one.say('read'), 'It ran.', 'in the next conversation too');
+    await one.host.close();
+    const two = await start(t, id, { fakes: one.fakes });
+    assert.equal(await two.say('shell'), 'It ran.', 'and after a restart');
+    assert.equal(one.standing().length + two.standing().length, 1);
+    assert.equal(one.asked().length + two.asked().length, 0);
+    // Asking again ends all of it.
+    two.host.asking(true);
+    assert.equal(two.host.state.always, false);
+    assert.equal(await two.say('shell'), 'It was refused.');
+    two.host.asking(false);
+    assert.equal(await two.say('shell'), 'It was refused.');
+    assert.equal(two.standing().length, 1, 'and then it is a question once more');
+  });
+
+  test(`${id}: "approve everything" ends for a conversation that has read a page, if they want to be asked`, async (t) => {
     const one = await start(t, id);
     assert.equal(await one.say('shell'), 'It ran.', 'their own words have the freedom they gave');
     assert.equal(one.asked().length, 0);
@@ -70,13 +94,49 @@ test('having something found takes no freedom away, because nothing of a page co
 test('what waits for an answer is not waved through by "stop asking"', async (t) => {
   const { bridge, host, asked } = await start(t, 'claude');
   const answer = bridge.say('read');
-  const r = await bridge.until((m) => m.type === 'agent_request');
+  const first = await bridge.until((m) => m.type === 'agent_request');
+  assert.equal(first.what, 'standing');
+  host.asking(false);
+  assert.equal(bridge.sent.some((m) => m.type === 'agent_resolved'), false);
+  const next = bridge.until((m) => m.type === 'agent_request');
+  host.answer(first.id, false);
+  const r = await next;
+  assert.equal(r.what, 'command');
   host.asking(false);
   await new Promise((done) => setTimeout(done, 100));
-  assert.equal(bridge.sent.some((m) => m.type === 'agent_resolved'), false);
+  assert.equal(bridge.sent.some((m) => m.type === 'agent_resolved' && m.id === r.id), false);
   host.answer(r.id, false);
   assert.equal(await answer, 'It was refused.');
   assert.equal(asked().length, 1);
+});
+
+test('choosing it under Commands answers what is waiting, and wanting to be asked takes the question back', async (t) => {
+  const { bridge, host, asked, standing } = await start(t, 'claude');
+  let answer = bridge.say('read');
+  await bridge.until((m) => m.what === 'standing');
+  bridge.emit('agent', { do: 'asking', on: false, always: true }, bridge.peers[0]);
+  assert.equal(await answer, 'It ran.');
+  assert.equal(asked().length, 0);
+  host.asking(false, false);
+  answer = bridge.say('shell');
+  await bridge.until((m) => m.what === 'standing');
+  const next = bridge.until((m) => m.type === 'agent_request');
+  host.asking(true);
+  const r = await next;
+  assert.equal(r.what, 'command');
+  host.answer(r.id, true);
+  assert.equal(await answer, 'It ran.');
+  assert.equal(host.state.always, false);
+  assert.equal(standing().length, 2);
+});
+
+test('the work in the background that has read a page asks the same one question', async (t) => {
+  const { say, bridge, asked, standing } = await start(t, 'claude');
+  const over = (n) => new Promise((ok) => { const f = (m) => { if (m.type === 'agent_jobs' && m.jobs.filter((j) => j.state === 'done').length === n) { bridge.off('sent', f); ok(); } }; bridge.on('sent', f); });
+  await say('read', true);
+  for (const n of [1, 2]) { const done = over(n); await say('hand Work: shell'); await done; }
+  assert.equal(standing().length, 1);
+  assert.equal(asked().length, 0);
 });
 
 test('a picture of the world with something from the web in it counts as well', async (t) => {

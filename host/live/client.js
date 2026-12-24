@@ -39,7 +39,7 @@ export class Client extends EventTarget {
     this.#canvas = canvas;
     this.state = {
       connected: false, agentListening: false, talking: false, device: '', phase: 'idle', stopped: null,
-      agent: { id: null, name: '', working: false, asks: true }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
+      agent: { id: null, name: '', working: false, asks: true, always: false }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
       voices: [], voice: null, speed: 1, muted: false,
     };
     this.log = new Log(this);
@@ -630,8 +630,8 @@ export class Client extends EventTarget {
     this.#set({ agents, models, agent: { ...this.state.agent, ...change } });
   }
 
-  /** Whether the agent has to ask before it acts on the computer. */
-  setAsking(on) { this.#emit('asking', { on }); }
+  /** Whether the agent has to ask before it acts on the computer. `always`, with false: not after reading the web either. */
+  setAsking(on, always) { this.#emit('asking', { on, always }); }
 
   stop() {
     this.voice.quiet();
@@ -644,7 +644,8 @@ export class Client extends EventTarget {
   useModel(model, effort) { this.#emit('model', { model, effort }); }
 
   /**
-   * Asks the person to allow one thing: `{ id, text, title, seconds }`. `text` is shown whole, page by
+   * Asks the person to allow one thing: `{ id, text, title, seconds }`, and `yes` and `no` for what the
+   * buttons say. `text` is shown whole, page by
    * page if it is long, so make it exactly what will happen. The answer is one 'decision' event,
    * `{ id, allow }`. It is false when they refuse, close the panel, or don't answer within `seconds`
    * (60 unless given), when the connection drops, and when another question comes. Null withdraws the

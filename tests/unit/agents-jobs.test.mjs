@@ -219,7 +219,10 @@ test('what a conversation has read goes with what it hands over, and with what f
   await w.bridge.say('hand A command: shell');
   const r = await request;
   assert.equal(r.job, 'job1', 'although everything is allowed');
+  assert.equal(r.what, 'standing');
+  const next = w.bridge.until((m) => m.type === 'agent_request');
   w.host.answer(r.id, false);
+  w.host.answer((await next).id, false);
   await w.job(1, 'done');
   // The next conversation is told of this one.
   w.speak('long');

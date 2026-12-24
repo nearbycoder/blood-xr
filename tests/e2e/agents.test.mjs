@@ -181,6 +181,37 @@ test('the model: shown and changed on the page, and in a headset on the panel', 
   assert.deepEqual(errors, []);
 });
 
+test('in a headset: "approve everything" is asked about once after reading the web, and then holds', { timeout: 90_000 }, async (t) => {
+  const { terminal, page, errors, say, asked } = await visit(t, ['--agent', 'agy', '--allow-all'], { headset: true });
+  await page.waitForFunction(() => app.live.state.agent.id === 'agy');
+  const box = page.getByLabel('Also after reading the web');
+  assert.equal(await box.isChecked(), false);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app.x.input[3] > 0);
+  await page.evaluate(async () => {
+    me.watch();
+    await me.frames(5);
+    me.put('left', [-0.4, 0.9, -0.1], [0, 0, 0, 1]);
+    me.put('right', [0.25, 1.2, -0.3], [0, 0, 0, 1]);
+    await me.frames(5);
+    await me.press('left', 'y-button', 60);
+    await me.frames(20);
+  });
+  assert.equal(await say('shell'), 'It ran.');
+  await page.evaluate(() => { const real = app.live.screenshot.bind(app.live); app.live.screenshot = async (...a) => ({ ...(await real(...a)), web: true }); window.real = real; });
+  await say('photo');
+  const answer = say('shell');
+  assert.equal((await asked()).yes, 'Approve everything');
+  await page.evaluate(() => new Promise((r) => { setTimeout(r, 900); }));
+  writeFileSync('dist/shots/agent-panel-standing.jpg', Buffer.from((await page.evaluate(() => window.real(1024, { panel: true }))).image, 'base64'));
+  await page.evaluate(async (s) => { await me.aim('right', me.at(me.seen(), s)); await me.press('right'); }, ASKED.allow);
+  assert.equal(await answer, 'It ran.');
+  assert.equal(await say('shell'), 'It ran.');
+  assert.equal(await box.isChecked(), true);
+  assert.equal(terminal.text.match(/keep approving everything/g).length, 1);
+  assert.deepEqual(errors, []);
+});
+
 test('a page that goes away while it is asked has refused', { timeout: 60_000 }, async (t) => {
   const { page, say, asked, told, terminal } = await visit(t, ['--agent', 'codex']);
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');
