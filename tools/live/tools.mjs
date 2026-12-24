@@ -594,7 +594,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     // Names in a world are the world's own words.
     const added = result.devices.find((d) => d.added)?.added;
     result.devices = result.devices.map(({ added: _, ...d }) => d);
-    return [...(added ? [fromWorld(added)] : []), plain({ ...result, ...(r.devices.length ? {} : { note: 'No page is running this experience, so nothing was swapped. The next page to open gets this build.' }) })];
+    return [plain({ ...result, ...(r.devices.length ? {} : { note: 'No page is running this experience, so nothing was swapped. The next page to open gets this build.' }) }), ...(added ? [fromWorld(added)] : [])];
   }
 
   const offered = ask ? list.filter((t) => !['wait_for_user', 'say'].includes(t.definition.name)) : list;
