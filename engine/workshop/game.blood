@@ -20,7 +20,22 @@ struct Arm {
     anchor: math.Vec3 = math.Vec3.ZERO
 }
 
+/// What the machine has done since it was made, for a world that keeps score. Counts only go up.
+@derive(Copy)
+pub struct Tally {
+    /// Blows by hand. What the mill does isn't counted, here or in `torn`.
+    pub blows: u32 = 0
+    /// Doors, lids and bumpers knocked off by hand.
+    pub torn: u32 = 0
+    /// Cars that have gone through the mill.
+    pub crushed: u32 = 0
+    /// Where the last blow landed, and how hard it was, in metres of dent.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub force: f32 = 0.0
+}
+
 pub struct Game {
+    pub tally: Tally = Tally {}
     looks: Vec<bxr.MaterialId>
     tracker: bxr.input.Tracker
     arms: Vec<Arm>
@@ -37,6 +52,8 @@ pub struct Game {
     depth: f32 = 0.0
     offset: f32 = 0.0
     feed: f32 = 0.0
+    /// The next car is on its way down from the hoist.
+    falling: bool = false
     /// Seconds the car has been where the arms can't get it.
     lost: f32 = 0.0
 }
@@ -51,6 +68,9 @@ pub fn Game.finish(mut g: Game, mut w: bxr.World, wet: Option<f32>, chips: Optio
         w.update_material(id,m)
     }
 }
+
+/// The mill has the car.
+pub fn Game.milling(g: Game) -> bool { g.feed>0.0 }
 
 fn height(side: f32) -> f32 { if side<0.0 { 0.83 } else { -0.21 } }
 fn rest(side: f32) -> math.Vec3 { v(side*2.13,1.31+height(side),-4.12) }
@@ -162,7 +182,17 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     let d=f.desktop
     let r=page && (d.keys&bxr.abi.KEY_R)!=0
     let has_car = g.active.car && g.wreck.len() > 0
-    if has_car && (g.reset || g.feed>2.2 || (r && !g.was_reset)) { g.reload(mut w) }
+    let eaten = g.feed>2.2
+    if has_car && (g.reset || eaten || (r && !g.was_reset)) {
+        g.reload(mut w)
+        if eaten {
+            g.tally.crushed+=1
+            // The next one is let go from the hoist, so that nobody misses it.
+            g.phys.teleport(g.body,start().add(center()).add(v(0.0,2.3,0.0)),turn())
+            g.falling=true
+            w.sound(bxr.abi.SND_WHOOSH,start().add(v(0.0,2.6,0.0)),0.8,0.5)
+        }
+    }
     g.was_reset=r
     let (at,rot)=g.phys.pose(g.body)
     let origin=at.sub(rot.mul_vec3(center()))
@@ -232,7 +262,7 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
                 if g.arms[i].ready && close && g.arms[i].machine.wrist.velocity.length()>BLOW { g.arms[i].fist=true }
                 if g.arms[i].ready && speed>BLOW {
                     let force=std.f32.clamp(speed*0.035,0.12,0.36)
-                    g.wreck[0].strike(mut w,mut g.phys,origin,rot,local.add(center()),out.neg(),force)
+                    g.blow(mut w,origin,rot,point,local.add(center()),out.neg(),force)
                     g.phys.impulse_at(g.body,n.scale(-57.0*std.f32.min(speed,10.0)),point)
                     w.haptic(i.to_u32(),std.f32.min(0.3+force*1.9,1.0),90.0)
                 }
@@ -248,7 +278,8 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
         if close && !swinging && !g.arms[i].fist && !g.arms[i].latched && near && g.arms[i].machine.grip.value>0.39 {
             g.arms[i].latched=true
             g.arms[i].anchor=local
-            g.wreck[0].strike(mut w,mut g.phys,origin,rot,local.add(center()),inward(local.add(center())),0.284)
+            g.blow(mut w,origin,rot,point,local.add(center()),inward(local.add(center())),0.284)
+            w.sound(bxr.abi.SND_GRAB,point,0.7,0.5)
             w.haptic(i.to_u32(),0.67,65.0)
         }
         if g.arms[i].latched {
@@ -258,12 +289,15 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     }
     if !has_car { return }
     if g.feed>0.0 || (g.active.mill && at.z< -8.38 && at.x.abs()<2.8) {
+        if g.feed<=0.0 { w.sound(bxr.abi.SND_BURST,at,1.0,0.35) }
         g.feed+=f.dt
         let t=std.f32.min(g.feed*0.68,1.0)
         g.phys.hold(g.body,v(at.x*0.91,1.1,-8.65-t*3.3),turn().slerp(I,t),1.0)
         if g.feed-g.wreck[0].last>0.126 && t<0.93 {
             g.wreck[0].last=g.feed
             g.wreck[0].strike(mut w,mut g.phys,origin,rot,v(std.f32.sin(g.feed*21.0)*0.61,1.12,-2.0+t*4.2),v(0.0,-0.95,-0.3),0.41)
+            // It's felt through the arms and the seat.
+            for i in 0..2u32 { w.haptic(i,0.45,70.0) }
         }
     } else if held>0 {
         goal=goal.scale(1.0/held.to_f32())
@@ -281,7 +315,13 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
         g.phys.set_velocity(g.body,O,O)
         g.lost=0.0
     }
+    let drop=g.phys.velocity(g.body).y
     g.phys.step(f.dt)
+    if g.falling && drop< -2.0 && g.phys.velocity(g.body).y>drop*0.5 {
+        g.falling=false
+        w.sound(bxr.abi.SND_IMPACT,start(),1.0,0.42)
+        for i in 0..2u32 { w.haptic(i,0.7,90.0) }
+    }
     let (p,q)=g.phys.pose(g.body)
     let crush=std.f32.clamp(g.feed*0.91,0.0,1.0)
     let scale=v(1.0+crush*0.095,1.0-0.858*crush,1.0-0.54*crush)
@@ -295,6 +335,16 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     w.set_color(shadow,bxr.rgba(1.0,1.0,1.0,1.0/(1.0+std.f32.max(0.0,p.y)*3.0)))
 }
 
+/// A blow by hand, which counts.
+fn Game.blow(mut g: Game,mut w: bxr.World,origin: math.Vec3,rot: math.Quat,point: math.Vec3,local: math.Vec3,dir: math.Vec3,force: f32) {
+    let whole=g.wreck[0].left()
+    g.wreck[0].strike(mut w,mut g.phys,origin,rot,local,dir,force)
+    g.tally.blows+=1
+    g.tally.torn+=whole-g.wreck[0].left()
+    g.tally.at=point
+    g.tally.force=force
+}
+
 fn Game.reload(mut g: Game,mut w: bxr.World) {
     g.phys.release(g.body,O,O)
     g.phys.teleport(g.body,start().add(center()),turn())
@@ -302,6 +352,7 @@ fn Game.reload(mut g: Game,mut w: bxr.World) {
     g.offset=0.0
     g.feed=0.0
     g.reset=false
+    g.falling=false
     g.wreck[0].renew(mut w)
     g.lost=0.0
     for i in 0..g.arms.len() {

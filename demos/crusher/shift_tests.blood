@@ -1,0 +1,61 @@
+namespace crusher
+
+test "a shift starts with a blow, pays for cars and parts, and lets the last car through" {
+    let s = Shift { best: 700 }
+    let t = bxr.workshop.Tally {}
+    assert !s.step(t, false, 5.0).began && s.clock == LONG
+    t.blows = 1
+    t.force = 0.284
+    let first = s.step(t, false, 0.01)
+    assert first.began && first.points == worth(0.284) && s.points == first.points
+    t.blows = 2
+    t.torn = 1
+    assert s.step(t, false, 0.01).points == worth(0.284) + 150
+    // In the rollers when the time is up.
+    assert !s.step(t, true, LONG).ended && s.stage == .On
+    t.crushed = 1
+    let last = s.step(t, false, 0.01)
+    assert last.ended && last.car && s.cars == 1
+    assert s.points == 2 * worth(0.284) + 650 && s.record && s.best == s.points
+    // Still swinging as it ends doesn't start the next one.
+    t.blows = 3
+    assert !s.step(t, false, 1.0).began && s.stage == .Over
+    let _ = s.step(t, false, 2.0)
+    t.blows = 4
+    assert s.step(t, false, 0.01).began && s.points == worth(0.284) && s.best > 700 && s.cars == 0
+}
+
+test "a best that can't be read is none" {
+    assert read_best("1250") == 1250
+    assert read_best("") == 0 && read_best("lots") == 0 && read_best("-4") == 0
+}
+
+test "a page plays a shift without allocating" {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let f = bxr.input.Frame.decode(Vec.filled(bxr.abi.IN_WORDS, 0.0f32))
+    f.mode = bxr.abi.MODE_FLAT
+    f.dt = 1.0 / 60.0
+    f.view_count = 1
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.perspective_rh_no(1.45, 1.33, 0.05, 200.0) }
+    let out: Vec<u32> = Vec.filled(bxr.abi.OUT_WORDS, 0)
+    let inst: Vec<f32> = Vec.filled(bxr.abi.INSTANCE_STRIDE * 4096, 0.0)
+    let draws: Vec<u32> = Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0)
+    let events: Vec<u32> = Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0)
+    let env: Vec<f32> = Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    for i in 0..900u64 {
+        // Grab, push into the rollers, let go, and wait for the next one.
+        let part = i % 300
+        f.desktop.buttons = if part > 30 && part < 200 { 1 } else { 0 }
+        f.desktop.move_z = if part > 60 && part < 200 { -1.0 } else { 0.0 }
+        let before = std.perf.heap_allocs()
+        w.begin()
+        update(mut g, mut w, f)
+        w.finish(f, mut out, mut inst, mut draws, mut events, mut env)
+        assert out[bxr.abi.OUT_DRAWS] < 120
+        // Starting writes two lines; the frames between write only numbers.
+        if i > 300 { assert before == std.perf.heap_allocs() }
+    }
+    assert g.shift.stage == .On && g.shift.cars >= 2
+    assert out[bxr.abi.OUT_DRAWS] < 112
+}
