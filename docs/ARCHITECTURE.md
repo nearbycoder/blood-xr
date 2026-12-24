@@ -203,6 +203,14 @@ its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.
 - `THIN`: leaves, cloth and alabaster, with light coming through.
 - `WORN` uses baked vertex light, occlusion and curvature. Its room picture holds scratch detail in the left half.
 - `INLAY`: metal letters let into a surface.
+- `FINE`: things seen from a hand's width away, from three pictures: colour, the way the surface leans, and how
+  open, rough and metallic it is. It adds a grain finer than any picture and widens highlights where the surface
+  turns quickly inside a pixel, so that small steel edges don't shimmer. For what is held, not for walls.
+
+A picture whose address ends in `#colour`, `#shape` or `#plain` is compressed on the device while it loads
+(`host/assets/squeeze.js`), to ASTC or BC7, with mips. The file can then be a small AVIF and still take a quarter
+of the memory. `#colour` is for what is seen, `#shape` for the x and y of a direction in red and green, and
+`#plain` for numbers. `World.texture_ready` and `World.mesh_ready` say when a file has arrived.
 
 None of them draws the scene again or needs a pass over the whole screen. A world bakes a *room
 picture*: a light map on the left, and on the right the view from the middle of the room, which the

@@ -280,7 +280,9 @@ def pistol(g):
     """Nine millimetres, eight in the grip, an open-topped slide and a hammer."""
     s = Source(g.sources, 'service_pistol', (1, 0, 0), (0, 0, 1), 1, (0.010, 0.0006, 0.061))
     t = 'service_pistol/service_pistol'
-    g.wears(t, t + '_diff_4k.jpg', t + '_nor_gl_4k.jpg', t + '_arm_4k.jpg', t + '_arm_4k.jpg', 2048)
+    p = g.wears(t, t + '_diff_4k.jpg', t + '_nor_gl_4k.jpg', t + '_arm_4k.jpg', t + '_arm_4k.jpg', 2048)
+    # It said nine, and eight go in.
+    marks(p, ((785, 591, 822, 645),), flat=True)
     g.part('frame', s[0, 17, 18, 32, 33, 34, 35, 38, 44])
     g.part('slide', s[5, 19, 26, 29, 41], 'slide', (0, 0, 1), None, 0, 0.042)
     g.part('safety', s[23], 'turn', (1, 0, 0), (-0.012, 0.0045, 0.0165), 0, 40, 'slide')
@@ -319,9 +321,13 @@ def pump(g):
                      sight_front=[0, 0.0208, -0.757], sight_rear=[0, 0.0208, -0.03], butt=0.362)
 
 
-def marks(p, boxes, side=1024):
-    """Takes writing off a picture."""
-    p.heal(*[[v / side for v in box] for box in boxes])
+def marks(p, boxes, side=1024, flat=False):
+    """Takes writing off a picture. Where the surface is flat its shape is simply made even."""
+    p.heal(*[[v / side for v in box] for box in boxes], lean=not flat)
+    if flat:
+        for box in boxes:
+            x0, y0, x1, y1 = (round(v / side * p.size) for v in box[:4])
+            p.shape[y0:y1, x0:x1] = np.median(p.shape[y0:y1, x0:x1], (0, 1))
 
 
 def red(p):
@@ -342,7 +348,8 @@ def classic(g):
     s = Source(g.sources, 'classic-03', (0, 1, 0), (0, 0, 1), 1, (0, 0.160, 0.1158))
     t = 'classic-03/'
     p = g.wears(t + 'set1', t + '0', t + '2', t + '1', t + '1')
-    marks(p, ((502, 296, 538, 706), (576, 258, 616, 364), (846, 702, 906, 762)))
+    marks(p, ((502, 296, 538, 506, 562, 345), (502, 500, 538, 706, 562, 345), (576, 258, 602, 364, 562, 372)), flat=True)
+    marks(p, ((846, 702, 906, 762),))
     p = g.wears(t + 'set2', t + '3', t + '5', t + '4', t + '4')
     marks(p, ((355, 296, 384, 394),))
     # The insides of the housing and the grip safety are the back of the well.
@@ -358,7 +365,7 @@ def classic(g):
     g.part('magazine', s[6, 46, 60], 'free')
     g.mass = 1.1
     g.about = {}
-    g.stack = dict(at=[0, -0.0145, 0.026], turn=[6, 0, 0], step=[0, -0.0124, 0.0031], zig=0, count=8)
+    g.stack = dict(at=[0, -0.0145, -0.0004], turn=[6, 0, 0], step=[0, -0.0124, 0.0038], zig=0, count=8)
     g.sockets = dict(grip=[0, -0.066, 0.014], support=[0, -0.07, -0.002], guard=[0, -0.038, -0.05], muzzle=[0, 0, -0.163], chamber=[0, 0, -0.041],
                      eject=dict(at=[0.010, 0.007, -0.046], turn=[40, -95, 0]), magwell=dict(at=[0, -0.06, 0.012], turn=[-14, 0, 0]),
                      gate=[0, 0.006, -0.036], sight_front=[0, 0.0141, -0.153], sight_rear=[0, 0.0146, 0.003])
@@ -487,7 +494,7 @@ def battle(g):
            + block((-0.0045, 0.0150, -0.1086), (0.0045, 0.0218, -0.1078), 'steel-in', 0.0004, 0.5)
            + tube(0.0045, -0.8155, -0.8145, 'steel-in', 20, 0.0002, 0.5).moved((0, 0.0182, 0)))
     g.part('bolt', s[9, 44], 'slide', (0, 0, 1), None, 0, 0.098)
-    g.part('charging', s[34], 'slide', (0, 0, 1), None, 0, 0.098, 'bolt')
+    g.part('charging', s[34], 'slide', (0, 0, 1), None, 0, 0.098)
     g.part('trigger', s[30], 'turn', (-1, 0, 0), (0, -0.0520, -0.0960), 0, 12)
     g.part('safety', s[37], 'turn', (-1, 0, 0), (0, -0.0580, -0.1090), 0, 14)
     g.part('clip', s[14].moved((0.0, -0.1290, 0.0077)), 'free')
@@ -506,10 +513,11 @@ def smg(g):
     p = g.wears(t + 'MP40', t + '0', t + '2', t + '1')
     # Blued, and less worn.
     p.tone(colour=lambda c: c ** 1.25 * 0.16 * np.array([0.98, 0.99, 1.02], np.float32), where=lambda p: p.finish[:, :, 2] > 128)
+    p.tone(rough=lambda r: 112 + r * 0.25, where=lambda p: p.finish[:, :, 2] < 128)
     stock, end = (0, -0.0380, 0.0140), (0, -0.0380, 0.2400)
     g.part('frame', s[0, 1, 2, 3, 5, 6, 7, 12, 13, 14, 16, 17, 19, 22, 23, 24, 26, 28, 29, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 52])
     g.part('bolt', s[10, 38], 'slide', (0, 0, 1), None, 0, 0.1)
-    g.part('charging', s[9, 20], 'slide', (0, 0, 1), None, 0, 0.1, 'bolt')
+    g.part('charging', s[9, 20], 'slide', (0, 0, 1), None, 0, 0.1)
     g.part('trigger', s[31], 'turn', (-1, 0, 0), (0, -0.0520, -0.0620), 0, 14)
     g.part('mag_release', s[21], 'slide', (1, 0, 0), None, 0, 0.003)
     g.part('stock', s[8, 11], 'turn', (1, 0, 0), stock, 0, 178)
@@ -562,6 +570,11 @@ def carbine(g):
     p.tone(colour=lambda c: np.repeat(c.mean(1)[:, None] * 0.62, 3, 1), metal=250, where=lambda _: c[:, :, 0] > c[:, :, 2] * 1.12 + 6)
     p.tone(colour=lambda c: np.repeat(c.mean(1)[:, None], 3, 1), where=lambda _: np.ptp(c, 2) > 14)
     p.tone(colour=lambda c: np.minimum(c * 1.35, 105))
+    # Its shade was made with the port covered, and leaves the cover and what is round it black.
+    p.finish[:, :, 0] = 100 + p.finish[:, :, 0] * 155 / 255
+    for corner in s[5, 68, 69, 70].tri[:, :, 6:8] % 1 * p.size:
+        (x0, y0), (x1, y1) = corner.min(0).astype(int), corner.max(0).astype(int) + 1
+        p.finish[y0:y1, x0:x1, 0] = np.maximum(p.finish[y0:y1, x0:x1, 0], 215)
     p = g.wears(t + 'ar_15_2', t + '3', t + '5', t + '4', t + '4')
     p.tone(colour=lambda c: c * 0 + (58, 46, 30), rough=lambda r: r * 0 + 60, where=lambda p: p.colour.min(2) > 105)
     p.tone(colour=lambda c: c * 1.15)

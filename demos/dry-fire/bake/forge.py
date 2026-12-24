@@ -609,7 +609,7 @@ class Pictures:
         elif ao != orm:
             self.finish[:, :, 0] = fit(load(ao))[:, :, 0]
 
-    def heal(self, *boxes, flat=True, lean=True):
+    def heal(self, *boxes, lean=True):
         """Fills boxes (left, top, right, bottom, from 0 to 1) from what is round them, with their grain, or with
         that at a place given after them."""
         for l, t, r, b, *grain in boxes:

@@ -302,10 +302,10 @@ fn fine(tint: vec3f, uv: vec2f, local: vec3f, world: vec3f, flat_n: vec3f, tange
   let axis = abs(cross(dpdx(local), dpdy(local)));
   let q = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z)) / material.params.z;
   let grain = pattern(q);
-  let smear = pattern(q * 0.11 + 0.37).g - 0.5;
-  slope += (grain.ba - 0.5) * material.params.w * mix(0.55, 0.22, metal);
+  let smear = pattern(q * 0.035 + 0.37).g - 0.5;
+  slope += (grain.ba - 0.5) * material.params.w * mix(0.09, 0.04, metal);
   // Metal shows where it was touched. The rest is only a little uneven.
-  var rough = finish.g * material.roughness + ((grain.g - 0.5) * 0.30 + smear * mix(0.10, 0.34, metal)) * material.params.w * finish.g;
+  var rough = finish.g * material.roughness + ((grain.g - 0.5) * 0.18 + smear * mix(0.10, 0.34, metal)) * material.params.w * finish.g;
   rough = clamp(rough, 0.10, 1.0);
   base *= 1.0 + (grain.g - 0.5) * 0.35 * material.params.w * (1.0 - metal);
 
