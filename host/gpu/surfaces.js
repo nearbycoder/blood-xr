@@ -228,16 +228,24 @@ fn beam(uv: vec2f, world: vec3f, param: f32, away: f32) -> f32 {
   return soft * soft * ends * dust * smoothstep(material.params.w, material.params.w * 2.5 + 0.01, away);
 }
 
-fn thin(tint: vec3f, local: vec3f, world: vec3f, param: f32, n: vec3f, v: vec3f) -> vec3f {
+fn thin(colour: vec3f, uv: vec2f, local: vec3f, world: vec3f, param: f32, n: vec3f, v: vec3f) -> vec3f {
+  var tint = colour;
+  let veins = textureSample(tex, tex_sampler, uv);
   let grain = pattern(flatten_out(local) / material.params.x + vec2f(0.37, 0.71) * param);
   let vein = 1.0 - smoothstep(0.0, 0.16, grain.r);
   let thick = material.params.y * (1.0 + material.params.z * (grain.g * 2.0 - 1.0 + vein));
-  let left = pow(max(tint, vec3f(1e-3)), vec3f(max(thick, 0.0)));
+  var left = pow(max(tint, vec3f(1e-3)), vec3f(max(thick, 0.0)));
   let room = i32(material.params.w) - 1;
   var behind = material.emissive;
   var front = mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5);
   if (room < 0) {
     behind += vec3f(sky(real(-v.y), 0.8));
+    if (TEXTURED) {
+      // Lit by the sky, it may have a picture of its veins, and whoever looks at the sun through it sees where it stands.
+      left *= veins.rgb;
+      tint *= veins.a;
+      behind += view.sun_color * (1.0 - material.metallic) * pow(max(dot(v, -view.to_sun), 0.0), 40.0) * 3.0;
+    }
   } else {
     front = look(room, world, n, 1.0);
     behind += look(room, world, normalize(-v - n * 0.4), 0.55);
@@ -275,10 +283,15 @@ fn inlay(tint: vec3f, uv: vec2f, world: vec3f, n: vec3f, v: vec3f) -> vec4f {
   return vec4f(c, smoothstep(0.42 - w, 0.42 + w, edge));
 }
 
+// The map of the ground that a textured town has, see abi.blood.
+fn town_plan(at: vec2f) -> vec3f {
+  return textureSample(tex, tex_sampler, clamp((at - view.rooms[0].xz) / (2.0 * view.rooms[1].xz) + 0.5, vec2f(0.0), vec2f(1.0))).rgb;
+}
+
 fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: vec3f, dist: f32) -> vec3f {
   let side = floor((uv + 4.0) / 8.0);
   let q = uv - side * 8.0;
-  let kind = i32(side.x + 0.5);
+  var kind = i32(side.x + 0.5);
   let one = side.y / 7.0;
   let t = view.lamp_color.w;
   let tint = wall / max(material.color.rgb, vec3f(1e-4));
@@ -288,16 +301,47 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
   let px = max(vec2f(length(vec2f(qx.x, qy.x)), length(vec2f(qx.y, qy.y))), vec2f(1e-6));
   let metre = max(length(vec2f(length(dpdx(world)), length(dpdy(world)))) * 0.7, 1e-5);
   let near = 1.0 - smoothstep(0.06, 0.22, metre);
-  let cloud = pattern(flatten_out(world) * 0.021);
-  let fine = pattern(flatten_out(world) * 0.19 + 0.31);
+  var n = normal;
+  var flat_at = flatten_out(world);
+  var broad = 0.021;
+  var close = 0.19;
+  let lies = cross(dpdx(world), dpdy(world));
+  if (TEXTURED) {
+    // A quay or a retaining wall is ground that stands upright, and built like any other wall.
+    if (kind == 3 && abs(lies.y) < 0.55 * length(lies)) {
+      kind = 0;
+      n = normalize(lies * sign(dot(lies, v)));
+      flat_at = flatten_out(world);
+    }
+    // Heights are seen from far off, and what lies on the ground lies level.
+    if (kind == 3 || kind == 6) { flat_at = world.xz; }
+    if (kind == 6) { broad = 0.0085; close = 0.031; }
+  }
+  let cloud = pattern(flat_at * broad);
+  let fine = pattern(flat_at * close + 0.31);
   let ripple = pattern(world.xz * 0.043 + vec2f(0.011, 0.006) * t).ba + pattern(world.zx * 0.117 - vec2f(0.014, 0.009) * t).ab - 1.0;
   let quay = pattern(vec2f(world.z * 0.031, 0.37)).g;
   let level = world.y * 0.5;
   let step_px = max(fwidth(level), 1e-5);
   let lit = material.emissive;
-  var n = normal;
+  var plan = vec3f(0.0, 1.0, 0.0);
+  var crag = vec4f(0.5);
+  var bank = vec3f(0.0);
+  let wave = normalize(vec3f(-ripple.x * 0.34 / (1.0 + 0.012 * dist), 1.0, -ripple.y * 0.34 / (1.0 + 0.012 * dist)));
+  let glance = reflect(-v, wave);
+  if (TEXTURED) {
+    // A wall reads the map a step in front of itself.
+    plan = town_plan(world.xz + n.xz * select(1.2, 0.0, kind == 3));
+    crag = pattern(vec2f(dot(world.xz, vec2f(0.6, 0.8)) * 0.010, world.y * 0.030 + 0.22 * cloud.g));
+    // What the ray mirrored in water passes over at the height of a lamp.
+    bank = town_plan(world.xz + glance.xz * (4.5 / max(glance.y, 0.07)));
+  }
+  // Along the side of a house, from its middle, whichever way it faces.
+  let lx = dpdx(local);
+  let ly = dpdy(local);
+  let sideways = select(local.z, local.x, abs(lx.x) + abs(ly.x) > abs(lx.z) + abs(ly.z));
   var light = mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5);
-  let moon = max(dot(n, view.to_sun), 0.0);
+  var moon = max(dot(n, view.to_sun), 0.0);
   let half_way = normalize(view.to_sun + v);
   var c = wall * (0.72 + 0.5 * one);
   var own = vec3f(0.0);
@@ -306,9 +350,12 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
   let rim = (1.0 - abs(q)) / px;
   let wide = max(1.1, 0.035 / metre);
   var line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, min(rim.x, rim.y))) * (1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
-  let grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
+  var grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
 
-  if (kind <= 1) {
+  // Above its ground floor such a house is plaster between beams.
+  let timber = TEXTURED && kind == 8 && local.y > 3.75;
+  if (TEXTURED && kind == 8) { kind = 0; }
+  if (kind <= 1 && !timber) {
     // Courses of stone, or rows of slate that each hang over the one below.
     let along = normalize(vec3f(n.z, 0.0, -n.x) + vec3f(1e-4, 0.0, 0.0));
     let at = vec2f(dot(world, along), dot(world, cross(n, along)));
@@ -324,8 +371,26 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
     } else {
       c = material.params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * f.y), near);
       shine = pow(max(dot(n, half_way), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+      if (TEXTURED) {
+        // Every slate lies a little differently, and moss grows in the lee.
+        shine *= mix(0.5, 0.15 + 0.9 * seed * f.y, near);
+        c = mix(c, vec3f(0.020, 0.030, 0.018), 0.7 * smoothstep(0.56, 0.75, cloud.g * 0.7 + fine.g * 0.3));
+        grain = 0.5 + 0.5 * grain;
+      }
     }
     c *= grain;
+  } else if (timber) {
+    let cell = vec2f(sideways / 1.55 + 0.5, (local.y - 3.75) / 2.55);
+    let f = fract(cell);
+    let gap = (0.5 - abs(f - 0.5)) * vec2f(1.55, 2.55);
+    let seed = fract(sin(dot(floor(cell), vec2f(12.9898, 78.233)) + one * 31.0) * 43758.5);
+    var beam = min(min(gap.x, gap.y), (1.0 - abs(q.x)) * metre / px.x - 0.06);
+    // Some of the fields have a brace across them.
+    let lean = select(select(1.0, f.x + f.y - 1.0, seed < 0.34), f.x - f.y, seed < 0.17);
+    beam = min(beam, abs(lean) * 1.3 + 0.03);
+    let soft = metre * 0.8 + 0.008;
+    let wood = (1.0 - smoothstep(0.10 - soft, 0.10 + soft, beam)) * (1.0 - smoothstep(0.25, 0.8, metre) * 0.6);
+    c = mix(wall * (1.5 + 0.5 * one) * (0.72 + 0.35 * cloud.g + 0.25 * fine.g), vec3f(0.026, 0.021, 0.020) * (0.7 + 0.6 * fine.g), wood);
   } else if (kind == 2) {
     // A pointed arch with a bar up the middle and one across.
     let x = abs(q.x);
@@ -339,8 +404,48 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
     let lamp_x = q.x - 0.5 * sin(one * 40.0);
     let room = 0.42 + 0.75 * exp(-2.2 * lamp_x * lamp_x - 1.6 * (q.y + 0.35) * (q.y + 0.35));
     own = lit * mix(vec3f(1.0, 0.55, 0.32), vec3f(1.0), one) * one * 1.7 * room * glass;
+    if (TEXTURED) {
+      // Curtains in some, drawn to the sides.
+      let drape = 0.5 + 0.2 * sin(one * 77.0) + 0.05 * sin(q.y * 5.0 + one * 9.0);
+      let cloth = select(0.0, smoothstep(drape, drape + 0.06 + soft, x), one > 0.0 && fract(one * 3.7) > 0.35);
+      own *= mix(vec3f(1.0), vec3f(0.62, 0.30, 0.20) * (0.8 + 0.35 * sin(q.x * 34.0)), cloth);
+    }
     c = mix(c * 0.55, vec3f(0.012, 0.016, 0.026), glass);
     shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, half_way), 0.0), 60.0) * 1.5;
+  } else if (TEXTURED && kind == 3) {
+    // Setts in the streets, worn shiny and each a little askew, and yards and meadows of grass.
+    let paved = smoothstep(0.35, 0.65, plan.b + (fine.g - 0.5) * 0.4);
+    var cell = world.xz / vec2f(0.40, 0.27);
+    let row = floor(cell.y);
+    cell.x += 0.5 * (row - 2.0 * floor(row * 0.5)) + 0.21 * sin(row * 2.4);
+    let f = fract(cell) - 0.5;
+    let seed = fract(sin(dot(floor(cell), vec2f(12.9898, 78.233))) * 43758.5);
+    let small = 1.0 - smoothstep(0.02, 0.10, metre);
+    let joint = smoothstep(0.34, 0.49, max(abs(f.x), abs(f.y)));
+    let grass = material.params.xyz * (0.45 + 0.9 * fine.g + 0.5 * cloud.g);
+    c = mix(grass, wall * (0.55 + 0.7 * cloud.g) * mix(0.92, (0.72 + 0.5 * seed) * (1.0 - 0.7 * joint), small), paved);
+    let bump = normalize(n + small * vec3f(f.x + 0.6 * (seed - 0.5), 0.0, f.y + 0.4 * (seed - 0.5)) * 0.45);
+    shine = paved * plan.g * (0.25 + 0.9 * fine.g) * pow(max(dot(mix(n, bump, 0.8), half_way), 0.0), 22.0) * 0.5 * (1.0 - joint * small);
+    c = mix(c, vec3f(0.42, 0.45, 0.50), smoothstep(0.25, 0.6, -q.y + 0.7 * (cloud.g - 0.5)));
+    n = bump;
+    moon = max(dot(n, view.to_sun), 0.0);
+    line = (1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * (1.0 - smoothstep(0.1, 0.5, step_px));
+  } else if (TEXTURED && kind == 6) {
+    // Heights: rock in tilted layers, snow wherever it can lie, and dark woods below.
+    let lean = (cloud.ba - 0.5) * 1.0 + (fine.ba - 0.5) * 1.1;
+    n = normalize(n + vec3f(lean.x, 0.0, lean.y));
+    // Falling, as WGSL wants its edges in order.
+    let steep = 1.0 - smoothstep(0.60, 0.86, n.y + (crag.g - 0.5) * 0.5);
+    let snow = smoothstep(-0.05, 0.22, q.y + (fine.g - 0.5) * 0.7 - steep * 0.75);
+    let rock = vec3f(0.085, 0.088, 0.102) * (0.35 + 1.5 * crag.g * crag.g + 0.5 * fine.g);
+    c = mix(rock, vec3f(0.52, 0.57, 0.66) * (0.75 + 0.4 * fine.g), snow);
+    let wood = smoothstep(0.35, 0.6, clamp(q.x, 0.0, 1.0) + (fine.g - 0.5) * 0.8);
+    c = mix(c, material.params.xyz * (0.35 + 1.7 * fine.g * fine.g), wood);
+    moon = max(dot(n, view.to_sun), 0.0);
+    line = 0.0;
+  } else if (TEXTURED && kind == 7) {
+    // Cloth, wood and faces: no courses of stone in them. The upper four shades are of the second colour.
+    c = select(wall * (0.45 + 1.4 * one), material.params.xyz * tint * (0.45 + 1.4 * (one - 0.571)), one > 0.5) * (0.8 + 0.4 * fine.g);
   } else if (kind == 3) {
     let paved = clamp(q.y * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
     let row = floor(world.x * 0.7);
@@ -359,21 +464,36 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
     own = mix(wall * 0.5, vec3f(sky(real(abs(r.y)), 0.15)), past);
     // The moon's road, and lamps on the quays that reach down into it.
     own += view.sun_color * pow(max(dot(r, view.to_sun), 0.0), 90.0) * 0.8;
-    own += lit * past * smoothstep(0.55, 0.78, quay) * smoothstep(0.30, 0.95, abs(q.x)) * 0.35 * (0.6 + 2.0 * slope.x);
+    if (TEXTURED) {
+      own += view.sun_color * pow(max(dot(r, view.to_sun), 0.0), 700.0) * 5.0;
+      own = own * (0.45 + 0.55 * bank.g) + lit * (bank.r * bank.r * past * 0.9 + plan.r * 0.02);
+    } else { own += lit * past * smoothstep(0.55, 0.78, quay) * smoothstep(0.30, 0.95, abs(q.x)) * 0.35 * (0.6 + 2.0 * slope.x); }
     c = vec3f(0.0);
     line = 0.0;
   } else {
     c = wall * (0.45 + 1.1 * fine.g);
+    // Darkest near the trunk.
+    if (TEXTURED) { c *= 0.4 + 0.12 * clamp(local.y, 0.0, 9.0); }
     line = smoothstep(0.55, 0.75, fine.g) * 0.7;
   }
 
-  let up = max(local.y, 0.0);
+  var up = max(local.y, 0.0);
+  if (TEXTURED && (kind == 3 || kind == 6)) { up = 0.0; }
   var street = 0.0;
   if (material.metallic > 0.0) { street = exp(-up / material.metallic); }
-  // Deep between houses there is less sky and more lamplight.
-  light *= 1.0 - 0.55 * street;
-  light += view.sun_color * moon * (1.0 - 0.75 * street);
-  if (kind < 3) { light += lit * street * (0.10 + 0.95 * smoothstep(0.38, 0.75, cloud.g)); }
+  if (TEXTURED) {
+    // How much moon and sky come down between the houses, and the light of lamps and windows.
+    let open = select(mix(1.0, plan.g, exp(-up * 0.13)), 1.0, kind == 6);
+    light *= 0.40 + 0.60 * open;
+    light += view.sun_color * moon * open;
+    if (kind != 4 && kind != 6) { light += lit * plan.r * street * select(1.7, 2.6, kind == 3); }
+    street *= plan.r;
+  } else {
+    // Deep between houses there is less sky and more lamplight.
+    light *= 1.0 - 0.55 * street;
+    light += view.sun_color * moon * (1.0 - 0.75 * street);
+    if (kind < 3) { light += lit * street * (0.10 + 0.95 * smoothstep(0.38, 0.75, cloud.g)); }
+  }
   c = c * light + view.sun_color * shine * 0.5 + own;
 
   // Mist lies low. How much of it is between here and the eye.

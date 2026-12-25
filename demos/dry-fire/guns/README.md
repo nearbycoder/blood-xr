@@ -104,7 +104,9 @@ The meshes and pictures are made by the scripts in `../bake`, from models that a
 3. `blender -b --factory-startup --python bake/thin.py -- <sources> 4500 whole <id>` and `python3 bake/guns.py --thin
    whole <sources> guns <id>` make the light one, `1500 far <id>` the lightest, and `520 light <id>/magazine` a light
    magazine.
-4. `node guns.mjs` packs every gun.json into `guns.blood`.
+4. `python3 bake/slim.py` makes a part lighter that has more triangles than anybody sees; the head of the file says how.
+5. `python3 bake/shade.py guns <id>` cuts the gun into the slices that throw its shadow on the bench.
+6. `node guns.mjs` packs every gun.json into `guns.blood`.
 
 `bake/peek.py` takes pictures with Blender, and with `"back": 1` it paints pink what a headset would show as a hole.
 

@@ -1,0 +1,217 @@
+/// Fire, dust and smoke that come as pictures: each is a card that turns to the eye and runs through its moments.
+/// All of them together are one mesh, written afresh while there are any, with one picture: bake/fx_pack.py. So a
+/// barrel, a muzzle and ten bullets in the bank cost one draw.
+namespace dry_fire
+
+/// Cells of the picture, as fx_pack.py numbers them: 24 large ones for the barrel, then rows of twelve small ones.
+const FIRST_SMALL: u32 = 24
+priv const PICTURE: f32 = 2048.0
+
+@derive(Copy, Eq)
+pub enum Blaze { Barrel, Earth, Stone, Lead, Muzzle }
+
+@derive(Copy)
+priv struct Burst { kind: Blaze, at: math.Vec3, up: math.Vec3, size: f32, age: f32, look: u32 }
+
+/// A corner and two sides of a card, and the piece of the picture on it.
+@derive(Copy)
+priv struct Card { mid: math.Vec3, right: math.Vec3, up: math.Vec3, u: f32, v: f32, wide: f32, high: f32 }
+
+const BURSTS: u64 = 28
+const CARDS: u64 = 48
+
+/// When each moment begins, in seconds.
+priv const BARREL_AT: [f32; 24] = [0.0f32, 0.022, 0.044, 0.067, 0.089, 0.111, 0.133, 0.156, 0.178, 0.20, 0.225, 0.25, 0.28, 0.32, 0.37, 0.43, 0.49, 0.58, 0.68, 0.79, 0.91, 1.04, 1.19, 1.36]
+priv const EARTH_AT: [f32; 12] = [0.0f32, 0.03, 0.065, 0.11, 0.165, 0.235, 0.32, 0.42, 0.54, 0.70, 0.90, 1.14]
+priv const STONE_AT: [f32; 6] = [0.0f32, 0.035, 0.08, 0.15, 0.27, 0.45]
+
+pub struct Flashes {
+    bursts: Vec<Burst> = []
+    cards: Vec<Card> = []
+    /// Where barrels went up: burnt ground stays burnt.
+    burnt: Vec<math.Vec3> = []
+    mesh: bxr.MeshId
+    entity: bxr.Entity
+    shown: bool = false
+}
+
+pub fn Flashes.new(mut w: bxr.World, picture: u32) -> Flashes {
+    let mesh = w.stream_mesh(CARDS * 4, CARDS * 6, 90.0)
+    let e = w.spawn(mesh, w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, texture: picture
+        // The picture holds light up to 9.
+        color: math.Vec3.splat(9.0 / 0.92), layer: 3
+    }), math.Vec3.ZERO)
+    w.set_name(e, "fire and dust")
+    w.set_pickable(e, false)
+    w.set_shown(e, false)
+    let f = Flashes { mesh, entity: e }
+    f.bursts.reserve(BURSTS)
+    f.cards.reserve(CARDS)
+    f.burnt.reserve(4)
+    f
+}
+
+/// `up` is where it is thrown, or for a muzzle where it points. `size` is 1 for a rifle bullet.
+pub fn Flashes.burst(mut f: Flashes, kind: Blaze, at: math.Vec3, up: math.Vec3, size: f32, look: u32) {
+    if f.bursts.len() >= BURSTS {
+        // The one that is furthest through makes room, but never a barrel.
+        let k: u64 = 0
+        for i in 0..f.bursts.len() { if f.bursts[k].kind == .Barrel || (f.bursts[i].kind != .Barrel && f.bursts[i].age > f.bursts[k].age) { k = i } }
+        f.drop(k)
+    }
+    // Far ones first, so that near ones are drawn over them.
+    let i = f.bursts.len()
+    f.bursts.push(Burst { kind, at, up, size, age: 0.0, look })
+    while i > 0 && f.bursts[i - 1].at.z > f.bursts[i].at.z {
+        let b = f.bursts[i]
+        f.bursts[i] = f.bursts[i - 1]
+        f.bursts[i - 1] = b
+        i -= 1
+    }
+    if kind == .Barrel && f.burnt.len() < 4 {
+        for p in f.burnt { if p.distance_sq(at) < 0.1 { return } }
+        f.burnt.push(at)
+    }
+}
+
+/// Takes one away. The order matters, so the rest move up.
+priv fn Flashes.drop(mut f: Flashes, k: u64) {
+    for j in k + 1..f.bursts.len() { f.bursts[j - 1] = f.bursts[j] }
+    f.bursts.truncate(f.bursts.len() - 1)
+}
+
+/// How many of a kind there are to be seen.
+pub fn Flashes.now(f: Flashes, kind: Blaze) -> u32 {
+    let n: u32 = 0
+    for b in f.bursts { if b.kind == kind { n += 1 } }
+    n
+}
+
+/// The last moment that has begun, or none once it is over.
+priv fn moment(all: [f32], end: f32, age: f32) -> Option<u32> {
+    if age >= end { return .None }
+    let k: u32 = 0
+    for i in 1..all.len() { if age >= all[i] { k = i.to_u32() } }
+    .Some(k)
+}
+
+priv fn Flashes.card(mut f: Flashes, cell: u32, two: bool, mid: math.Vec3, right: math.Vec3, up: math.Vec3) {
+    if f.cards.len() >= CARDS { return }
+    let c = if cell < FIRST_SMALL { ((cell % 6).to_f32() * 340.0, (cell / 6).to_f32() * 340.0, 340.0f32) } else {
+        let k = cell - FIRST_SMALL
+        ((k % 12).to_f32() * 170.0, 1360.0 + (k / 12).to_f32() * 170.0, 170.0f32)
+    }
+    let (u, v, s) = c
+    f.cards.push(Card { mid, right, up, u: (u + 1.0) / PICTURE, v: (v + 1.0) / PICTURE, wide: ((if two { s * 2.0 } else { s }) - 2.0) / PICTURE, high: (s - 2.0) / PICTURE })
+}
+
+/// `here` says whether the picture has arrived.
+pub fn Flashes.step(mut f: Flashes, mut w: bxr.World, eye: math.Vec3, here: bool, dt: f32) {
+    f.cards.clear()
+    for i in 0..f.burnt.len() {
+        // It turns with the sun's shadows and not with the eye, and no two lie the same way.
+        let a = i.to_f32() * 1.9
+        let r = v3(std.f32.cos(a), 0.0, std.f32.sin(a)).scale(1.25)
+        let p = f.burnt[i]
+        f.card(FIRST_SMALL + 37, false, v3(p.x, GROUND + 0.05, p.z), r, v3(r.z, 0.0, -r.x))
+    }
+    let i: u64 = 0
+    while i < f.bursts.len() {
+        let b = f.bursts[i]
+        let out = eye.sub(b.at).normalize_or_zero()
+        let side = math.Vec3.Y.cross(out).normalize_or_zero()
+        let there = true
+        match b.kind {
+            .Barrel => {
+                let s = 3.0 * b.size
+                if moment(BARREL_AT, 1.60, b.age) is .Some(k) {
+                    // It swells a little between two moments too, so nobody sees them change.
+                    let grow = s * (0.97 + 0.03 * b.age)
+                    // Its light on the ground before it.
+                    let lit = 1.0 - b.age / 0.55
+                    if lit > 0.0 { f.card(FIRST_SMALL + 36, false, v3(b.at.x, GROUND + 0.07, b.at.z), v3(4.6 * lit + 0.8, 0.0, 0.0), v3(0.0, 0.0, -4.6 * lit - 0.8)) }
+                    f.card(k, false, v3(b.at.x, GROUND + s * 0.945, b.at.z), side.scale(grow), v3(0.0, grow, 0.0))
+                } else { there = false }
+            }
+            .Earth | .Stone => {
+                let earth = b.kind == .Earth
+                let k = if earth { moment(EARTH_AT, 1.42, b.age) } else { moment(STONE_AT, 0.72, b.age) }
+                if k is .Some(k) {
+                    // It leaves the surface, as far as that can be seen from here.
+                    let flat = b.up.sub(out.scale(b.up.dot(out)))
+                    let up = flat.add(math.Vec3.Y.scale(if earth { 0.9 } else { 0.5 })).normalize_or_zero()
+                    let half = (if earth { 1.25 } else { 0.42 }) * b.size
+                    f.card(FIRST_SMALL + 12 + k + (if earth { 0 } else { 12 }), false, b.at.add(up.scale(half * 0.90)).add(out.scale(0.05)), up.cross(out).normalize_or_zero().scale(half), up.scale(half))
+                } else { there = false }
+            }
+            .Lead => {
+                let k = (b.age / 0.030).to_u32()
+                if k < 6 {
+                    let a = b.look.to_f32() * 1.3
+                    let up = math.Vec3.Y.scale(std.f32.cos(a)).add(side.scale(std.f32.sin(a)))
+                    f.card(FIRST_SMALL + 30 + k, false, b.at.add(out.scale(0.03 + 0.1 * b.size)), up.cross(out).scale(b.size * 0.45), up.scale(b.size * 0.45))
+                } else { there = false }
+            }
+            .Muzzle => {
+                // One frame of it full, and then it tears off and shrinks.
+                let k = b.age / 0.050
+                if k < 1.0 {
+                    let s = b.size * (if k < 0.3 { 1.0 } else { 1.15 - 0.55 * k })
+                    let along = b.up.scale(0.29 * s)
+                    let from = b.at.add(b.up.scale(0.04 * s * k))
+                    let a = b.look.to_f32() * 0.9
+                    let q = frame(b.up, math.Vec3.Y)
+                    for n in 0..2u32 {
+                        let t = a + n.to_f32() * std.f32.HALF_PI
+                        f.card(FIRST_SMALL + (b.look + n) % 3 * 2, true, from.add(along), along, q.mul_vec3(v3(std.f32.cos(t), std.f32.sin(t), 0.0)).scale(0.145 * s))
+                    }
+                    let up = math.Vec3.Y.scale(std.f32.cos(a)).add(side.scale(std.f32.sin(a)))
+                    f.card(FIRST_SMALL + 6 + b.look % 4, false, from.add(b.up.scale(0.07 * s)), up.cross(out).scale(0.21 * s), up.scale(0.21 * s))
+                } else { there = false }
+            }
+        }
+        if !there {
+            f.drop(i)
+            continue
+        }
+        f.bursts[i].age += dt
+        i += 1
+    }
+    let show = here && f.cards.len() != 0
+    if show { paint(mut w, f.mesh, f.cards) }
+    if show != f.shown { f.shown = show; w.set_shown(f.entity, show) }
+}
+
+priv fn paint(mut w: bxr.World, mesh: bxr.MeshId, cards: [Card]) {
+    w.write_stream(mesh) { mut verts, mut indices =>
+        let v: u64 = 0
+        let n: u64 = 0
+        for c in cards {
+            for k in 0..4u64 {
+                let r = k == 1 || k == 2
+                let t = k >= 2
+                let p = c.mid.add(c.right.scale(if r { 1.0 } else { -1.0 })).add(c.up.scale(if t { 1.0 } else { -1.0 }))
+                let at = (v + k) * bxr.abi.VERTEX_STRIDE
+                verts[at] = p.x
+                verts[at + 1] = p.y
+                verts[at + 2] = p.z
+                verts[at + 3] = 0.0
+                verts[at + 4] = 1.0
+                verts[at + 5] = 0.0
+                verts[at + 6] = c.u + (if r { c.wide } else { 0.0 })
+                verts[at + 7] = c.v + (if t { 0.0 } else { c.high })
+            }
+            let a = v.to_u32()
+            indices[n] = a
+            indices[n + 1] = a + 1
+            indices[n + 2] = a + 2
+            indices[n + 3] = a
+            indices[n + 4] = a + 2
+            indices[n + 5] = a + 3
+            v += 4
+            n += 6
+        }
+        (v, n)
+    }
+}
