@@ -22,6 +22,12 @@ pub struct Mirrors {
     heard: u32
     /// Which mirror has somebody in it now, 9 for none.
     pub awake: u64
+    /// The palm that comes out of the last glass to be clapped, while it does.
+    pub palm: Option<math.Vec3>
+    /// Seconds since it was, and whether it rang your bell because nobody did.
+    since: f32
+    pub clapped: bool
+    rang: bool
 }
 
 pub fn Mirrors.new(mut w: bxr.World, paints: Paints, t: Track, mut bakery: Bakery) -> Mirrors {
@@ -89,10 +95,24 @@ pub fn Mirrors.new(mut w: bxr.World, paints: Paints, t: Track, mut bakery: Baker
         back.put(GOLD, bxr.geo.capsule(0.045, 1.9, 8), v3(side * 1.9, 3.02, z), math.Quat.from_rotation_z(std.f32.HALF_PI))
         back.lamp(v3(side * 1.7, 2.3, z + 0.9), CANDLE.scale(2.6), 5.0)
     }
-    Mirrors { beyond: back.finish(mut w, paints, mut bakery, "mirrored hall"), room: s.finish(mut w, paints, mut bakery, "mirrors"), all, candles, past: Vec.filled(PAST, Me {}), head: 0, heard: 0, awake: 9 }
+    Mirrors { beyond: back.finish(mut w, paints, mut bakery, "mirrored hall"), room: s.finish(mut w, paints, mut bakery, "mirrors"), all, candles, past: Vec.filled(PAST, Me {}), head: 0, heard: 0, awake: 9, palm: .None, since: 9.0, clapped: false, rang: false }
 }
 
-pub fn Mirrors.again(mut m: Mirrors) { m.heard = 0; m.awake = 9 }
+pub fn Mirrors.again(mut m: Mirrors) { m.heard = 0; m.awake = 9; m.palm = .None; m.since = 9.0; m.clapped = false; m.rang = false }
+
+/// Your hand on its hand. It has waited for that for a long time.
+pub fn Mirrors.clap(mut m: Mirrors, mut w: bxr.World, snd: Sounds) -> Option<math.Vec3> {
+    if m.clapped { return .None }
+    let at = m.palm
+    if at is .Some(p) {
+        m.clapped = true
+        m.since = 0.0
+        m.palm = .None
+        w.sound(snd.clap, p, 1.0, 1.0)
+        w.sound(snd.chuckle, p, 1.0, 1.25)
+    }
+    at
+}
 
 /// The doors at the end are a mirror until the carriage is nearly at them.
 pub fn Mirrors.closed(at: f32) -> bool { at > MIRRORS && at < RAMP - 2.75 }
@@ -101,6 +121,8 @@ pub fn Mirrors.step(mut m: Mirrors, mut w: bxr.World, n: Now, me: Me, snd: Sound
     m.room.show(mut w, on)
     m.beyond.show(mut w, on && Mirrors.closed(n.at))
     m.awake = 9
+    m.palm = .None
+    m.since += n.dt
     if !on { return }
     m.head = (m.head + 1) % PAST
     m.past[m.head] = me
@@ -135,7 +157,29 @@ pub fn Mirrors.step(mut m: Mirrors, mut w: bxr.World, n: Now, me: Me, snd: Sound
         let up = if m.awake == 3 { ramp(-2.7, -2.1, since) } else { ramp(-4.0, -3.4, since) }
         let side: f32 = if k == 0 { 1.0 } else { -1.0 }
         let palm = v3(side * (0.36 + wave), 1.12 + 0.38 * up, -0.42)
-        r.hands[k] = made_up(bxr.input.Pose { pos: palm, rot: math.Quat.from_rotation_y(std.f32.PI * 0.0).mul(math.Quat.from_rotation_z(-wave * 3.0)).mul(math.Quat.from_rotation_x(std.f32.PI)) }, side, [0.05, 0.05, 0.05], 1.0)
+        // Fingers up and the palm towards you.
+        let turn = math.Quat.from_rotation_z(-wave * 3.0).mul(math.Quat.from_rotation_y(-side * std.f32.HALF_PI)).mul(math.Quat.from_rotation_x(std.f32.PI))
+        if m.awake == GLASSES {
+            // The last one puts its arm through the glass, as far as you are away, and wants to be clapped.
+            let out = ramp(-4.15, -3.80, since) * (if m.clapped { 1.0 - ramp(0.10, 0.55, m.since) } else { 1.0 - ramp(-3.02, -2.86, since) })
+            let poke = ramp(-3.26, -3.12, since) * (if m.clapped { 0.0f32 } else { 1.0 })
+            let bell = BELL.add(v3(0.0, 0.15, 0.03))
+            let goal = v3(0.05, 1.42 + 0.012 * std.f32.sin(n.time * 5.0), -0.60).lerp(bell, poke)
+            // Clapped, it bounces off.
+            if m.clapped { goal = goal.add(v3(0.0, 0.05, -0.30 * std.f32.sin(clamp01(m.since / 0.3) * std.f32.PI))) }
+            let far = to_local(there, n.car.point(goal))
+            palm = palm.lerp(far, out)
+            if out > 0.0 && (m.heard & 64) == 0 { m.heard |= 64; w.sound(snd.whoosh, n.car.point(v3(0.0, 1.4, -1.4)), 0.8, 1.2) }
+            if out > 0.7 && !m.clapped { m.palm = .Some(n.car.point(goal)) }
+            if poke > 0.9 && !m.rang { m.rang = true; w.sound(snd.bell, n.car.point(BELL), 1.0, 1.0) }
+            turn = math.Quat.from_rotation_y(-side * std.f32.HALF_PI).mul(math.Quat.from_rotation_x(std.f32.PI))
+            if m.clapped {
+                // Both hands up, it is so pleased.
+                let glad = v3(0.30, 1.62 + 0.05 * std.f32.sin(n.time * 16.0), -0.30)
+                r.hands[0] = made_up(bxr.input.Pose { pos: glad, rot: math.Quat.from_rotation_y(-std.f32.HALF_PI).mul(math.Quat.from_rotation_x(std.f32.PI)) }, 1.0, [0.05, 0.05, 0.05], 1.0)
+            }
+        }
+        r.hands[k] = made_up(bxr.input.Pose { pos: palm, rot: turn }, side, [0.05, 0.05, 0.05], 1.0)
         if m.awake == GLASSES {
             // Its head turns to you and it leans out.
             r.head.pos = r.head.pos.add(v3(0.0, 0.0, -0.16 * up))

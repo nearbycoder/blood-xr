@@ -9,8 +9,20 @@ pub const JOINTS: u64 = bxr.abi.JOINT_COUNT
 @derive(Copy)
 pub struct Grip { pub at: [math.Vec3; 25], pub live: bool = false, pub side: f32 = 1.0 }
 
+/// How a skin was last put on: the bones in the palm's own space, where the light was, and where the arm.
+@derive(Copy)
+priv struct Fit { bones: [math.Vec3; 25] = [math.Vec3 { x: 9.0, y: 9.0, z: 9.0 }; 25], palm: math.Quat = math.Quat.IDENTITY, arm: math.Quat = math.Quat.IDENTITY }
+
+/// Whether nobody would see the difference: no joint has moved by a third of a millimetre, and nothing has turned by
+/// three degrees. Hands that only travel, as those on a controller mostly do, keep their skin then.
+priv fn Fit.like(a: Fit, b: Fit) -> bool {
+    if a.palm.dot(b.palm).abs() < 0.99966 || a.arm.dot(b.arm).abs() < 0.99966 { return false }
+    for j in 0..JOINTS { if a.bones[j].distance_sq(b.bones[j]) > 0.0000001 { return false } }
+    true
+}
+
 /// Skins come in pairs, a left one and a right one. A mirror changes a hand from one to the other.
-pub struct Gloves { skins: Vec<bxr.interact.Skin>, sleeves: Vec<bxr.Entity>, seams: Vec<bxr.Entity>, shown: Vec<bool>, worn: Vec<u64> }
+pub struct Gloves { skins: Vec<bxr.interact.Skin>, sleeves: Vec<bxr.Entity>, seams: Vec<bxr.Entity>, shown: Vec<bool>, worn: Vec<u64>, last: Vec<Fit> }
 
 /// Room for `hands` of them, two to a pair.
 pub fn Gloves.new(mut w: bxr.World, bones: Bones, hands: u64) -> Gloves {
@@ -18,7 +30,7 @@ pub fn Gloves.new(mut w: bxr.World, bones: Bones, hands: u64) -> Gloves {
     w.name_material(white, "white gloves")
     let sleeve = w.mesh(coat_end())
     let lines = w.mesh(seams())
-    let g = Gloves { skins: [], sleeves: [], seams: [], shown: [], worn: [] }
+    let g = Gloves { skins: [], sleeves: [], seams: [], shown: [], worn: [], last: [] }
     for _ in 0..hands / 2 {
         let (left, right) = bxr.interact.skins(mut w, white)
         g.skins.push(move left)
@@ -34,6 +46,7 @@ pub fn Gloves.new(mut w: bxr.World, bones: Bones, hands: u64) -> Gloves {
         g.sleeves.push(e)
         g.shown.push(false)
         g.worn.push(i)
+        g.last.push(Fit {})
     }
     g
 }
@@ -111,6 +124,16 @@ fn bones_of(h: Grip) -> bxr.interact.Bones {
     b
 }
 
+@inline(never)
+priv fn whiten(turn: math.Mat3, mut verts: [f32]) {
+    for v in 0..verts.len / bxr.abi.VERTEX_STRIDE {
+        let o = v * bxr.abi.VERTEX_STRIDE
+        let uv = packed(lit_side(turn.mul_vec3(v3(verts[o + 3], verts[o + 4], verts[o + 5]))), 1.0)
+        verts[o + 6] = uv.x
+        verts[o + 7] = uv.y
+    }
+}
+
 /// Puts on a pair's glove, at joints that are in the space of `at`, which is `size` times as large as life. The
 /// sleeve comes from `elbow`, in the same space.
 pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, i: u64, h: Grip, elbow: math.Vec3, at: bxr.input.Pose, size: f32, lit: f32) {
@@ -125,18 +148,19 @@ pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, i: u64, h: Grip, elbow: math
     let arm = swung(palm, h.at[0].sub(elbow).normalize_or_zero())
     b.at[0].rot = arm
     let wrist = Placed { at, size }.of(h.at[0])
-    g.skins[k].wear(mut w, b, bxr.input.Pose { pos: wrist, rot: at.rot })
-    // The skin leaves room for stains. White cloth takes the light there, by the way each corner faces.
-    w.write_stream(g.skins[k].mesh) { mut verts, mut to =>
-        let n = verts.len / bxr.abi.VERTEX_STRIDE
-        for v in 0..n {
-            let o = v * bxr.abi.VERTEX_STRIDE
-            let uv = packed(lit_side(v3(verts[o + 3], verts[o + 4], verts[o + 5])), 1.0)
-            verts[o + 6] = uv.x
-            verts[o + 7] = uv.y
-        }
-        (n, to.len)
+    let back = palm.conjugate()
+    let fit = Fit { palm, arm: back.mul(arm) }
+    for j in 0..JOINTS { fit.bones[j] = back.mul_vec3(b.at[j].pos) }
+    if !g.last[k].like(fit) {
+        g.last[k] = fit
+        for j in 0..JOINTS { b.at[j] = bxr.input.Pose { pos: fit.bones[j], rot: back.mul(b.at[j].rot) } }
+        g.skins[k].wear(mut w, b, bxr.input.Pose { pos: wrist, rot: at.rot })
+        // The skin leaves room for stains. White cloth takes the light there, by the way each corner faces.
+        let turn = math.Mat3.from_quat(palm)
+        w.write_stream(g.skins[k].mesh) { mut verts, mut to => whiten(turn, mut verts); (verts.len / bxr.abi.VERTEX_STRIDE, to.len) }
     }
+    w.set_pos(g.skins[k].entity, wrist)
+    w.set_rot(g.skins[k].entity, at.rot.mul(palm))
     let e = g.skins[k].entity
     w.set_scale(e, math.Vec3.splat(size))
     w.set_param(e, dim)
