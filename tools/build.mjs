@@ -19,10 +19,12 @@ export const root = fileURLToPath(new URL('..', import.meta.url));
 
 // Homebrew keeps versioned formulae off PATH.
 const EXTRA = ['/opt/homebrew/opt/lld/bin', '/opt/homebrew/opt/lld@22/bin', '/usr/local/opt/lld/bin'];
+// Ubuntu does too. This one goes before the rest: Blood writes LLVM 19 instructions, and Ubuntu 24.04's own clang is 18.
+const FIRST = ['/usr/lib/llvm-19/bin'];
 
 export function toolEnv() {
   const extra = [join(homedir(), '.blood/bin'), ...EXTRA].filter(existsSync);
-  return { ...process.env, PATH: [process.env.PATH, ...extra].join(delimiter) };
+  return { ...process.env, PATH: [...FIRST.filter(existsSync), process.env.PATH, ...extra].join(delimiter) };
 }
 
 /** The folders of demos/ that hold a package. */

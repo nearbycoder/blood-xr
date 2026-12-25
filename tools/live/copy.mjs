@@ -3,7 +3,7 @@
 // others changed meanwhile can be told apart, file by file. Where the disk can share the files between
 // copies, as on a Mac, this takes half a second and no room.
 import { execFile } from 'node:child_process';
-import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { cp, mkdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
@@ -89,6 +89,16 @@ export class Copy {
   get #base() { return join(this.#folder, 'base'); }
   get made() { return existsSync(this.#base); }
 
+  /**
+   * Notes that a file of the project is `bytes` now. It gets a time that no other file has, so that `differences`
+   * looks into it: where clocks tick slowly, as on Linux, a person can save the same number of letters in the tick
+   * in which this was written, and it would pass for no change.
+   */
+  #note(path, bytes, mode) {
+    place(this.#base, path, bytes, mode);
+    if (bytes !== null) utimesSync(join(this.#base, path), 1, 1);
+  }
+
   /** Copies the project as it is on disk now, whatever git thinks of it. What was put in before can still be taken back. */
   async make() {
     for (const d of ['work', 'base', 'half']) rmSync(join(this.#folder, d), { recursive: true, force: true });
@@ -128,7 +138,7 @@ export class Copy {
           if (!clean) torn.push({ path, why: 'both changed the same lines' });
         } else torn.push({ path, why: now === null ? 'it was deleted in the project meanwhile' : work === null ? 'you deleted it, and it was changed in the project meanwhile' : 'it was changed in the project meanwhile, and can\'t be merged' });
       }
-      place(this.#base, path, now, mode);
+      this.#note(path, now, mode);
     }
     return torn;
   }
@@ -153,7 +163,7 @@ export class Copy {
     }
     writeFileSync(join(kept, 'put.json'), JSON.stringify(paths));
     try { this.#write(files, writing); } catch (e) { rmSync(kept, { recursive: true, force: true }); throw e; }
-    for (const f of files) place(this.#base, f.path, f.after, f.mode);
+    for (const f of files) this.#note(f.path, f.after, f.mode);
     return paths;
   }
 
@@ -203,7 +213,7 @@ export class Copy {
     if (stuck.size) throw new CopyFault(`Later changes stand on top of it in ${[...stuck].join(', ')}, so it can't be taken back by itself.`);
     this.#write(changed, writing);
     // The work goes on from the project as it is now.
-    if (this.made) for (const f of changed) place(this.#base, f.path, f.after, f.mode);
+    if (this.made) for (const f of changed) this.#note(f.path, f.after, f.mode);
     for (const at of puts) rmSync(at, { recursive: true, force: true });
     return changed.map((f) => f.path).sort();
   }

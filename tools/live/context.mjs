@@ -136,6 +136,8 @@ export class Context {
   }
 
   #where(root, name, text) {
+    // The page says what it runs, and "../.." is a folder too.
+    if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) throw new Error('no such world');
     const at = folderOf(name, root), files = sources(join(root, at));
     const total = files.reduce((n, f) => n + f.text.length, 0);
     const whole = total <= WHOLE;

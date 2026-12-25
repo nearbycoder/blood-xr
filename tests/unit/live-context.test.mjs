@@ -92,10 +92,13 @@ test('a world of their own is told by its name and purpose, again when that has 
 });
 
 test('a page that doesn\'t answer, or runs something else, is no reason to wait', async (t) => {
-  const { context, peer, bridge } = world(t, { 'lamps.blood': LAMPS });
+  const { context, peer, bridge, write } = world(t, { 'lamps.blood': LAMPS });
   bridge.gone = true;
   const about = await context.about(said('hello'), peer);
   assert.deepEqual(about.pointing, said('').pointing);
   assert.ok(about.code.includes(LAMPS));
   assert.equal((await context.about(said('hello'), { name: 'x', experience: '../..' })).code, undefined);
+  // One folder up is this test's own, so there is always something there to be kept from.
+  write('../secret.blood', '/// Not of any world.\n');
+  assert.equal((await context.about(said('hello'), { name: 'x', experience: '..' })).code, undefined);
 });

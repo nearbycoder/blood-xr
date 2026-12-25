@@ -510,7 +510,8 @@ test('nothing is shown in the middle of a round, and nothing is said of it', asy
 });
 
 test('a job that shows nothing for long is asked for a first version, and one that has is left alone', async (t) => {
-  const w = await start(t, 'claude', { asks: [1500, 60_000] });
+  // Long enough for the first job to have shown something, also on a small machine that does ten things at once.
+  const w = await start(t, 'claude', { asks: [5000, 60_000] });
   await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
   await w.bridge.say('hand Two: long car.blood doors: 2 => doors: 4');
   await until('the second is asked', () => w.fakes.log.some((l) => l.heard?.some((h) => /sees nothing of this/.test(h))));

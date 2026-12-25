@@ -25,8 +25,8 @@ You need three things:
 | | macOS 15 or later, Apple silicon | Linux, x86-64 or arm64 |
 | --- | --- | --- |
 | [Node](https://nodejs.org) | `brew install node` | Your package manager, or nodejs.org |
-| Clang 16 or later | `xcode-select --install` | `sudo apt install clang` |
-| `wasm-ld`, which is part of LLD | `brew install lld` | `sudo apt install lld` |
+| Clang 19 or later | `xcode-select --install` | `sudo apt install clang-19` |
+| `wasm-ld`, which is part of LLD | `brew install lld` | `sudo apt install lld-19` |
 
 Then the Blood compiler:
 
