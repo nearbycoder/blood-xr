@@ -21,8 +21,11 @@ const world = document.querySelector('blood-xr');
 
 /** Tells the running world something. The buttons wait until there is one. */
 function ask(tool, args) {
-  // Only what hovers needs a pedal that lifts.
-  if (args.from || args.name || args.shape || args.race) document.body.classList.toggle('lifts', args.from === 'helicopter' || args.name === 'Ring flight');
+  // Shift fires in a race and lowers a helicopter. Never show both labels for it.
+  if (args.from || args.name || args.shape || args.race || args.stop || args.remove) {
+    document.body.classList.toggle('lifts', args.from === 'helicopter' || args.name === 'Ring flight');
+    document.body.classList.toggle('fires', Boolean(args.race));
+  }
   world.app?.x.restore('@do', `${tool} ${JSON.stringify(args)}`);
   focus();
 }
@@ -38,12 +41,17 @@ function tap(code) {
   setTimeout(() => key(code, false), 60);
 }
 
-const button = (label, onclick, className = '') => make('button', { type: 'button', textContent: label, onclick, className });
+const button = (label, onclick, className = '', short) => {
+  const b = make('button', { type: 'button', textContent: label, onclick, className });
+  if (short) { b.ariaLabel = label; b.dataset.short = short; }
+  return b;
+};
 
 const shelf = make('div', { id: 'shelf', hidden: true });
 const open = (on) => { shelf.hidden = !on; more.setAttribute('aria-expanded', String(on)); };
-const more = button('Take something', () => open(shelf.hidden));
+const more = button('Take something', () => open(shelf.hidden), '', 'Take');
 more.setAttribute('aria-controls', 'shelf');
+open(false);
 const shut = (f) => () => { open(false); f(); };
 shelf.append(
   make('h2', { textContent: 'For a medal' }),
@@ -54,14 +62,12 @@ shelf.append(
   make('div', { className: 'grid' }, ...THINGS.map(([label, from]) => button(label, shut(() => ask('build', { from }))))),
   make('div', { className: 'grid two' }, button('Undo', () => ask('world', { undo: 1 })), button('Clear everything', shut(() => ask('world', { remove: 'all' })))),
 );
-/** Five rivals on the track that is there, or on a new one for karts. */
-function race() { document.body.classList.add('fires'); ask('track', { race: true }); }
-let behind = false;
 const bar = make('nav', { id: 'bar', ariaLabel: 'Playground' },
-  button('Race', race, 'first'),
-  button('Drive', () => ask('track', { shape: 'oval', car: 'comet hopper', ride: true })), more,
-  button('Get in or out', () => tap('KeyE')),
-  button('View', () => { behind = !behind; ask('world', { view: behind ? 'behind' : 'seat' }); }));
+  button('Race', shut(() => ask('track', { race: true })), 'first'),
+  button('Drive', shut(() => ask('track', { shape: 'oval', car: 'comet hopper', ride: true }))), more,
+  button('Get in or out', shut(() => tap('KeyE')), '', 'In / out'),
+  button('View', shut(() => ask('world', { view: 'toggle' }))),
+  button('Reset', shut(() => tap('KeyR'))));
 document.body.append(shelf, bar);
 addEventListener('keydown', (e) => { if (e.key === 'Escape') open(false); });
 world.addEventListener('pointerdown', () => open(false));
@@ -69,16 +75,25 @@ world.addEventListener('pointerdown', () => open(false));
 // Fingers have no keys, so they get pedals.
 if (matchMedia('(pointer: coarse)').matches) {
   // What the world says about driving names these and not keys.
-  const tell = setInterval(() => { if (world.app) { clearInterval(tell); world.app.x.restore('@touch', '1'); } }, 200);
+  const tell = () => world.app.x.restore('@touch', '1');
+  if (world.app) tell(); else world.addEventListener('ready', tell, { once: true });
   const pedal = (label, code, name) => {
     const b = make('button', { type: 'button', textContent: label, ariaLabel: name, className: 'pedal' });
-    const hold = (down) => (e) => { e.preventDefault(); if (down) { b.setPointerCapture?.(e.pointerId); focus(); } key(code, down); };
-    b.addEventListener('pointerdown', hold(true));
-    for (const up of ['pointerup', 'pointercancel']) b.addEventListener(up, hold(false));
+    const held = new Set();
+    b.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      b.setPointerCapture(e.pointerId);
+      focus();
+      if (!held.size) key(code, true);
+      held.add(e.pointerId);
+    });
+    const release = (e) => { if (held.delete(e.pointerId) && !held.size) key(code, false); };
+    for (const up of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(up, release);
+    addEventListener('blur', () => { if (held.size) { held.clear(); key(code, false); } });
     b.addEventListener('contextmenu', (e) => e.preventDefault());
     return b;
   };
   document.body.append(
     make('div', { className: 'pedals left' }, pedal('◀', 'KeyA', 'Left'), pedal('▶', 'KeyD', 'Right')),
-    make('div', { className: 'pedals right' }, pedal('Fire', 'ShiftLeft', 'Fire'), pedal('Up', 'Space', 'Up'), pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
+    make('div', { className: 'pedals right' }, pedal('Fire', 'ShiftLeft', 'Fire'), pedal('Down', 'ShiftLeft', 'Down'), pedal('Up', 'Space', 'Up'), pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
 }

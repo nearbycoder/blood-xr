@@ -20,8 +20,11 @@ pub struct Ride {
     /// The camera behind it.
     eye: math.Vec3 = math.Vec3.ZERO
     fresh: bool = false
+    chasing: bool = false
+    mode: u32 = bxr.abi.MODE_FLAT
     /// Where a closed hand took hold, in the room, for each hand that has.
     holds: [Option<bxr.input.Pose>; 2] = [.None, .None]
+    source: [bxr.input.Source; 2] = [.None, .None]
     /// How far the edges of the view close in, from 0 to 1, and the setting that scales it.
     pub narrow: f32 = 0.0
     pub calm: f32 = 1.0
@@ -33,10 +36,11 @@ pub struct Ride {
     pub since: f32 = 0.0
     /// How it is driven has been said.
     told: bool = false
+    bare: bool = false
 }
 
 /// Reads sticks, triggers, closed hands or keys as the controls of a thing.
-fn Ride.read(mut r: Ride, t: bxr.input.Tracker, f: bxr.input.Frame, drive: bxr.craft.Drive) -> bxr.craft.Controls {
+fn Ride.read(mut r: Ride, t: bxr.input.Tracker, f: bxr.input.Frame, drive: bxr.craft.Drive, busy: [bool; 2] = [false; 2]) -> bxr.craft.Controls {
     let c = bxr.craft.Controls {}
     let ground = drive == .Car || drive == .Bike || drive == .Tank || drive == .Hover || drive == .Boat || drive == .Walk
     let flies = drive == .Helicopter || drive == .Fly
@@ -52,18 +56,29 @@ fn Ride.read(mut r: Ride, t: bxr.input.Tracker, f: bxr.input.Frame, drive: bxr.c
         if ground && drive != .Tank && drive != .Hover && drive != .Walk || drive == .Plane { c.a = press } else { c.triggers.y = press }
         return c
     }
+    let wheel = drive == .Car || drive == .Bike || drive == .Boat
     let hands = [false, false]
+    // A frozen pose is still live during the tracker's grace period. Neither that pose nor
+    // the other half of a lost wheel is a reliable origin for the next steering gesture.
     for h in 0..2u64 {
         let s = t.hands[h]
-        if !s.live { r.holds[h] = .None; continue }
+        if r.holds[h].is_some() && (!s.tracked || busy[h] || s.source != r.source[h]) {
+            if wheel { r.holds = [.None, .None] } else { r.holds[h] = .None }
+        }
+        r.source[h] = s.source
+    }
+    for h in 0..2u64 {
+        let s = t.hands[h]
+        if !s.tracked || busy[h] { continue }
         let stick = math.Vec2.new(s.stick.x, -s.stick.y)
         // A thumb near the middle corrects, and only one at the edge throws the car into a bend.
-        if drive == .Car || drive == .Bike || drive == .Boat { stick.x = gentle(stick.x) }
+        if wheel { stick.x = gentle(stick.x) }
         let trigger = s.select.value
         if s.source == .Hand {
             hands[h] = true
-            // Three fingers round the stick and the index on its trigger.
-            trigger = if s.shape.grasp > 0.5 { std.f32.clamp((s.shape.curl[1] - 0.45) * 3.0, 0.0, 1.0) } else { 0.0 }
+            // On a wheel the index finger closes with the fist. Only pushing or pulling
+            // should work the pedals, even if just one hand is in sight.
+            trigger = if !wheel && s.shape.grasp > 0.5 { std.f32.clamp((s.shape.curl[1] - 0.45) * 3.0, 0.0, 1.0) } else { 0.0 }
         }
         let grips = if s.source == .Hand { s.shape.grasp > 0.55 } else { s.grab.held }
         let here = f.rig.to_room(s.grip)
@@ -161,16 +176,22 @@ fn Ride.sit(mut r: Ride, mut y: bxr.craft.Yard, f: bxr.input.Frame, dark: f32) -
     r.next = .None
     r.thing = .Some(id)
     y.things[i].ridden = true
-    let head = f.rig.to_room(f.head)
-    r.home = head.pos
-    r.turned = bxr.input.heading(head)
-    // On a page the eyes look ahead whatever they looked down at; a head can't be moved for anyone.
+    r.center(f)
     r.fresh = true
     r.since = 0.0
     r.told = false
-    r.holds = [.None, .None]
     r.yaw = level_yaw(y.things[i].rot, 0.0)
     true
+}
+
+/// The page and the headset have different floor origins, even during the same ride.
+fn Ride.center(mut r: Ride, f: bxr.input.Frame) {
+    let head = f.rig.to_room(f.head)
+    r.home = head.pos
+    r.turned = bxr.input.heading(head)
+    r.mode = f.mode
+    r.holds = [.None, .None]
+    r.chasing = false
 }
 
 priv fn Ride.leave_seat(mut r: Ride, mut y: bxr.craft.Yard) {
@@ -202,9 +223,11 @@ fn Ride.carry(mut r: Ride, mut w: bxr.World, mut y: bxr.craft.Yard, f: bxr.input
         if t.plan.drive == .Car || t.plan.drive == .Bike { want.y -= std.f32.clamp(t.height - 1.0, 0.0, 6.0) * 0.55 }
         if want.y < 0.6 { want.y = 0.6 }
         // It keeps up with the ride, and lags in the bends.
-        r.eye = if r.fresh || r.eye.distance(want) > 40.0 { want } else { r.eye.add(y.velocity(i).scale(f.dt)).lerp(want, 1.0 - std.f32.exp(-f.dt * 5.0)) }
+        r.eye = if r.fresh || !r.chasing || r.eye.distance(want) > 40.0 { want } else { r.eye.add(y.velocity(i).scale(f.dt)).lerp(want, 1.0 - std.f32.exp(-f.dt * 5.0)) }
+        if r.eye.y < 0.6 { r.eye.y = 0.6 }
         eye = r.eye
     }
+    r.chasing = r.look == .Behind
     let rig = bxr.input.Rig { yaw: bxr.input.wrap_angle(r.yaw - r.turned) }
     rig.pos = eye.sub(rig.rot().mul_vec3(r.home))
     w.rig = rig
