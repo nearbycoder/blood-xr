@@ -28,11 +28,18 @@ its page was gone or its licence had changed, it was left out.
 `rounds` (every cartridge, case, bullet and shell, the speed loader and the stripper clip) was made for this
 demo by `bake/guns.py`.
 
+The jacket and gloves in `wear/` were made for this demo: `bake/sleeve.py` lets the cloth fall and
+`bake/wear.py` draws the rest.
+
+So were the bench and its mat (`bake/bench.py`), the grain of the hall's timber (`bake/grain.py`), the ground, trees and
+sky outside (`bake/yard.py` films them, `bake/yard_pack.py` puts them together), the fire, smoke and dust
+(`bake/burst.py`, `bake/fx_pack.py`), and every sound (`sounds.mjs`). They come from nothing but those scripts.
+
 ## What was changed
 
 In all of them: cut into the parts that move, turned and scaled to real sizes, names and marks of makers taken
 off, curved edges made finer, all pictures of a gun packed into one set, normals and pictures stored smaller,
-and a light version made for looking at from afar. `bake/guns.py` has a recipe for each, which says the rest:
+and a light version made for looking at from afar. `bake/guns.py` has a recipe for each, which says the rest. `smg`, `lever`, `pump` and `flintlock` also have fewer triangles in their largest parts:
 
 - `pistol`: only the clean one of its two, without its loose cartridges.
 - `revolver`: two of the four windows taken out of the barrel, which is shorter for it; a screw in place of the
