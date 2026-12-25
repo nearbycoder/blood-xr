@@ -13,6 +13,7 @@ pub struct Game {
     veil: bxr.interact.Shade
     menu: Menu
     scene: Scene
+    works: Works
     bench: Bench
     gloves: Gloves
     motes: Motes
@@ -53,6 +54,12 @@ pub struct Game {
     helped: bool = false
     /// Seconds left of slow motion.
     slow: f32 = 0.0
+    /// Seconds until something that lands may throw up dust again.
+    dust: f32 = 0.0
+    //+agent
+    /// Shots that an agent asked for, the last one first: seconds after the one before, and where to.
+    orders: Vec<(f32, math.Vec3)> = []
+    //-agent
     /// How long the button that takes back has been down, by hand. Below 0 it did its work already.
     asked: [f32; 2] = [0.0; 2]
     neighbours: u64 = 0
@@ -82,6 +89,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let t = bxr.bricks.Table.new(mut w, bxr.bricks.Style { board: 0xf3e7cc, rack: 0xfbf3e2, top: TOP, top_z: TOP_Z, sun: SUN, tips: false })
     t.warm(mut w, 240)
     let scene = Scene.new(mut w, t.look)
+    let works = Works.new(mut w, t.look)
     let bench = Bench.new(mut w, t)
     let kit = bxr.ui.Kit.with_themes(mut w, paper(), bxr.ui.Theme.additive())
     let menu = Menu.new(mut w, kit)
@@ -106,17 +114,18 @@ pub fn setup(mut w: bxr.World) -> Game {
     let ink = bxr.ui.TextStyle { size: 0.0135, color: 0x6d0716, align: .Center, anchor: .Baseline }
     let plaque = bxr.ui.Text.new(mut w, kit, "Bring it down", bxr.input.Pose.IDENTITY, ink)
 
-    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, bench, gloves, motes, smash, model, folk, battle: Battle {}, sign, sounds, base, cap, plaque, stand: FIRST.pose() }
+    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, works, bench, gloves, motes, smash, model, folk, battle: Battle {}, sign, sounds, base, cap, plaque, stand: FIRST.pose() }
     g.t.place(mut w, g.stand)
     w.saves_late()
     g
 }
 
 /// What was there on the last visit. The host hands that over after `setup`, just before the first frame.
-priv fn recall(mut g: Game, w: bxr.World) {
+priv fn recall(mut g: Game, mut w: bxr.World) {
     g.recalled = true
     g.done = w.saved_number("done", 0)
     for i in 0..PLANS { if ((g.done >> i.to_u32()) & 1) == 1 { let _ = g.battle.earn(i, 1) } }
+    g.works.raise(mut w, g.done, false)
     if w.saved("stars") is .Some(s) { g.battle.read(s) }
     g.battle.held = w.saved_number("held", 0)
     for i in 0..4u64 { g.smash.best[i] = w.saved_number("best${i.to_u32()}", 0) }
@@ -189,13 +198,7 @@ priv fn around(at: bxr.input.Pose) -> math.Aabb {
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    if !g.recalled { recall(mut g, w) }
-    // The site asks for the cannons before it takes its picture. Not through `tool`, which would bring all of the
-    // agent's tools into the published world.
-    if w.saved("@do") is .Some(order) { if order != "" {
-        w.restore("@do", "")
-        if order == "cannons" && !g.smash.on { g.smash.tool = 1; turn_to(mut g, mut w, .Smash) }
-    } }
+    if !g.recalled { recall(mut g, mut w) }
     if g.mode != f.mode || g.blend != f.blend { change_place(mut g, mut w, f) }
     settle(mut g, mut w, f)
     g.tracker.update(f)
@@ -225,11 +228,17 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if news.colour && g.t.colour != was { w.sound(bxr.abi.SND_CLICK, g.t.out(v3(0.0, 0.0, 0.3)), 0.35, 1.3) }
     if news.snapped > 0 { g.folk.notice(news.at) }
     if news.changed { changed(mut g, mut w) }
+    // Bricks that come down hard throw up dust.
+    g.dust = std.f32.max(g.dust - f.dt * g.t.pace, 0.0)
+    if g.t.stage == .Breaking && news.crash > 0.8 && g.dust <= 0.0 { g.dust = 0.05; g.motes.landing(mut w, news.crash_at, std.f32.clamp((news.crash - 0.8) / 1.8, 0.0, 1.0)) }
     if news.rewound { rewound(mut g, mut w) }
 
     let hands: [bool; 2] = [!busy[0] && !g.turning, !busy[1] && !g.turning]
     let shots = g.smash.shots
     g.smash.step(mut w, mut g.t, mut g.motes, mut g.folk, g.tracker, hands, flat, f.dt)
+    //+agent
+    if g.orders.len() > 0 { obey(mut g, mut w, f.dt) }
+    //-agent
     if g.battle.on() { fight(mut g, mut w, f.dt, g.smash.shots - shots) } else if g.smash.check(g.t) { g.slow = 1.5; w.sound(g.sounds.slow, g.t.out(math.Vec3.ZERO), 0.7, 1.0); cheer(mut g, mut w) }
     let eyes = g.t.into(f.head.pos)
     live(mut g, mut w, f)
@@ -238,7 +247,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.life && !g.battle.on() { g.sign.hush() }
     g.sign.step(mut w, g.t, f.dt)
     g.motes.allow(f.choices.plenty())
-    g.motes.step(mut w, f.dt)
+    // In slow motion what hangs in the air is slow too, though not as much.
+    g.motes.step(mut w, f.head.pos, f.dt * (0.35 + 0.65 * g.t.pace))
     g.model.step_model(mut w, MODEL, f.dt)
     let tool = g.smash.on && g.smash.tool == HAMMER
     let clear: [bool; 2] = [false; 2]
@@ -248,6 +258,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     g.gloves.step(mut w, f, g.tracker, f.mode == bxr.abi.MODE_VR || (f.mode == bxr.abi.MODE_AR && !f.has_joints(0) && !f.has_joints(1)), [tool, tool], clear)
     if f.mode != bxr.abi.MODE_AR { g.scene.step(mut w, f.dt) }
+    g.works.step(mut w, g.sounds, f.dt)
 
     ring(mut g, mut w, f.dt)
     speak(mut g, mut w, f)
@@ -260,6 +271,18 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if g.save_in <= 0.0 { w.save("build", mine(g)) }
     }
 }
+
+//+agent
+/// The next shot that an agent asked for.
+priv fn obey(mut g: Game, mut w: bxr.World, dt: f32) {
+    let k = g.orders.len() - 1
+    g.orders[k].0 -= dt
+    if g.orders[k].0 > 0.0 { return }
+    let goal = g.orders[k].1
+    g.orders.truncate(k)
+    if g.t.stage == .Breaking { g.smash.volley(mut w, mut g.t, mut g.motes, if goal.x < 0.0 { 0 } else { 1 }, goal, 0.0, g.smash.tool == BOMB) }
+}
+//-agent
 
 /// B and Y take back the last brick with a tap, and bring the table here when they are held.
 priv fn take_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
@@ -449,6 +472,7 @@ priv fn finished(mut g: Game, mut w: bxr.World) {
     w.sound(g.sounds.won, g.t.out(math.Vec3.ZERO), 0.8, 1.0)
     g.done |= 1u32 << g.model.at
     w.save("done", "${g.done}")
+    g.works.raise(mut w, g.done, true)
     let (three, two) = par(g.t.b.count)
     let stars: u32 = if g.helped { 1 } else if g.clock <= three { 3 } else if g.clock <= two { 2 } else { 1 }
     if g.battle.earn(g.model.at.to_u64(), stars) { w.save("stars", g.battle.write()) }
@@ -686,6 +710,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 fn put(mut g: Game, mut w: bxr.World) {
     let real = g.mode == bxr.abi.MODE_AR
     g.scene.show(mut w, !real, !g.life)
+    g.works.show(mut w, !real)
     if g.life {
         let at = bxr.input.Pose { pos: v3(g.stand.pos.x, g.floor, g.stand.pos.z), rot: g.stand.rot }
         // Whoever stands there is at the front edge of the board.
@@ -760,10 +785,11 @@ priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if flat {
         let aspect = f.views[0].proj.y_axis.y / std.f32.max(f.views[0].proj.x_axis.x, 0.01)
         if !g.life && (aspect - g.aspect).abs() > 0.01 {
-            // A tall screen sees less to each side, so it stands further back.
+            // A tall screen sees less to each side, so it stands further back, and higher: the board is taller then, and
+            // lies in the lower half, where the thumbs are.
             g.aspect = aspect
             let back = std.f32.clamp(1.25 - aspect, 0.0, 0.85)
-            w.rig = bxr.input.Rig { pos: v3(0.0, back * 0.55, back * 1.05) }
+            w.rig = bxr.input.Rig { pos: v3(0.0, back * 1.0, back * 0.68) }
             g.since = 0
         }
         // Nobody walks through the table, or off the end of the world.
@@ -844,8 +870,8 @@ priv fn speak(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         } else if flat {
             "Drag bricks out of the trays. The wheel or R turns them. A right click takes a whole piece."
         } else if bare { "Pinch one brick, or make a fist for a whole piece. Turn your wrist to turn it." } else { "Trigger takes one brick, grip a whole piece. Tap the other one to leave a copy. B or Y takes back." }
-        .Plans => if g.model.at == NOWHERE { "Choose something to build. The quicker, the more stars. Your own build waits." } else if g.model.done() {
-            "The ${std.text.ascii_lower_str(g.model.name)} is done! Keep it, or press the red button."
+        .Plans => if g.model.at == NOWHERE { if f.mode == bxr.abi.MODE_AR { "Choose something to build. The quicker, the more stars. Your own build waits." } else { "What you finish stands huge in the meadow. The quicker, the more stars. Your own build waits." } } else if g.model.done() {
+            if f.mode == bxr.abi.MODE_AR { "The ${std.text.ascii_lower_str(g.model.name)} is done! Keep it, or press the red button." } else { "Done! A huge ${std.text.ascii_lower_str(g.model.name)} stands in the meadow now. Keep yours, or press the red button." }
         } else { "${g.model.name}, step ${g.model.step + 1} of ${g.model.steps}. Put bricks where they glow." }
         .Battles => if !g.battle.on() { "Bring the raiders down with few balls, or guard the king. Your own build waits." } else if guard {
             match g.battle.phase { .Build => "Take bricks and build walls to his left and right. The red button starts the wave.", .Lost => "The king fell. Build thicker, and closer to him.", _ => "Here they come!" }

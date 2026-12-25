@@ -61,8 +61,9 @@ pub struct Smash {
     along: f32 = 0.0
     idle: f32 = 0.0
     winch: f32 = 1.0
-    flash: bxr.Entity
-    flash_t: f32 = 1.0
+    /// The side the crane holds the ball on: that of the hand somebody used last. 1 is the right, and `lean` follows.
+    side: f32 = 1.0
+    lean: f32 = 1.0
     sounds: Sounds
     /// Whether hands may fire: not without balls, and not while the cannons shoot at whoever plays.
     pub armed: bool = true
@@ -127,7 +128,6 @@ priv fn post_mesh(r: f32) -> bxr.geo.Mesh {
 pub fn Smash.new(mut w: bxr.World, mut t: bxr.bricks.Table, sounds: Sounds) -> Smash {
     let gloss = t.look.gloss
     let brass = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, roughness: 0.28, metallic: 0.85, params: math.Vec4.new(0.4, 0.0, 1.0, 0.0) })
-    let glow = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, color: v3(6.0, 3.4, 1.2), layer: 2 })
     let barrel = w.mesh(barrel_mesh())
     let carriage = w.mesh(carriage_mesh())
     let kind = bxr.bricks.BIG_WHEEL.to_u64()
@@ -194,8 +194,7 @@ pub fn Smash.new(mut w: bxr.World, mut t: bxr.bricks.Table, sounds: Sounds) -> S
     let heavy = part(mut w, t, round, gloss, 0x34363d)
     w.set_scale(heavy, math.Vec3.splat(HEAVY))
     w.set_name(heavy, "wrecking ball")
-    let flash = part(mut w, t, round, glow, 0xffffff)
-    Smash { guns, balls, hammers, crane, rope, heavy, flash, sounds }
+    Smash { guns, balls, hammers, crane, rope, heavy, sounds }
 }
 
 priv fn show_tree(mut w: bxr.World, all: [bxr.Entity], on: bool) { for e in all { w.set_shown(e, on) } }
@@ -233,14 +232,14 @@ pub fn Smash.flank(mut s: Smash, mut w: bxr.World, on: bool) {
 pub fn Smash.show_guns(s: Smash, mut w: bxr.World) { for i in 0..2u64 { w.set_shown(s.guns[i].root, true) } }
 
 /// One of those fires at a place on the table by itself.
-pub fn Smash.volley(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, side: u64, goal: math.Vec3, speed: f32) {
+pub fn Smash.volley(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, side: u64, goal: math.Vec3, speed: f32, bomb: bool = false) {
     let g = s.guns[side].at
     let d = goal.sub(g)
     s.guns[side].yaw = std.f32.atan2(-d.x, -d.z)
     s.guns[side].pitch = std.f32.clamp(std.f32.atan2(d.y + 0.03, std.f32.sqrt(d.x * d.x + d.z * d.z)), -0.12, 1.1)
     s.guns[side].kick = 1.0
     let way = math.Quat.from_rotation_y(s.guns[side].yaw).mul_vec3(math.Quat.from_rotation_x(s.guns[side].pitch).mul_vec3(math.Vec3.NEG_Z))
-    s.fire(mut w, mut t, mut m, g.add(way.scale(0.095)), goal, false, speed)
+    s.fire(mut w, mut t, mut m, g.add(way.scale(0.095)), goal, bomb, speed)
 }
 
 /// Puts everything away. The build is whoever's who called.
@@ -259,15 +258,16 @@ pub fn Smash.pick(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tool:
     for i in 0..2u64 { t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY); s.hammers[i].seen = false }
     s.show(mut w, tool, t.zoom > 1.5)
     if tool != WRECKER { return }
+    s.lean = s.side
     s.hook = t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.004 }, kind: .Static, pos: HOOK, hits: 0 })
-    s.heavy_id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: HEAVY }, pos: ready(), density: 5200.0, friction: 0.3, angular_damping: 0.8 })
-    s.link = .Some(t.p.link(bxr.phys.Link { a: s.hook, b: s.heavy_id, kind: .Rope, at: HOOK, to: ready(), high: ROPE }))
+    s.heavy_id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: HEAVY }, pos: ready(s.lean), density: 5200.0, friction: 0.3, angular_damping: 0.8 })
+    s.link = .Some(t.p.link(bxr.phys.Link { a: s.hook, b: s.heavy_id, kind: .Rope, at: HOOK, to: ready(s.lean), high: ROPE }))
     s.has = 9
     s.winch = 1.0
 }
 
-/// Where the crane holds the ball back: towards whoever is there, and a little to the right.
-priv fn ready() -> math.Vec3 { HOOK.add(v3(0.42, -0.62, 0.72).normalize_or_zero().scale(ROPE)) }
+/// Where the crane holds the ball back: towards whoever is there, and a little to one side.
+priv fn ready(lean: f32) -> math.Vec3 { HOOK.add(v3(0.42 * lean, -0.62, 0.72).normalize_or_zero().scale(ROPE)) }
 
 priv fn Smash.show(mut s: Smash, mut w: bxr.World, tool: u32, life: bool) {
     let guns = (tool == CANNON || tool == BOMB) && !life
@@ -344,7 +344,8 @@ pub fn Smash.fire(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
     s.count()
     let way = d.normalize_or_zero()
     m.puff(mut w, from, way.scale(if life { 0.4 } else { 1.0 }))
-    m.smoke(mut w, from.add(way.scale(0.012)), way.scale(0.42), 5, 0.017)
+    m.smoke(mut w, from.add(way.scale(0.012)), way.scale(0.42), 5, 0.017, 1.5)
+    if !life { m.flash(t, from.add(way.scale(0.01)), 0.075, 0.8) }
     w.sound(s.sounds.gun, t.out(from), 0.85, if bomb { 0.84 } else { 1.0 })
 }
 
@@ -353,11 +354,9 @@ pub fn Smash.step(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
     s.jolt = 0.0
     if !s.on || dt <= 0.0 { return }
     let free: [bool; 2] = [hands[0] && s.armed, hands[1] && s.armed]
-    s.flash_t = std.f32.min(s.flash_t + dt * 5.0, 1.0)
-    w.set_shown(s.flash, s.flash_t < 1.0)
-    if s.flash_t < 1.0 { w.set_scale(s.flash, math.Vec3.splat(0.02 + 0.11 * std.f32.sqrt(s.flash_t))); let k = 1.0 - s.flash_t; w.set_color(s.flash, bxr.rgba(k, k, k, k)) }
     if t.stage != .Breaking { return }
     let life = t.zoom > 1.5
+    for i in 0..2u64 { if tracker.hands[i].select.down || tracker.hands[i].grab.down { s.side = if i == 0 { -1.0 } else { 1.0 } } }
     if s.tool == CANNON || s.tool == BOMB { s.use_guns(mut w, mut t, mut m, tracker, free, flat, life, dt) }
     if s.tool == HAMMER { if flat { s.click_hammer(mut w, mut t, mut m, mut folk, tracker, free[1], dt) } else { s.swing(mut w, mut t, mut m, mut folk, tracker, free, dt) } }
     if s.tool == WRECKER { s.wreck(mut w, mut t, mut m, mut folk, tracker, free, flat, dt) }
@@ -369,18 +368,20 @@ pub fn Smash.step(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
         let k = std.f32.min(s.rumble / 34.0, 1.0)
         s.quiet = 0.0
         s.rumble = 0.0
+        folk.startle(v3(0.0, 0.05, 0.0), k)
         w.sound(s.sounds.crumble, t.out(v3(0.0, 0.05, 0.0)), 0.45 + 0.55 * k, 1.12 - 0.24 * k)
     }
     if s.won { s.since += dt }
 }
 
 /// So many bricks came loose at a place: weight, dust and a push in the hands.
-priv fn Smash.struck(mut s: Smash, mut w: bxr.World, t: bxr.bricks.Table, mut m: Motes, at: math.Vec3, n: u32, v: math.Vec3) {
+priv fn Smash.struck(mut s: Smash, mut w: bxr.World, t: bxr.bricks.Table, mut m: Motes, mut folk: Folk, at: math.Vec3, n: u32, v: math.Vec3) {
     if n == 0 { return }
     let k = std.f32.min(0.25 + n.to_f32() * 0.07, 1.0)
     s.rumble += n.to_f32()
     s.jolt = std.f32.max(s.jolt, k)
-    m.smoke(mut w, at, v.scale(0.10).add(v3(0.0, 0.10, 0.0)), 2 + std.num.min(n / 3, 6), 0.014 + 0.012 * k)
+    m.smoke(mut w, at, v.scale(0.10).add(v3(0.0, 0.10, 0.0)), 2 + std.num.min(n / 3, 6), 0.014 + 0.012 * k, 1.0 + 0.9 * k)
+    folk.startle(at, k * 0.8)
     w.sound(s.sounds.thud, t.out(at), 0.35 + 0.65 * k, 1.15 - 0.3 * k)
 }
 
@@ -444,12 +445,10 @@ priv fn Smash.fly(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
             if hit || q.age >= q.fuse {
                 let n = t.knock(pos, 0.085, v.scale(0.12), 2.1)
                 let _ = folk.hit(mut w, mut t, pos, 0.10, v.scale(0.3), 1.8, s.sounds)
-                m.burst(mut w, pos)
-                m.smoke(mut w, pos, v3(0.0, 0.16, 0.0), 11, 0.030)
+                m.burst(mut w, t, pos)
                 s.rumble += n.to_f32()
                 s.jolt = 1.0
-                s.flash_t = 0.0
-                w.set_pos(s.flash, pos)
+                folk.startle(pos, 1.0)
                 w.sound(s.sounds.bang, t.out(pos), 1.0, 0.95 + 0.1 * (i % 3).to_f32())
                 let k = std.f32.min(0.35 + n.to_f32() * 0.04, 1.0)
                 w.haptic(0, k, 90.0)
@@ -458,7 +457,7 @@ priv fn Smash.fly(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
             }
         } else {
             let n = t.plough(pos, 0.026, v, dt * t.pace, 0.55)
-            if n > 0 { s.struck(mut w, t, mut m, pos, n, v); let k = std.f32.min(0.3 + n.to_f32() * 0.1, 1.0); w.haptic(0, k, 30.0); w.haptic(1, k, 30.0) }
+            if n > 0 { s.struck(mut w, t, mut m, mut folk, pos, n, v); let k = std.f32.min(0.3 + n.to_f32() * 0.1, 1.0); w.haptic(0, k, 30.0); w.haptic(1, k, 30.0) }
             if v.length() > 0.5 { let _ = folk.hit(mut w, mut t, pos, BALL, v, 0.5, s.sounds) }
         }
         if gone { t.p.remove(q.id); q.live = false; w.set_shown(q.e, false) } else {
@@ -520,7 +519,7 @@ priv fn Smash.swing(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut
         let _ = folk.hit(mut w, mut t, at, 0.022 * k, vel, 0.4, s.sounds)
         let n = t.plough(at, 0.036, vel, dt, std.f32.min(0.2 + vel.length() * 0.18, 0.9))
         if n == 0 { continue }
-        if s.hammers[i].rest > 0.35 { s.count(); s.struck(mut w, t, mut m, at, n + 2, vel) } else { s.rumble += n.to_f32() }
+        if s.hammers[i].rest > 0.35 { s.count(); s.struck(mut w, t, mut m, mut folk, at, n + 2, vel) } else { s.rumble += n.to_f32() }
         s.hammers[i].rest = 0.0
         w.haptic(i.to_u32(), std.f32.min(0.4 + n.to_f32() * 0.08, 1.0), 40.0)
     }
@@ -546,7 +545,7 @@ priv fn Smash.click_hammer(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Tab
         s.count()
         let n = t.knock(s.blow, 0.048, v3(-0.25, -1.0, -1.7), 0.9)
         let _ = folk.hit(mut w, mut t, s.blow, 0.030, v3(0.0, 0.3, -0.6), 0.6, s.sounds)
-        s.struck(mut w, t, mut m, s.blow, n + 2, math.Vec3.ZERO)
+        s.struck(mut w, t, mut m, mut folk, s.blow, n + 2, math.Vec3.ZERO)
     }
 }
 
@@ -584,15 +583,16 @@ priv fn Smash.wreck(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut
     }
     if s.has == 9 {
         s.winch = std.f32.min(s.winch + dt * 1.4, 1.0)
+        s.lean += std.f32.clamp(s.side - s.lean, -dt * 3.0, dt * 3.0)
         let k = s.winch * s.winch * (3.0 - 2.0 * s.winch)
-        t.p.hold(s.heavy_id, on_rope(HOOK.add(v3(0.0, -ROPE, 0.0)).lerp(ready(), k)), math.Quat.IDENTITY, 1.0)
+        t.p.hold(s.heavy_id, on_rope(HOOK.add(v3(0.0, -ROPE, 0.0)).lerp(ready(s.lean), k)), math.Quat.IDENTITY, 1.0)
     }
     if s.has == 8 {
         let v = t.p.velocity(s.heavy_id)
         let n = t.plough(pos, HEAVY + 0.006, v, dt * t.pace, 0.5)
         if v.length() > 0.5 { let _ = folk.hit(mut w, mut t, pos, HEAVY, v, 0.5, s.sounds) }
         if n > 0 {
-            s.struck(mut w, t, mut m, pos.add(v.normalize_or_zero().scale(HEAVY)), n, v)
+            s.struck(mut w, t, mut m, mut folk, pos.add(v.normalize_or_zero().scale(HEAVY)), n, v)
             for i in 0..2u32 { w.haptic(i, std.f32.min(0.3 + n.to_f32() * 0.07, 1.0), 40.0) }
         }
         // Once it only hangs there, the crane pulls it back up.
