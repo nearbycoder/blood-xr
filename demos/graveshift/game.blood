@@ -16,9 +16,7 @@ pub struct Game {
     /// Night, gentle night, endless, gentle endless.
     pub best: [u32; 4]
     pub set: Settings
-    pub paused: bool
-    /// Seconds of the count before it goes on.
-    pub count: f32
+    pub pause: bxr.play.Pause
     /// Asked for by an agent, and done in the next frame, which knows where the player is: endless or not.
     wish: Option<bool>
     /// The hour that night begins with.
@@ -28,8 +26,6 @@ pub struct Game {
     /// Who an agent sends besides.
     wanted: Vec<bxr.arms.Kind>
     nights: u64
-    /// How fast time goes for everything but the player.
-    pace: f32
     /// Seconds since the night was won or lost.
     ending: f32
 
@@ -41,8 +37,6 @@ pub struct Game {
     pub menu: Menu
     mode: u32
     blend: u32
-    keys: u32
-    buttons: u32
     home: bxr.input.Pose
     eye: f32
     placed: bool
@@ -68,10 +62,8 @@ pub struct Game {
     whole: f32
     peal: f32
     bones: Bones
-    /// What the hands will feel in a moment.
-    pulses: [Pulse; 8]
-    /// Seconds for which time catches on a hit that mattered.
-    snag: f32
+    /// How fast time goes for everything but the player, and what the hands will feel in a moment.
+    pub hits: bxr.play.Impact
     /// Light at the left and the right edge of the view, from whoever is near and out of sight.
     dread: [f32; 2]
     steps: f32
@@ -96,7 +88,6 @@ pub struct Game {
     /// Seconds the big words still stand.
     said: f32
     told: (u32, u32)
-    told_big: u32
     /// Grows the score for a moment after every win.
     swell: f32
     shown_score: f32
@@ -106,13 +97,8 @@ pub struct Game {
     rng: bxr.anim.Rng
 }
 
-/// A buzz that waits for its moment: right after a shot it would be lost in the kick.
-@derive(Copy)
-priv struct Pulse { wait: f32 = -1.0, hand: u32 = 0, strength: f32 = 0.0, ms: f32 = 0.0 }
-
 /// What an order is worth when it is filled.
 const FILLED: u32 = 1000
-const COUNT: f32 = 3.0
 const NOTHING: u32 = 0xffff_ffff
 /// Where a page's visitor stands: a step back, so that the tomb and its candles are in the picture.
 const PAGE_BACK: f32 = 1.05
@@ -172,11 +158,11 @@ pub fn setup(mut w: bxr.World) -> Game {
     for t in TREES { horde.posts.push(bxr.arms.Post { x: t.x, z: t.z, r: 0.4 }) }
     horde.posts.push(bxr.arms.Post { x: 11.5, z: -14.5, r: 2.4 })
     Game {
-        stage: .Menu, night: Night.new(false, false, 1), best: [0; 4], set: Settings {}, paused: false, count: 0.0, wish: .None, from: 1, gift: [.None; 2], wanted: [], nights: 0, pace: 1.0, ending: 0.0
-        tracker: bxr.input.Tracker.new(), loco, arms, horde, place, menu, mode: 99, blend: 0, keys: 0, buttons: 0, home: here, eye: 1.6, placed: false, time: 0.0
+        stage: .Menu, night: Night.new(false, false, 1), best: [0; 4], set: Settings {}, pause: bxr.play.Pause.new(), wish: .None, from: 1, gift: [.None; 2], wanted: [], nights: 0, ending: 0.0
+        tracker: bxr.input.Tracker.new(), loco, arms, horde, place, menu, mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
         hurt: bxr.interact.Shade.new(mut w), sore: 0.0, mercy: 0.0, used: [9999; 8], next_used: 0, idle: 0.2, phase: .Break, chose: [false; 2], ringer: .None, ring_t: 0.0
-        part: 0, whole: 1.0, peal: 0.0, bones, pulses: [Pulse {}; 8], snag: 0.0, dread: [0.0; 2], steps: 0.0, orders: 0, buried: 0, fresh: 0, unsaved: false, next_order: 0.0, handy: false, told_load: 0, silver: [false; 2], was_blazing: false
-        score, times, big, title, line, said: 0.0, told: (NOTHING, 0), told_big: NOTHING, swell: 0.0, shown_score: 0.0, bar, tune: 99, heart: 0.0, rng: bxr.anim.Rng.new(11)
+        part: 0, whole: 1.0, peal: 0.0, bones, hits: bxr.play.Impact.new(16.0, 5.0), dread: [0.0; 2], steps: 0.0, orders: 0, buried: 0, fresh: 0, unsaved: false, next_order: 0.0, handy: false, told_load: 0, silver: [false; 2], was_blazing: false
+        score, times, big, title, line, said: 0.0, told: (NOTHING, 0), swell: 0.0, shown_score: 0.0, bar, tune: 99, heart: 0.0, rng: bxr.anim.Rng.new(11)
     }
 }
 
@@ -201,27 +187,22 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.gift = [.None; 2]
     let flat = f.mode == bxr.abi.MODE_FLAT
     hang_menu(mut g, mut w, f)
-    if wants_pause(mut g, f) && g.stage == .Playing && !g.night.over() { set_paused(mut g, mut w, !g.paused) }
-    // The headset's menu stops time by itself. This leaves the pause menu behind it, and a count to go on.
-    if f.menu_open && !g.paused { set_paused(mut g, mut w, true) }
-    if g.count > 0.0 && !g.paused { count_down(mut g, mut w, dt) }
-    let still = g.paused || g.count > 0.0
+    if g.pause.asked(g.tracker, f) is .Some(on) { set_paused(mut g, mut w, on) }
+    if g.pause.step(dt) is .Some(n) { count_down(mut g, mut w, n) }
+    let still = g.pause.still()
 
     // The guns are in the hands all the time, and only fire while there is something to shoot.
-    g.arms.safe = g.stage != .Playing || still || g.night.over() || (flat && g.menu.over_corner(f.head.pos, bxr.arms.page_ray(f, f.desktop.cursor)))
+    g.arms.safe = g.stage != .Playing || still || g.night.over() || (flat && g.menu.screens.over_corner(f.head.pos, bxr.arms.page_ray(f, f.desktop.cursor)))
     g.arms.step(mut w, g.tracker, f)
     let act = g.menu.step(mut w, rays(g, f), f.head.pos, f.blend, !flat, dt)
-    if act != .Nothing { obey(mut g, mut w, f, act) }
+    if act is .Some(a) { obey(mut g, mut w, f, a) }
 
     // Time nearly stops when the last of an hour goes down.
     let slow = g.stage == .Playing && ((g.night.phase == .Last && g.night.t < 1.15) || (g.night.phase == .Dawn && g.night.t < 0.9))
     let goal: f32 = if slow { 0.18 } else if g.stage == .Over || g.night.phase == .Lost { 0.5 } else { 1.0 }
-    g.pace += (goal - g.pace) * (1.0 - std.f32.exp(-dt * if slow { 16.0 } else { 5.0 }))
-    if g.paused || g.count > 0.0 { still = true }
-    g.snag = larger(g.snag - dt, 0.0)
-    let pace = g.pace * if g.snag > 0.0 { 0.10 } else { 1.0 }
-    let now = if still { 0.0 } else { dt * pace }
-    g.arms.pace = if still { 0.0 } else { pace }
+    still = still || g.pause.still()
+    let now = g.hits.step(mut w, dt, goal, still)
+    g.arms.pace = if still { 0.0 } else { g.hits.pace.rate }
 
     if g.stage == .Playing && !still { run(mut g, mut w, f, dt, now) } else if g.stage == .Menu { wander(mut g, dt) }
     let eye = if g.stage == .Menu { home_at(g, v3(15.0, 1.6, -11.0)) } else { f.head.pos }
@@ -243,7 +224,6 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         fill_orders(mut g, mut w)
         if g.night.phase != .Hour { keep_orders(mut g, mut w) }
     }
-    buzz(mut g, mut w, dt)
     dread(mut g, mut w, f, if still { 0.0 } else { dt })
 
     g.place.hour += (g.night.passed() * (if g.stage == .Menu { 0.0f32 } else { 1.0 }) - g.place.hour) * (1.0 - std.f32.exp(-dt * 0.5))
@@ -260,6 +240,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.arms.say(mut w, bxr.arms.S_OPEN, at, 1.1, 0.55)
         w.sound(bxr.abi.SND_CHIME, at, 0.30 * g.arms.volume, 0.75)
     }
+    g.arms.points.shown = !g.menu.up()
     g.arms.draw(mut w, f)
     draw_words(mut g, mut w, f, dt)
     feel(mut g, mut w, f, dt)
@@ -285,7 +266,7 @@ priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         g.placed = true
         g.eye = f.head.pos.y
         stand_here(mut g, mut w, f)
-        let screen = g.menu.screen
+        let screen = g.menu.screens.screen
         g.menu.open(mut w, screen)
     }
     // Follows someone who sits down or gets up, but not someone who ducks.
@@ -389,10 +370,9 @@ priv fn keep_best(mut g: Game, mut w: bxr.World) -> bool {
 
 fn to_menu(mut g: Game, mut w: bxr.World) {
     g.stage = .Menu
-    g.paused = false
-    g.count = 0.0
+    g.pause.clear()
     g.idle = 0.0
-    g.pace = 1.0
+    g.hits.reset()
     g.said = 0.0
     g.mercy = 0.0
     g.fresh = 0
@@ -430,9 +410,8 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, endless: bool) {
 /// Clears the yard for the night that `g.night` holds.
 fn start(mut g: Game, mut w: bxr.World) {
     g.stage = .Playing
-    g.paused = false
-    g.count = 0.0
-    g.pace = 1.0
+    g.pause.clear()
+    g.hits.reset()
     g.ending = 0.0
     g.mercy = 0.0
     g.phase = g.night.phase
@@ -462,26 +441,19 @@ fn start(mut g: Game, mut w: bxr.World) {
 pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     if g.stage != .Playing || g.night.over() { return }
     if on {
-        g.paused = true
-        g.count = 0.0
+        g.pause.stop()
         keep_orders(mut g, mut w)
         g.big.show(mut w, false)
         g.line.show(mut w, false)
         g.menu.open(mut w, .Pause)
         return
     }
-    if !g.paused { return }
-    g.paused = false
-    g.count = COUNT
-    g.told_big = NOTHING
+    if !g.pause.on { return }
+    g.pause.go()
     g.menu.open(mut w, .None)
 }
 
-priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
-    g.count = larger(g.count - dt * 1.4, 0.0)
-    let n = std.f32.ceil(g.count).to_u32()
-    if g.told_big == n { return }
-    g.told_big = n
+priv fn count_down(mut g: Game, mut w: bxr.World, n: u32) {
     g.big.show(mut w, n > 0)
     if n > 0 { g.big.set_int(mut w, "", n.to_i64()) }
     g.said = if n > 0 { 1.0 } else { 0.0 }
@@ -491,8 +463,7 @@ priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
 fn finish(mut g: Game, mut w: bxr.World) {
     let better = keep_best(mut g, mut w)
     g.stage = .Over
-    g.paused = false
-    g.count = 0.0
+    g.pause.clear()
     g.said = 0.0
     g.big.show(mut w, false)
     g.line.show(mut w, false)
@@ -510,13 +481,12 @@ fn finish(mut g: Game, mut w: bxr.World) {
 
 priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
     match act {
-        .Nothing => {}
         .PlayNight => { play(mut g, mut w, f, false) }
         .PlayEndless => { play(mut g, mut w, f, true) }
         .Again | .Restart => { let endless = g.night.endless; play(mut g, mut w, f, endless) }
         .OpenSettings => { g.menu.open(mut w, .Settings) }
         .OpenHelp => { g.menu.open(mut w, .Help) }
-        .Back => { let to = g.menu.under; g.menu.open(mut w, to) }
+        .Back => { let to = g.menu.screens.under; g.menu.open(mut w, to) }
         .LittleBlood => { g.set.blood = 0; keep_settings(mut g, mut w) }
         .MuchBlood => { g.set.blood = 1; keep_settings(mut g, mut w) }
         .TooMuchBlood => { g.set.blood = 2; keep_settings(mut g, mut w) }
@@ -532,17 +502,6 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .MainMenu => { to_menu(mut g, mut w) }
         .Pause => { set_paused(mut g, mut w, true) }
     }
-}
-
-/// B on the right controller, X on the left (Y is for talking to an agent), the left palm turned to the
-/// face, or Escape.
-priv fn wants_pause(mut g: Game, f: bxr.input.Frame) -> bool {
-    let pressed = f.desktop.keys & (g.keys ^ 0xffff_ffff)
-    g.keys = f.desktop.keys
-    let x = f.hands[0].kind == bxr.abi.HAND_CONTROLLER && (f.hands[0].buttons & (g.buttons ^ 0xffff_ffff) & bxr.abi.BTN_PRIMARY) != 0
-    let palm = f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND && g.tracker.hands[0].menu.down
-    g.buttons = f.hands[0].buttons
-    x || palm || g.tracker.hands[1].menu.down || (pressed & bxr.abi.KEY_ESCAPE) != 0
 }
 
 // ── The dead ───────────────────────────────────────────────────────────────────────────────────
@@ -665,7 +624,7 @@ priv fn crown(mut g: Game, mut w: bxr.World, who: Option<u64>) {
     g.arms.fx.sparks(at.add(v3(0.0, 0.2, 0.0)), math.Vec3.Y, 24, 5.0, v3(0.75, 0.85, 1.0))
     g.arms.say(mut w, bxr.arms.S_SHOT + 1, at.add(v3(0.0, 6.0, -8.0)), 1.3, 0.34)
     g.arms.say(mut w, bxr.arms.S_EARTH, at, 1.5, 0.55)
-    for h in 0..2u64 { pulse(mut g, 0.30, h, 0.9, 45.0) }
+    g.hits.pulses.add(bxr.play.BOTH, 0.9, 45.0, 0.30)
     toll(mut g, mut w, 0.8)
 }
 
@@ -689,7 +648,7 @@ priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, caught: Caught
         g.arms.points.count(mut w, at, "Smashed ", points, 0.9, 0xb8f0c8)
         g.swell = larger(g.swell, 0.6)
         w.sound(bxr.abi.SND_CHIME, at, 0.34 * g.arms.volume, 1.5)
-        pulse(mut g, 0.08, caught.hand, 0.8, 35.0)
+        g.hits.pulses.add(caught.hand.to_u32(), 0.8, 35.0, 0.08)
     }
     if caught.struck && g.mercy <= 0.0 { lost = true }
     if !g.bones.known { if g.bones.first() is .Some(at) {
@@ -711,13 +670,13 @@ priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, caught: Caught
                 let tone = if n.kind == .Ringer { AMBER } else if head { RED } else if gain.times >= 3 { AMBER } else { BONE_WHITE }
                 g.arms.points.count(mut w, n.at.add(v3(0.0, 0.25, 0.0)), if head { "Headshot " } else if n.torn { "In pieces " } else { "" }, gain.points, if n.kind == .Ringer { 3.2 } else { big + if n.torn { 0.3 } else { 0.0 } }, tone)
                 // Time catches on what mattered, and the hand feels it after the kick.
-                if head || n.torn { g.snag = larger(g.snag, 0.055) }
-                if n.hand < 2 {
-                    pulse(mut g, 0.085, n.hand, 1.0, 45.0)
-                    if head || n.torn { pulse(mut g, 0.165, n.hand, 0.8, 35.0) }
-                    felt[n.hand] = true
-                }
-                w.sound(bxr.abi.SND_IMPACT, n.at, (if head || n.torn { 0.75 } else { 0.45 }) * g.arms.volume, if head { 0.62 } else { 0.5 })
+                let mattered = head || n.torn
+                g.hits.volume = g.arms.volume
+                g.hits.hit(mut w, bxr.play.Hit {
+                    at: n.at, hard: 1.0, heavy: .Some(0.2), hand: n.hand.to_u32(), wait: 0.085, times: if mattered { 2 } else { 1 }, hold: if mattered { 0.76 } else { 0.0 }
+                    sound: bxr.abi.SND_IMPACT, gain: if mattered { 0.75 } else { 0.45 }, pitch: if head { 0.38 } else { 0.30 }
+                })
+                if n.hand < 2 { felt[n.hand] = true }
                 if gain.blaze { kindle(mut g, mut w) }
                 g.swell = 1.0
                 // Every kill in a chain sounds a step higher.
@@ -737,7 +696,7 @@ priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, caught: Caught
             .Hurt | .Blocked => {
                 if n.hand < 2 && !felt[n.hand] {
                     felt[n.hand] = true
-                    if n.gun == .Machine { pulse(mut g, 0.036, n.hand, 0.9, 22.0) } else { pulse(mut g, 0.085, n.hand, 0.5, 26.0) }
+                    if n.gun == .Machine { g.hits.pulses.add(n.hand.to_u32(), 0.9, 22.0, 0.036) } else { g.hits.pulses.add(n.hand.to_u32(), 0.5, 26.0, 0.085) }
                 }
             }
             .Burst => { burst = true }
@@ -758,24 +717,6 @@ priv fn count_kill(mut g: Game, n: bxr.arms.News) {
     if g.home.rot.conjugate().mul_vec3(n.at.sub(g.home.pos)).z > 0.5 { g.night.tally.behind += 1 }
 }
 
-/// Buzzes a hand a little later.
-priv fn pulse(mut g: Game, wait: f32, hand: u64, strength: f32, ms: f32) {
-    if g.mode == bxr.abi.MODE_FLAT || hand > 1 { return }
-    for i in 0..8u64 {
-        if g.pulses[i].wait >= 0.0 { continue }
-        g.pulses[i] = Pulse { wait, hand: hand.to_u32(), strength, ms }
-        return
-    }
-}
-
-priv fn buzz(mut g: Game, mut w: bxr.World, dt: f32) {
-    for i in 0..8u64 {
-        if g.pulses[i].wait < 0.0 { continue }
-        g.pulses[i].wait -= dt
-        if g.pulses[i].wait < 0.0 { w.haptic(g.pulses[i].hand, g.pulses[i].strength, g.pulses[i].ms) }
-    }
-}
-
 /// A long chain sets the guns on fire: for a few seconds they never run out, and every shot bursts.
 priv fn kindle(mut g: Game, mut w: bxr.World) {
     say(mut g, mut w, "Hellfire", "Every shot bursts", 1.8)
@@ -783,7 +724,7 @@ priv fn kindle(mut g: Game, mut w: bxr.World) {
     g.arms.fx.light(home_at(g, v3(0.0, 1.6, -2.2)), v3(12.0, 4.0, 0.9).scale(if g.set.calm { 0.25 } else { 1.0 }), 16.0)
     w.sound(bxr.abi.SND_BURST, home_at(g, v3(0.0, 1.4, -1.6)), 0.9 * g.arms.volume, 0.42)
     w.sound(bxr.abi.SND_WHOOSH, home_at(g, v3(0.0, 1.4, -1.0)), 1.0 * g.arms.volume, 0.5)
-    for i in 0..2u64 { pulse(mut g, 0.20, i, 1.0, 260.0) }
+    g.hits.pulses.add(bxr.play.BOTH, 1.0, 260.0, 0.20)
 }
 
 priv fn burn(mut g: Game, mut w: bxr.World) {
@@ -968,8 +909,8 @@ priv fn break_part(mut g: Game, mut w: bxr.World, i: u64) {
     g.arms.fx.bleed(w, g.arms.cover, at, v3(0.0, 0.3, 1.0), 2.8)
     g.arms.fx.spurt(at, v3(0.0, 0.5, 0.9), 2.8)
     g.arms.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 1.6, 0.42)
-    g.snag = 0.09
-    for h in 0..2u64 { pulse(mut g, 0.10, h, 1.0, 180.0) }
+    g.hits.pace.hold(0.09)
+    g.hits.pulses.add(bxr.play.BOTH, 1.0, 180.0, 0.10)
     let more: u64 = if g.night.gentle { 1 } else { 3 }
     if g.part == 1 { for _ in 0..more { g.wanted.push(.Runner) } } else { for _ in 0..(more + 1) / 2 { g.wanted.push(.Lantern) }; g.wanted.push(.Bearer) }
     say(mut g, mut w, if g.part == 1 { "He bleeds" } else { "Once more" }, "", 1.8)
@@ -1047,12 +988,12 @@ priv fn coffins(mut g: Game, mut w: bxr.World) {
 
 // ── Pointing and moving ────────────────────────────────────────────────────────────────────────
 
-priv fn rays(g: Game, f: bxr.input.Frame) -> [Ray; 2] {
-    let out = [Ray {}; 2]
+priv fn rays(g: Game, f: bxr.input.Frame) -> [bxr.play.Ray; 2] {
+    let out = [bxr.play.Ray {}; 2]
     for i in 0..2u64 {
         let p = g.arms.grips[i]
         // On a page both guns are one line of sight.
-        out[i] = Ray { live: p.live && (!p.page || i == 1), from: p.from, dir: p.dir, tip: g.arms.muzzle(i), pressed: if p.page { g.tracker.hands[1].select.held } else { p.held } }
+        out[i] = bxr.play.Ray { live: p.live && (!p.page || i == 1), from: p.from, dir: p.dir, tip: .Some(g.arms.muzzle(i)), pressed: if p.page { g.tracker.hands[1].select.held } else { p.held } }
     }
     out
 }
@@ -1061,25 +1002,25 @@ priv fn rays(g: Game, f: bxr.input.Frame) -> [Ray; 2] {
 priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode == bxr.abi.MODE_FLAT {
         let (half, tall) = f.half_view()
-        let size = g.menu.extent()
+        let size = g.menu.screens.extent()
         g.menu.wide = half > 0.70
         let far = larger(larger(size.x * 0.55 / half, size.y * 0.54 / tall), 1.0)
         g.menu.place(bxr.input.Pose { pos: f.head.pos.add(f.head.forward().scale(far)), rot: f.head.rot })
         let d: f32 = 1.2
         let corner = v3((0.085 - half) * d, (tall - 0.075) * d, -d)
-        g.menu.set_corner(mut w, g.stage == .Playing && !g.paused && !g.night.over(), bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
+        g.menu.screens.set_corner(mut w, g.stage == .Playing && !g.pause.on && !g.night.over(), bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
         return
     }
     g.menu.wide = true
     let at = v3(0.0, g.eye - 0.08, -1.12)
     // It stays where it was hung while somebody reads it.
-    if !g.menu.up() || g.menu.since == 0.0 || g.menu.pose.pos.y < -10.0 {
+    if !g.menu.up() || g.menu.screens.since == 0.0 || g.menu.screens.pose.pos.y < -10.0 {
         // In front of whoever has walked or turned meanwhile.
         let base = if g.stage == .Playing || g.stage == .Over { bxr.input.Pose { pos: v3(f.head.pos.x, g.home.pos.y, f.head.pos.z), rot: math.Quat.from_rotation_y(bxr.input.heading(f.head)) } } else { g.home }
         g.menu.place(bxr.input.Pose { pos: base.point(at), rot: base.rot.mul(bxr.ui.facing(at, v3(0.0, g.eye, 0.0))) })
     }
-    let pose = g.menu.pose
-    g.menu.set_corner(mut w, false, pose)
+    let pose = g.menu.screens.pose
+    g.menu.screens.set_corner(mut w, false, pose)
 }
 
 /// A few steps by stick. Hands that hold guns make no other signs.
@@ -1148,7 +1089,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     }
 
     if g.said > 0.0 {
-        if g.count <= 0.0 { g.said -= dt }
+        if g.pause.count <= 0.0 { g.said -= dt }
         let on = g.said > 0.0 && !g.menu.up()
         g.big.show(mut w, on)
         if !on { g.line.show(mut w, false) } else {
@@ -1158,7 +1099,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
             let at = if flat { f.head.point(v3(0.0, tall * d * 0.42, -d)) } else { home_at(g, v3(0.0, g.eye + 2.85, -d)) }
             let rot = if flat { f.head.rot } else { bxr.ui.facing(at, eye) }
             let small = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.line.block.width, 0.3), 2.2) } else { 4.0 }
-            let beat = if g.count > 0.0 { 1.0 + 0.5 * (g.count - std.f32.floor(g.count)) } else { 1.0 }
+            let beat = if g.pause.count > 0.0 { 1.0 + 0.5 * (g.pause.count - std.f32.floor(g.pause.count)) } else { 1.0 }
             g.big.place_at(mut w, bxr.input.Pose { pos: at, rot }, larger(fit * out * beat, 0.001))
             g.line.place_at(mut w, bxr.input.Pose { pos: at.add(rot.mul_vec3(v3(0.0, -0.115 * fit, 0.0))), rot }, larger(small * out, 0.001))
         }
@@ -1187,7 +1128,7 @@ priv fn feel(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     g.sore = larger(g.sore - dt * 1.5, 0.0)
     let narrow = if g.sore > 0.0 { smaller((1.0 - g.sore) * 12.0, 1.0) * g.sore * 0.85 } else { 0.0 }
     g.hurt.step(mut w, f.head, narrow, false, dt)
-    if g.stage != .Playing || g.night.lives != 1 || g.paused || g.night.over() { return }
+    if g.stage != .Playing || g.night.lives != 1 || g.pause.on || g.night.over() { return }
     g.heart -= dt
     if g.heart <= 0.0 {
         g.heart = 0.85

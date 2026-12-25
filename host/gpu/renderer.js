@@ -7,13 +7,14 @@
 import * as abi from '../abi.js';
 import { OVERLAY_DEPTH, OVERLAY_MATERIALS, SLOTS } from '../overlay.js';
 import { Pool } from './pool.js';
-import { goreShader, sceneShader } from './shaders.js';
+import { goreShader, looksShader, sceneShader } from './shaders.js';
 import { COMPRESSION, TextureMaker } from './textures.js';
 import { NOISE_SIZE, noisePixels } from '../noise.js';
 import { isZeroToOne, VIEW_BYTES, VIEW_FLOATS, writeLight, writeView } from './view.js';
 
 const VIEWS = 2;
 const MATERIAL_BYTES = 256;
+const LOOKS_FLOATS = abi.MAX_MATERIALS * abi.MATERIAL_STRIDE;
 const DEPTH_FORMAT = 'depth32float';
 // A list that changes every frame is cheapest encoded directly. One that has held still this long is
 // recorded once and replayed.
@@ -191,22 +192,25 @@ class GPURenderer {
     this.indexPool = new Pool(device, 'indices', INDEX, 1 << 18);
     this.viewBuffer = buffer('views', this.viewData.byteLength, UNIFORM | COPY_DST);
     this.materialBuffer = buffer('materials', this.materialData.byteLength, UNIFORM | COPY_DST);
+    this.looksBuffer = buffer('looks', LOOKS_FLOATS * 4, UNIFORM | COPY_DST);
 
     const { VERTEX: VS, FRAGMENT: FS } = GPUShaderStage;
     this.viewLayout = device.createBindGroupLayout({
       label: 'view',
       entries: [{ binding: 0, visibility: VS | FS, buffer: { minBindingSize: VIEW_BYTES } }],
     });
-    this.materialLayout = device.createBindGroupLayout({
+    // The second kind holds every material, for meshes whose vertices choose among them.
+    [this.materialLayout, this.looksLayout] = [abi.MATERIAL_STRIDE * 4, LOOKS_FLOATS * 4].map((minBindingSize) => device.createBindGroupLayout({
       label: 'material',
       entries: [
-        { binding: 0, visibility: VS | FS, buffer: { minBindingSize: abi.MATERIAL_STRIDE * 4 } },
+        { binding: 0, visibility: VS | FS, buffer: { minBindingSize } },
         { binding: 1, visibility: FS, sampler: {} },
         { binding: 2, visibility: FS, texture: {} },
         ...[3, 4, 5, 6].map((binding) => ({ binding, visibility: FS, texture: {} })),
       ],
-    });
-    this.layout = device.createPipelineLayout({ bindGroupLayouts: [this.viewLayout, this.materialLayout] });
+    }));
+    [this.layout, this.looksPipelineLayout] = [this.materialLayout, this.looksLayout].map((layout) => (
+      device.createPipelineLayout({ bindGroupLayouts: [this.viewLayout, layout] })));
     this.viewGroups = [];
     for (let i = 0; i < VIEWS; i++) {
       this.viewGroups[i] = device.createBindGroup({
@@ -227,6 +231,7 @@ class GPURenderer {
     this.noise = null;
     this.module = device.createShaderModule({ label: 'scene', code: sceneShader(f16) });
     this.goreModule = null;
+    this.looksModule = null;
     this.f16 = f16;
 
     this.timers = [];
@@ -399,8 +404,13 @@ class GPURenderer {
       const material = (this.materials[i] ??= { key: -1, texture: -1, room: -1, transparent: false, morph: false, group: null });
       const flags = table[from + abi.MAT_FLAGS];
       const key = pipelineKey(shade, flags, texture > 0, table[from + abi.MAT_PARAMS + 1]) | (flags & abi.MATF_ROUND ? ROUND : 0)
-        | (flags & abi.MATF_LAMP && (shade === abi.SHADE_LIT || shade === abi.SHADE_WET || shade === abi.SHADE_MADE) ? LAMPLIT : 0);
+        | (flags & abi.MATF_LAMP && (shade === abi.SHADE_LIT || shade === abi.SHADE_WET || shade === abi.SHADE_MADE) ? LAMPLIT : 0)
+        | (flags & abi.MATF_SOFT && shade === abi.SHADE_GLOW ? SOFT : 0)
+        | (flags & abi.MATF_CARD && shade !== abi.SHADE_BEAM && !(flags & (abi.MATF_TUBE | abi.MATF_ROUND)) ? CARD : 0)
+        | (flags & abi.MATF_LOOKS && takesLooks(shade, texture) ? LOOKS : 0);
       if (material.key !== key) {
+        // Which buffer it reads its numbers from.
+        if ((material.key ^ key) & LOOKS) material.texture = -1;
         material.key = key;
         material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
         material.transparent = ((key >> 3) & (abi.MATF_BLEND | abi.MATF_ADDITIVE)) !== 0;
@@ -418,8 +428,21 @@ class GPURenderer {
       }
       if (texture === abi.TEX_FONT) this.#loadFont();
     }
+    if (base === 0) this.#gatherLooks(count);
     const at = base * MATERIAL_BYTES;
     this.device.queue.writeBuffer(this.materialBuffer, at, data, at / 4, (count * MATERIAL_BYTES) / 4);
+  }
+
+  /** The world's materials without the gaps, for meshes whose vertices choose among them. */
+  #gatherLooks(count) {
+    if (!this.materials.slice(0, count).some((m) => m.key & LOOKS)) return;
+    const { materialData: data } = this;
+    this.looks ??= new Float32Array(LOOKS_FLOATS);
+    for (let i = 0; i < count; i++) {
+      const from = (i * MATERIAL_BYTES) / 4;
+      for (let k = 0; k < abi.MATERIAL_STRIDE; k++) this.looks[i * abi.MATERIAL_STRIDE + k] = data[from + k];
+    }
+    this.device.queue.writeBuffer(this.looksBuffer, 0, this.looks);
   }
 
   /** Makes what any world may turn out to need, at a moment when no frame waits for it. */
@@ -439,7 +462,8 @@ class GPURenderer {
     const p = at + abi.MAT_PARAMS;
     // Smoother than this and the highlight's peak leaves the range of a 16-bit float.
     data[at + abi.MAT_ROUGHNESS] = Math.max(data[at + abi.MAT_ROUGHNESS], 0.1);
-    if (shade === abi.SHADE_GLOW) {
+    if (shade === abi.SHADE_GLOW && data[at + abi.MAT_FLAGS] & abi.MATF_SOFT) data[p + 2] ||= 1;
+    else if (shade === abi.SHADE_GLOW) {
       data[p] ||= 1.8;
       data[p + 1] ||= 2.5;
     } else if (shade === abi.SHADE_GRID) {
@@ -455,9 +479,13 @@ class GPURenderer {
     const texture = this.textures[material.texture] ?? (font ? this.blank : this.white);
     material.group = this.device.createBindGroup({
       label: `material ${i}`,
-      layout: this.materialLayout,
+      layout: material.key & LOOKS ? this.looksLayout : this.materialLayout,
       entries: [
-        { binding: 0, resource: { buffer: this.materialBuffer, offset: i * MATERIAL_BYTES, size: abi.MATERIAL_STRIDE * 4 } },
+        {
+          binding: 0,
+          resource: material.key & LOOKS ? { buffer: this.looksBuffer }
+            : { buffer: this.materialBuffer, offset: i * MATERIAL_BYTES, size: abi.MATERIAL_STRIDE * 4 },
+        },
         { binding: 1, resource: font ? this.fontSampler : this.imageSampler },
         { binding: 2, resource: texture.createView() },
         { binding: 3, resource: (this.noise ?? this.white).createView() },
@@ -551,15 +579,17 @@ class GPURenderer {
     const made = (key & MADE) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
     if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
-    const module = more ? this.goreModule : this.module;
+    const looks = (key & LOOKS) !== 0;
+    if (looks) this.looksModule ??= this.device.createShaderModule({ label: 'looks', code: looksShader(this.f16) });
+    const module = more ? this.goreModule : looks ? this.looksModule : this.module;
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
-      layout: this.layout,
+      layout: looks ? this.looksPipelineLayout : this.layout,
       vertex: {
         module,
         entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
         buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0), MADE: +made }) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0), MADE: +made, CARD: +((key & CARD) !== 0) }) },
       },
       fragment: {
         module,
@@ -568,7 +598,7 @@ class GPURenderer {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
           MADE: +made, PATTERN: made ? (key >> PATTERN_SHIFT) & PATTERNS : 0,
-          ...(more ? {} : { LAMPLIT: +((key & LAMPLIT) !== 0) }),
+          ...(more ? {} : { LAMPLIT: +((key & LAMPLIT) !== 0), SOFT: +((key & SOFT) !== 0) }),
         },
         targets: [{ format: set.format, blend }],
       },
@@ -1053,6 +1083,10 @@ const HIGH_SHIFT = 12;
 /** Edges rounded in metres. The bits below hold the rest of a shade. */
 const ROUND = 1 << 16;
 const LAMPLIT = 1 << 17;
+/** Every vertex names its material: a module of its own, see `looksShader`. */
+const LOOKS = 1 << 18;
+const SOFT = 1 << 25;
+const CARD = 1 << 26;
 // SHADE_MADE, and above it the pattern it draws.
 const MADE = 1 << 19;
 const PATTERN_SHIFT = 20;
@@ -1066,6 +1100,12 @@ function pipelineKey(shade, flags, textured, pattern = 0) {
   // It is lit as SHADE_LIT is, with more to it.
   if (shade === abi.SHADE_MADE) return abi.SHADE_LIT | ((flags & FLAGS) << 3) | MADE | (pattern & PATTERNS) << PATTERN_SHIFT;
   return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
+}
+
+/** Whether a shade can take its numbers from a vertex. Where v is a place on a picture there is no room for it. */
+function takesLooks(shade, texture) {
+  return shade === abi.SHADE_WORN || shade === abi.SHADE_MADE
+    || !texture && (shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_UNLIT);
 }
 
 /** WebGPU multisamples by 4 or not at all. */

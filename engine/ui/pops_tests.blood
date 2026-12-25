@@ -1,0 +1,138 @@
+namespace bxr.ui
+
+struct Air { w: bxr.World, p: Pops, eye: math.Vec3 }
+
+fn air(most: u64 = 8) -> Air {
+    let w = bxr.World.new()
+    let pen = Pen.new(mut w)
+    let p = Pops.new(mut w, pen, most, "Headshot 00000")
+    Air { w, p, eye: math.Vec3.new(0.0, 1.6, 0.0) }
+}
+
+/// The corners of what is seen of one, as angles from the eye: left, right, bottom, top.
+fn seen(a: Air, i: u64) -> Option<[f32; 4]> {
+    if !a.p.flights[i].live || !a.p.texts[i].shown { return .None }
+    let t = a.p.texts[i]
+    let to = t.pose.pos.sub(a.eye)
+    let half = math.Vec2.new(t.block.width, t.block.height).scale(0.5 * t.zoom / to.length())
+    let x = std.f32.atan2(to.x, -to.z)
+    let y = std.f32.atan2(to.y, std.f32.hypot(to.x, to.z))
+    // Up high, a step to the side is fewer degrees than it is of the compass.
+    half.x = half.x / std.f32.cos(y)
+    .Some([x - half.x, x + half.x, y - half.y, y + half.y])
+}
+
+fn apart(a: Air) -> bool {
+    for i in 0..a.p.texts.len() { for k in 0..i {
+        let .Some(p) = seen(a, i) else { continue }
+        let .Some(q) = seen(a, k) else { continue }
+        if p[0] < q[1] && q[0] < p[1] && p[2] < q[3] && q[2] < p[3] { return false }
+    } }
+    true
+}
+
+test "words are as large to the eye near and far, and never further than their reach" {
+    let a = air()
+    let sizes: [f32; 3] = [0.0; 3]
+    let places: [f32; 3] = [1.0, 4.0, 40.0]
+    for i in 0..3u64 {
+        let far = places[i]
+        a.p.clear(mut a.w)
+        a.p.say(mut a.w, a.eye.add(math.Vec3.new(0.0, 0.0, -far)), "Hit", Pop { degrees: 2.0 })
+        for _ in 0..40u64 { a.p.step(mut a.w, a.eye, 1.0 / 90.0) }
+        for k in 0..8u64 {
+            if !a.p.flights[k].live { continue }
+            let long = a.p.texts[k].pose.pos.distance(a.eye)
+            assert long <= a.p.reach + 0.001 && long < far
+            sizes[i] = a.p.texts[k].zoom / long
+        }
+    }
+    assert (sizes[0] - 2.0).abs() < 0.05 && (sizes[1] - sizes[0]).abs() < 0.001 && (sizes[2] - sizes[0]).abs() < 0.001
+}
+
+test "a crowd of them never overlaps, wherever they were won and wherever the head goes" (seed: u64) {
+    let a = air()
+    let s = seed * 7919 + 17
+    let most: u64 = 0
+    for frame in 0..400u64 {
+        s = (s * 1103515245 + 12345) & 0x7fff_ffff
+        let r = s >> 8
+        if r % 5 == 0 {
+            let at = math.Vec3.new((r % 11).to_f32() * 0.12 - 0.6, 1.2 + (r % 7).to_f32() * 0.1, -1.0 - (r % 13).to_f32() * 0.4)
+            let look = Pop { degrees: 1.0 + (r % 3).to_f32(), life: 0.6 + (r % 4).to_f32() * 0.3 }
+            if r % 2 == 0 { a.p.count(mut a.w, at, "Headshot ", (r % 90_000).to_i64(), look) } else { a.p.say(mut a.w, at, "Wrong one", look) }
+        }
+        a.eye.x = std.f32.sin(frame.to_f32() * 0.05) * 0.3
+        a.p.step(mut a.w, a.eye, 1.0 / 72.0)
+        most = std.num.max(most, a.p.live())
+        assert apart(a)
+    }
+    assert most > 4
+}
+
+test "a new one takes its own place, and the one before it moves up and stays up" {
+    let a = air()
+    let at = math.Vec3.new(0.0, 1.6, -2.0)
+    a.p.say(mut a.w, at, "First", Pop { life: 3.0 })
+    for _ in 0..30u64 { a.p.step(mut a.w, a.eye, 0.01) }
+    let was = a.p.texts[0].pose.pos.y
+    a.p.say(mut a.w, at, "Second", Pop { life: 0.5 })
+    for _ in 0..12u64 { a.p.step(mut a.w, a.eye, 0.01) }
+    assert a.p.texts[0].pose.pos.y > was + 0.03 && a.p.texts[1].pose.pos.y < a.p.texts[0].pose.pos.y
+    let high = a.p.texts[0].pose.pos.y
+    for _ in 0..80u64 { a.p.step(mut a.w, a.eye, 0.01) }
+    assert a.p.live() == 1 && a.p.texts[0].pose.pos.y >= high - 0.001
+}
+
+test "a tally is one number that goes up, until it is gone" {
+    let a = air()
+    let at = math.Vec3.new(0.4, 1.5, -1.4)
+    for n in 1..=9i64 {
+        a.p.count(mut a.w, at, "", n, Pop { same: 4 })
+        for _ in 0..10u64 { a.p.step(mut a.w, a.eye, 0.01) }
+        assert a.p.live() == 1
+    }
+    a.p.count(mut a.w, at, "", 3, Pop { same: 5 })
+    assert a.p.live() == 2
+    for _ in 0..103u64 { a.p.step(mut a.w, a.eye, 0.01) }
+    assert a.p.live() == 0
+    a.p.count(mut a.w, at, "", 1, Pop { same: 4 })
+    assert a.p.live() == 1
+}
+
+test "behind a menu they pass unseen, and with no time they stand still" {
+    let a = air()
+    a.p.say(mut a.w, math.Vec3.new(0.0, 1.6, -2.0), "Hit")
+    a.p.step(mut a.w, a.eye, 0.2, false)
+    assert !a.p.texts[0].shown && a.p.flights[0].age == 0.2
+    a.p.step(mut a.w, a.eye, 0.0)
+    let was = a.p.texts[0].pose.pos
+    a.p.step(mut a.w, a.eye, 0.0)
+    assert a.p.texts[0].shown && a.p.texts[0].pose.pos == was
+    a.p.clear(mut a.w)
+    assert a.p.live() == 0 && !a.p.texts[0].shown
+}
+
+test "straight up, straight down and where the eye is do no harm, and a pool of none neither" {
+    let a = air(3)
+    for d in [math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.ZERO] { a.p.say(mut a.w, a.eye.add(d), "Here") }
+    for _ in 0..20u64 {
+        a.p.step(mut a.w, a.eye, 0.01)
+        for i in 0..3u64 { assert a.p.texts[i].pose.pos.is_finite() && a.p.texts[i].pose.rot.is_finite() }
+    }
+    let none = air(0)
+    none.p.say(mut none.w, math.Vec3.Y, "Hit")
+    none.p.step(mut none.w, none.eye, 0.01)
+    assert none.p.live() == 0
+}
+
+test "nothing is allocated once they are made" {
+    let a = air()
+    let before = std.perf.heap_allocs()
+    for n in 0..200i64 {
+        a.p.count(mut a.w, math.Vec3.new(0.0, 1.5, -2.0), "Headshot ", 10_000 + n * 97)
+        a.p.say(mut a.w, math.Vec3.new(0.3, 1.5, -2.0), "Wrong one")
+        a.p.step(mut a.w, a.eye, 0.02)
+    }
+    assert std.perf.heap_allocs() == before
+}

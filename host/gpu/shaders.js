@@ -2,6 +2,7 @@
 // Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
 // One module serves every pipeline: the overrides cut it down to one model.
 
+import { LOOK_STEP, MAX_MATERIALS } from '../abi.js';
 import { SURFACES } from './surfaces.js';
 import { GORE } from './gore.js';
 
@@ -70,6 +71,10 @@ override ROUND: bool = false;
 // The moving lamp falls on it, see MATF_LAMP.
 override LAMPLIT: bool = false;
 // SHADE_MADE is LIT with more to it, and draws one of these patterns.
+// The uv says how bright a glow is, see MATF_SOFT.
+override SOFT: bool = false;
+// Turns to the eye, see MATF_CARD.
+override CARD: bool = false;
 override MADE: bool = false;
 override PATTERN: u32 = 0;
 
@@ -151,12 +156,22 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   }
   var world = at + turn(rotation, local);
   if (SHADE == BEAM) { world = beam_corner(at, turn(rotation, vec3f(0.0, 1.0, 0.0)), view.eye.xyz, scale.xyz, uv); }
+  var facing = turn(rotation, n / max(length(n), 1e-30));
+  if (CARD) {
+    let toward = normalize(view.eye.xyz - at + vec3f(0.0, 0.0, 1e-6));
+    var right = vec3f(toward.z, 0.0, -toward.x);
+    // Seen from straight above there is no up, and any side will do.
+    right = select(vec3f(1.0, 0.0, 0.0), right / max(length(right), 1e-6), dot(right, right) > 1e-6);
+    let card = mat3x3f(right, cross(toward, right), toward);
+    world = at + card * (world - at);
+    facing = card * facing;
+  }
   out.world = world;
   out.local = position;
   out.param = scale.w;
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
-  out.normal = turn(rotation, n / max(length(n), 1e-30));
+  out.normal = facing;
   out.color = material.color * tint;
   if (CUT) { out.past = dot(world, material.params.xyz) - material.params.w; }
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
@@ -534,6 +549,9 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
   if (MADE && PATTERN == 16u) {
     // The shadow under a model: nothing but how much light is missing.
     alpha *= 1.0 - real(in.skin.w);
+  } else if (MADE && PATTERN == 17u) {
+    // Plain, for what is far away: the varnish and the long light overhead are left out.
+    c = (lit(c, n, v, in.skin.xyz, in.rotation) + lamplight(c, n, v, in.world, real(material.metallic))) * real(in.skin.w);
   } else if (MADE) {
     var rough = real(material.roughness);
     var bumped = n;
@@ -590,7 +608,10 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
       c += real3(material.emissive) * vein * vein * (real(material.params.z) / wide) * (0.35 + 1.5 * swell);
     }
   }
-  if (SHADE == GLOW) {
+  if (SHADE == GLOW && SOFT) {
+    let far = length(in.uv);
+    c *= real(pow(saturate((1.0 - mix(far, far * far, material.params.y)) / (1.0 - material.params.x)), material.params.z));
+  } else if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
   } else if (SHADE < STONE && SHADE != LIQUID && !CUT && !MADE) {
@@ -633,6 +654,31 @@ struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 
 export function sceneShader(f16) {
   return (f16 ? REAL_F16 : REAL) + BODY + SURFACES;
+}
+
+/**
+ * The same for a mesh whose vertices each name a material, see `MATF_LOOKS`: what every function reads as
+ * `material` is a copy of the one that the vertex named. Its own module, so that nothing else pays for that.
+ */
+export function looksShader(f16) {
+  const swap = (code, from, to) => {
+    if (!code.includes(from)) throw new Error(`the shader has changed: no ${from}`);
+    return code.replace(from, to);
+  };
+  let code = sceneShader(f16);
+  code = swap(code, 'var<uniform> material: Material;', `var<uniform> materials: array<Material, ${MAX_MATERIALS}>;
+var<private> material: Material;`);
+  code = swap(code, '  @location(11) tangent: vec4f,', '  @location(11) tangent: vec4f,\n  @location(12) @interpolate(flat, either) look: u32,');
+  code = swap(code, 'fn surface(position: vec3f, normal: vec3f, uv: vec2f,', 'fn surface(position: vec3f, normal: vec3f, both: vec2f,');
+  code = swap(code, '  var out: Surface;', `  var out: Surface;
+  let number = floor(both.y / ${LOOK_STEP}.0);
+  let uv = vec2f(both.x, both.y - number * ${LOOK_STEP}.0);
+  out.look = u32(number);
+  material = materials[out.look];`);
+  // A branch on what a vertex said may hold slopes: the four pixels they are taken from are of one triangle, and
+  // a triangle wears one material.
+  code = `diagnostic(off, derivative_uniformity);\n${code}`;
+  return swap(code, '  let away = length(in.to_eye);', '  material = materials[in.look];\n  let away = length(in.to_eye);');
 }
 
 /** The same with the shades from 60 up, which have entry points of their own. */

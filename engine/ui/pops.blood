@@ -1,0 +1,179 @@
+/// Numbers and words that leap out where something was won or lost, float up and are gone. A fixed pool: once
+/// made, it allocates nothing.
+///
+/// ```blood
+/// pops: bxr.ui.Pops.new(mut w, bxr.ui.Pen.new(mut w), 8, "Headshot 00000")
+/// g.pops.count(mut w, at, "+", points, bxr.ui.Pop { color: 0xffc040 })
+/// g.pops.step(mut w, f.head.pos, now, !g.menu.up())
+/// ```
+namespace bxr.ui
+
+/// The pen that a kit's own words are written with, for words that need no kit.
+pub fn Kit.words(k: Kit) -> Pen { k.pen }
+
+/// How one of them looks.
+@derive(Copy)
+pub struct Pop {
+    /// The height of a capital in degrees of view, the same however far away it is.
+    pub degrees: f32 = 1.5
+    /// 0xRRGGBB as seen.
+    pub color: u32 = 0xf3e2c0
+    pub life: f32 = 1.0
+    /// Those with the same number, other than 0, are one: the next takes over the last while it is still there.
+    /// For a count that goes up in one place.
+    pub same: u32 = 0
+}
+
+@derive(Copy)
+priv struct Flight { at: math.Vec3 = math.Vec3.ZERO, look: Pop = Pop {}, age: f32 = 0.0, live: bool = false, lift: f32 = 0.0 }
+
+/// Where one is to the eye, in radians.
+@derive(Copy)
+priv struct Berth { side: math.Vec3 = math.Vec3.X, ahead: math.Vec3 = math.Vec3.Z, up: f32 = 0.0, wide: f32 = 0.0, tall: f32 = 0.0, far: f32 = 1.0, zoom: f32 = 0.0, on: bool = false }
+
+pub struct Pops {
+    /// They hang on the line from the eye to their place, but at most this many metres away, so that nothing in
+    /// between cuts through the letters.
+    pub reach: f32 = 3.0
+    /// How far they float up in their life, in degrees of view.
+    pub rise: f32 = 3.0
+    /// Times their size.
+    pub size: f32 = 1.0
+    priv texts: Vec<Text>
+    priv flights: Vec<Flight>
+    priv berths: Vec<Berth>
+    priv next: u64 = 0
+}
+
+/// The largest one gets as it leaps out, times its size.
+const LEAP: f32 = 1.35
+/// Seconds it takes to get there.
+const GROWS: f32 = 0.09
+const DEGREE: f32 = 0.017453
+
+/// `most` is how many there can be at once; another one takes the place of the oldest. `longest` are the longest
+/// words there will be, digits and all, for which room is made now.
+pub fn Pops.new(mut w: bxr.World, pen: Pen, most: u64 = 8, longest: str = "Dead centre 00000") -> Pops {
+    let p = Pops { texts: Vec.with_capacity<Text>(most), flights: Vec.filled(most, Flight {}), berths: Vec.filled(most, Berth {}) }
+    // One degree high at one metre. `place_at` does the rest.
+    let style = TextStyle { size: DEGREE, align: .Center, anchor: .Middle }
+    for _ in 0..most {
+        let t = Text.written(mut w, pen, longest, bxr.input.Pose.IDENTITY, style)
+        t.let_through(mut w)
+        t.show(mut w, false)
+        p.texts.push(t)
+    }
+    p
+}
+
+/// Lets `words` leap out at `at`.
+pub fn Pops.say(mut p: Pops, mut w: bxr.World, at: math.Vec3, words: str, look: Pop = Pop {}) {
+    if p.texts.len() == 0 { return }
+    let i = p.berth(at, look)
+    p.texts[i].set(mut w, words)
+    p.texts[i].set_color(mut w, look.color)
+}
+
+/// The same for `prefix` and a whole number, without building a string.
+pub fn Pops.count(mut p: Pops, mut w: bxr.World, at: math.Vec3, prefix: str, n: i64, look: Pop = Pop {}) {
+    if p.texts.len() == 0 { return }
+    let i = p.berth(at, look)
+    p.texts[i].set_int(mut w, prefix, n)
+    p.texts[i].set_color(mut w, look.color)
+}
+
+priv fn Pops.berth(mut p: Pops, at: math.Vec3, look: Pop) -> u64 {
+    let i = p.next
+    if look.same != 0 {
+        for k in 0..p.flights.len() { if p.flights[k].live && p.flights[k].look.same == look.same { i = k } }
+    }
+    if i == p.next { p.next = (i + 1) % p.flights.len() }
+    p.flights[i] = Flight { at, look, live: true }
+    i
+}
+
+/// How many are in the air.
+pub fn Pops.live(p: Pops) -> u64 {
+    let n: u64 = 0
+    for f in p.flights { if f.live { n += 1 } }
+    n
+}
+
+pub fn Pops.clear(mut p: Pops, mut w: bxr.World) {
+    for i in 0..p.flights.len() {
+        p.flights[i].live = false
+        p.texts[i].show(mut w, false)
+    }
+}
+
+/// Moves them and turns them to the eye. Call it once a frame, after what adds to them. With `shown` off they
+/// pass unseen, as they should behind a menu.
+@inline(never)
+pub fn Pops.step(mut p: Pops, mut w: bxr.World, eye: math.Vec3, dt: f32, shown: bool = true) {
+    let n = p.flights.len()
+    for i in 0..n { p.berths[i].on = false }
+    // From the newest to the oldest: each new one takes the place it was given, and those before it move up.
+    for k in 1..=n {
+        let i = (p.next + n - k) % n
+        let f = p.flights[i]
+        if !f.live { continue }
+        if f.age >= f.look.life {
+            p.flights[i].live = false
+            p.texts[i].show(mut w, false)
+            continue
+        }
+        let b = p.aim(i, eye)
+        let from = b.up
+        for _ in 0..n {
+            let moved = false
+            for j in 0..n {
+                let o = p.berths[j]
+                // Up high, a step to the side is fewer degrees than it is of the compass.
+                let beside = o.ahead.dot(b.side).abs() * std.f32.cos(std.f32.max(b.up.abs(), o.up.abs()))
+                if !o.on || b.ahead.dot(o.ahead) < 0.0 || beside > (b.wide + o.wide) * 0.5 { continue }
+                let need = (b.tall + o.tall) * 0.5
+                if (b.up - o.up).abs() >= need - 0.0001 { continue }
+                b.up = o.up + need
+                moved = true
+            }
+            if !moved { break }
+        }
+        b.on = true
+        p.berths[i] = b
+        // What it has moved up it keeps, or it would fall when the one below is gone.
+        p.flights[i].lift = f.lift + b.up - from
+        p.flights[i].age = f.age + dt
+        p.texts[i].show(mut w, shown)
+        if !shown { continue }
+        let high = std.f32.clamp(b.up, -1.4, 1.4)
+        let (s, c) = std.f32.sin_cos(high)
+        let at = eye.add(b.ahead.scale(c * b.far)).add(math.Vec3.Y.scale(s * b.far))
+        p.texts[i].place_at(mut w, bxr.input.Pose { pos: at, rot: facing(at, eye) }, b.zoom * b.far)
+    }
+}
+
+/// Where one belongs before it makes room for others.
+priv fn Pops.aim(p: Pops, i: u64, eye: math.Vec3) -> Berth {
+    let f = p.flights[i]
+    let to = f.at.sub(eye)
+    let flat = std.f32.hypot(to.x, to.z)
+    let ahead = if flat > 0.001 { math.Vec3.new(to.x / flat, 0.0, to.z / flat) } else { math.Vec3.NEG_Z }
+    let u = f.age / f.look.life
+    let left = 1.0 - u
+    let grown = if f.age < GROWS { f.age / GROWS } else { 1.0 }
+    // Out like a spring, a held breath, then gone.
+    let leap = if f.age < GROWS { grown * LEAP } else { 1.0 + (LEAP - 1.0) * std.f32.exp((GROWS - f.age) * 14.0) }
+    let out = if left < 0.2 { left * 5.0 } else { 1.0 }
+    let zoom = f.look.degrees * p.size
+    // The room it takes at its largest, and as much air as keeps two apart for both eyes.
+    let block = p.texts[i].block
+    // A little nearer than what it is about, or that would hide a part of it.
+    let far = std.f32.max(std.f32.min(to.length() * 0.88, p.reach), 0.25)
+    Berth {
+        side: math.Vec3.new(-ahead.z, 0.0, ahead.x), ahead
+        up: std.f32.atan2(to.y, flat) + f.lift + p.rise * DEGREE * (1.0 - left * left)
+        wide: block.width * zoom * LEAP + 0.02
+        tall: (block.height * zoom * LEAP + 0.35 * DEGREE * zoom + 0.004) * grown
+        far, zoom: std.f32.max(zoom * leap * out, 0.0001), on: false
+    }
+}

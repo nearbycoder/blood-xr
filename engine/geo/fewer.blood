@@ -1,0 +1,139 @@
+/// The same thing in fewer triangles, or many things in one mesh.
+namespace bxr.geo
+
+/// Gives every vertex material number `material`, for a mesh whose own material has `bxr.abi.MATF_LOOKS`.
+/// `World.join` calls it. What a v held stays in it, and `set_uv` takes the number away again.
+pub fn Mesh.look(mut m: Mesh, material: u32) {
+    assert material.to_u64() < bxr.abi.MAX_MATERIALS
+    for i in 0..m.vertex_count() {
+        let uv = m.uv(i)
+        m.set_uv(i, math.Vec2.new(uv.x, uv.y + (material.to_f32() - m.look_of(i).to_f32()) * bxr.abi.LOOK_STEP))
+    }
+}
+
+/// The material number that [`Mesh.look`] gave a vertex, or 0.
+pub fn Mesh.look_of(m: Mesh, i: u64) -> u32 {
+    let v = m.verts[i * bxr.abi.VERTEX_STRIDE + 7]
+    if v < bxr.abi.LOOK_STEP { 0 } else { (v / bxr.abi.LOOK_STEP).to_u32() }
+}
+
+/// Sets a vertex's uv and leaves the material that [`Mesh.look`] gave it, for whatever packs light into uvs.
+pub fn Mesh.set_uv_only(mut m: Mesh, i: u64, uv: math.Vec2) {
+    m.set_uv(i, math.Vec2.new(uv.x, uv.y + m.look_of(i).to_f32() * bxr.abi.LOOK_STEP))
+}
+
+/// A coarser copy for when it is seen from afar: whatever lies in one cube of `cell` metres and faces the same
+/// way of six becomes one vertex, and triangles that lose their area go. Edges stay hard and materials apart.
+/// Normals and uvs are averaged, so do this before light is packed into uvs, as `bxr.model.Bake` does. Walls
+/// thinner than a cell can close up, and squares that have to meet may not: look at the result.
+pub fn Mesh.coarse(m: Mesh, cell: f32) -> Mesh {
+    let n = m.vertex_count()
+    let out = Mesh.new()
+    if n == 0 { return out }
+    assert cell > 0.0
+    let low = m.bounds().min.scale(1.0 / cell).floor()
+    let slots: Map<u64, u32> = Map.new()
+    let to: Vec<u32> = Vec.with_capacity(n)
+    let sum: Vec<f32> = []
+    let count: Vec<f32> = []
+    for i in 0..n {
+        let d = m.normal(i)
+        let a = math.Vec3.new(d.x.abs(), d.y.abs(), d.z.abs())
+        let side: u64 = if a.y > a.x && a.y > a.z { if d.y > 0.0 { 0 } else { 1 } } else if a.x > a.z { if d.x > 0.0 { 2 } else { 3 } } else if d.z > 0.0 { 4 } else { 5 }
+        let q = m.position(i).scale(1.0 / cell).floor().sub(low)
+        let look = m.look_of(i)
+        let key = (((step(q.x) << 16 | step(q.y)) << 16 | step(q.z)) << 3 | side) << 7 | look.to_u64()
+        let slot = slots.lookup(key) ?? slots.len().to_u32()
+        if slot.to_u64() == count.len() {
+            slots.insert(key, slot)
+            count.push(0.0)
+            for _ in 0..bxr.abi.VERTEX_STRIDE { sum.push(0.0) }
+        }
+        to.push(slot)
+        count[slot.to_u64()] += 1.0
+        for k in 0..bxr.abi.VERTEX_STRIDE {
+            // The sum of a few thousand material numbers wouldn't leave room for the rest of a v.
+            let x = m.verts[i * bxr.abi.VERTEX_STRIDE + k] - if k == 7 { look.to_f32() * bxr.abi.LOOK_STEP } else { 0.0 }
+            sum[slot.to_u64() * bxr.abi.VERTEX_STRIDE + k] += x
+        }
+    }
+    let all = Mesh { verts: sum, indices: [] }
+    for s in 0..count.len() {
+        let part = 1.0 / count[s]
+        let _ = out.vertex(all.position(s).scale(part), all.normal(s).normalize_or_zero(), all.uv(s).x * part, all.uv(s).y * part)
+    }
+    for i in 0..n {
+        let look = m.look_of(i)
+        let s = to[i].to_u64()
+        if look != 0 && out.look_of(s) == 0 { out.set_uv(s, math.Vec2.new(out.uv(s).x, out.uv(s).y + look.to_f32() * bxr.abi.LOOK_STEP)) }
+    }
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (to[m.indices[t * 3].to_u64()], to[m.indices[t * 3 + 1].to_u64()], to[m.indices[t * 3 + 2].to_u64()])
+        if a != b && b != c && a != c { out.triangle(a, b, c) }
+    }
+    out
+}
+
+// Sixteen bits of cells each way. What lies further is one long cell.
+priv fn step(x: f32) -> u64 { if x < 65535.0 { x.to_u64() } else { 65535 } }
+
+/// Takes out every triangle for which `gone` is true. It gets the three corners.
+pub fn Mesh.leave_out(mut m: Mesh, gone: |math.Vec3, math.Vec3, math.Vec3| -> bool) {
+    let at: u64 = 0
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2])
+        if gone(m.position(a.to_u64()), m.position(b.to_u64()), m.position(c.to_u64())) { continue }
+        m.indices[at] = a
+        m.indices[at + 1] = b
+        m.indices[at + 2] = c
+        at += 3
+    }
+    m.indices.truncate(at)
+    m.compact()
+}
+
+/// Takes out the triangles that turn their back on every point of `eyes`: the space, in the mesh's own metres,
+/// that eyes can get to, with some to spare. For things that never move, around somebody who doesn't get far.
+/// Not for `bxr.abi.MATF_TWO_SIDED`, nor for what casts shadows while light is worked out.
+pub fn Mesh.seen_from(mut m: Mesh, eyes: math.Aabb) {
+    m.leave_out { a, b, c => {
+        let n = b.sub(a).cross(c.sub(a))
+        // The corner of that space which lies furthest along the triangle's front.
+        let best = math.Vec3.new(if n.x > 0.0 { eyes.max.x } else { eyes.min.x }, if n.y > 0.0 { eyes.max.y } else { eyes.min.y }, if n.z > 0.0 { eyes.max.z } else { eyes.min.z })
+        n.dot(best.sub(a)) <= 0.0
+    } }
+}
+
+/// A flat light one metre in radius that faces +Z, for `bxr.abi.MATF_SOFT`: a few triangles, since each pixel
+/// works out its own brightness. For a light around something, `bxr.halo` is the material, and a `front` of 0.5
+/// puts it half its size nearer to the eye, so that the lamp in the middle doesn't cut a hole in it.
+pub fn soft_disc(front: f32 = 0.0, sides: u64 = 8) -> Mesh {
+    let m = Mesh.new()
+    let _ = m.vertex(math.Vec3.new(0.0, 0.0, front), math.Vec3.Z, 0.0, 0.0)
+    // Far enough out that the circle, where the light ends, fits inside.
+    let out = 1.0 / std.f32.cos(std.f32.PI / sides.to_f32())
+    for i in 0..sides {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+        let _ = m.vertex(math.Vec3.new(c * out, s * out, front), math.Vec3.Z, c * out, s * out)
+    }
+    for i in 0..sides { m.triangle(0, (1 + i).to_u32(), (1 + (i + 1) % sides).to_u32()) }
+    m
+}
+
+/// A hoop of light for `bxr.abi.MATF_SOFT`, brightest one metre from its middle and gone `width` further in and
+/// out. It faces +Z.
+pub fn soft_ring(width: f32, sides: u64 = 48) -> Mesh {
+    let m = Mesh.new()
+    for i in 0..=sides {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+        for k in 0..2u64 {
+            let far: f32 = if k == 0 { -1.0 } else { 1.0 }
+            let _ = m.vertex(math.Vec3.new(c, s, 0.0).scale(1.0 + far * width), math.Vec3.Z, far, 0.0)
+        }
+    }
+    for i in 0..sides.to_u32() {
+        m.triangle(i * 2, i * 2 + 1, i * 2 + 3)
+        m.triangle(i * 2, i * 2 + 3, i * 2 + 2)
+    }
+    m
+}

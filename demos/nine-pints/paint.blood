@@ -1,7 +1,7 @@
 /// Paint, enamel, felt and flesh, and the few ways of shaping them that everything in the park is made with.
 ///
-/// Whatever stands still in one place is one mesh for every paint in it, so a hole costs about eight draws. How
-/// much light reaches each point is worked out once and kept with it.
+/// Whatever stands still in one place is one mesh for every pattern in it, whatever its colours, so a hole costs
+/// about five draws and two from afar. How much light reaches each point is worked out once and kept with it.
 namespace nine_pints
 
 pub const CREAM: u64 = 0
@@ -90,12 +90,6 @@ pub fn Paints.new(mut w: bxr.World) -> Paints {
 /// Meshes in the making, one for each paint.
 pub struct Heap { pub m: Vec<bxr.geo.Mesh> }
 
-fn Heap.twin(h: Heap) -> Heap {
-    let m: Vec<bxr.geo.Mesh> = []
-    for x in h.m { m.push(x.clone()) }
-    Heap { m }
-}
-
 pub fn Heap.new() -> Heap {
     let m: Vec<bxr.geo.Mesh> = []
     for _ in 0..PAINTS { m.push(bxr.geo.Mesh.new()) }
@@ -134,38 +128,6 @@ fn smooth(mut m: bxr.geo.Mesh, from: u64, tri: u64) {
 }
 
 /// A round thing with bumps: `shape` says how far out its surface is along a direction, 1 for a ball.
-/// The same shape in fewer triangles: whatever lies in one cube of `cell` metres and faces one way becomes a
-/// single corner.
-pub fn coarse(m: bxr.geo.Mesh, cell: f32) -> bxr.geo.Mesh {
-    let slots: Map<u64, u32> = Map.new()
-    let to: Vec<u32> = []
-    let (at, face, uv, n) = (Vec.filled(m.vertex_count(), math.Vec3.ZERO), Vec.filled(m.vertex_count(), math.Vec3.ZERO), Vec.filled(m.vertex_count(), math.Vec2.ZERO), Vec.filled(m.vertex_count(), 0.0f32))
-    for i in 0..m.vertex_count() {
-        let p = m.position(i)
-        let d = m.normal(i)
-        let side: u64 = if d.y.abs() > d.x.abs() && d.y.abs() > d.z.abs() { if d.y > 0.0 { 0 } else { 1 } } else if d.x.abs() > d.z.abs() { if d.x > 0.0 { 2 } else { 3 } } else if d.z > 0.0 { 4 } else { 5 }
-        let q = p.scale(1.0 / cell).add(math.Vec3.splat(1024.0))
-        let key = ((q.x.to_u64() << 11 | q.y.to_u64()) << 11 | q.z.to_u64()) << 3 | side
-        let slot = slots.lookup(key) ?? slots.len().to_u32()
-        slots.insert(key, slot)
-        to.push(slot)
-        let s = slot.to_u64()
-        at[s] = at[s].add(p)
-        face[s] = face[s].add(d)
-        uv[s] = uv[s].add(m.uv(i))
-        n[s] += 1.0
-    }
-    let out = bxr.geo.Mesh.new()
-    for s in 0..slots.len() { let _ = out.vertex(at[s].scale(1.0 / n[s]), face[s].normalize_or_zero(), uv[s].x / n[s], uv[s].y / n[s]) }
-    let t: u64 = 0
-    while t < m.indices.len() {
-        let (a, b, c) = (to[m.indices[t].to_u64()], to[m.indices[t + 1].to_u64()], to[m.indices[t + 2].to_u64()])
-        if a != b && b != c && a != c { out.triangle(a, b, c) }
-        t += 3
-    }
-    out
-}
-
 pub fn blob(detail: u64, shape: |math.Vec3| -> f32) -> bxr.geo.Mesh {
     let m = bxr.geo.icosphere(1.0, detail)
     m.weld_positions(0.0001)
@@ -357,62 +319,86 @@ pub fn Heap.light(mut h: Heap, sun: math.Vec3) {
     }
 }
 
-/// Where a paint is in the picture, with `light` of the light on it.
-pub fn swatch(paint: u64, light: f32) -> math.Vec2 {
-    let s = SWATCHES
-    // The light climbs through the middle quarter of a patch, so that patches don't mix when they are seen from afar.
-    let up = 0.5 + 0.25 * (0.5 - std.f32.clamp(light, 0.0, 1.0))
-    v2(s.x + (s.z - s.x) * ((paint % 6).to_f32() + 0.5) / 6.0, s.y + (s.w - s.y) * ((paint / 6).to_f32() + up) / 4.0)
-}
-
-/// Paints made as pictures are: whatever is in this paint goes into the one mesh that wears `art.webp`. It gives up its
-/// gloss and its grain for that, which nobody misses on what is small or far away, and costs no draw of its own.
-pub fn Heap.repaint(mut h: Heap, paint: u64) {
-    let m = h.m[paint].clone()
-    for k in 0..m.vertex_count() { m.set_uv(k, swatch(paint, m.uv(k).x)) }
-    h.m[ART].append(m)
-    h.m[paint] = bxr.geo.Mesh.new()
-}
-
-/// Does that to every paint with at most `most` triangles, but for the giant's skin, which changes its colour.
-pub fn Heap.tidy(mut h: Heap, most: u64) {
-    for i in 0..PAINTS { let n = h.m[i].triangle_count(); if i != ART && i != HIDE && n > 0 && n <= most { h.repaint(i) } }
-}
-
-/// The same for an eye that is far away: plainer, and in one mesh but for skin.
-pub fn Heap.afar(h: Heap, cell: f32) -> Heap {
-    let out = h.twin()
+/// Every mesh with its paint. With a `cell` they are plainer, with nothing much smaller than that many metres.
+priv fn Heap.pieces(h: Heap, p: Paints, cell: f32 = 0.0) -> Vec<bxr.Piece> {
+    let out: Vec<bxr.Piece> = []
     for i in 0..PAINTS {
-        let all = out.m[i].triangle_count()
+        let m = h.m[i].clone()
+        let all = m.triangle_count()
         // Greens stay as they are, for their squares have to meet, and so does what is thin or simple already.
-        if all <= FEW || i >= FELT && i <= ART { continue }
-        let m = coarse(out.m[i], cell)
-        if m.triangle_count() * 10 <= all * 8 { out.m[i] = m }
+        if cell > 0.0 && all > FEW && (i < FELT || i > ART) {
+            let less = m.coarse(cell)
+            if less.triangle_count() * 10 <= all * 8 { m = less }
+        }
+        out.push(bxr.Piece { mesh: m, material: p.id[i] })
     }
-    out.tidy(0xffff_ffff)
     out
 }
 /// Most triangles that aren't worth making fewer.
 const FEW: u64 = 760
 
-/// Hands the meshes over. Where they go is set with `Built.put`.
-pub struct Built { pub all: Vec<bxr.Entity> = [] }
+/// How far somebody is from a thing when it turns into its plain shape, in metres.
+pub const AFAR: f32 = 2.5
 
-pub fn Heap.build(move h: Heap, mut w: bxr.World, p: Paints, name: str) -> Built {
-    let out: Vec<bxr.Entity> = []
+/// All of it in one mesh with one material, without any pattern: for what there are many of. Not for the picture.
+pub fn Heap.whole(h: Heap, mut w: bxr.World, p: Paints) -> bxr.Shape {
+    let all = shapes(mut w, w.join(h.pieces(p), true))
+    assert all.len() == 1
+    all[0]
+}
+
+priv fn shapes(mut w: bxr.World, pieces: [bxr.Piece]) -> Vec<bxr.Shape> {
+    let out: Vec<bxr.Shape> = []
+    for q in pieces {
+        let m = q.mesh.clone()
+        m.optimize()
+        out.push(bxr.Shape { mesh: w.mesh(m), material: q.material })
+    }
+    out
+}
+
+/// What a heap became. Where it goes is set with `Built.put`.
+pub struct Built { pub all: Vec<bxr.Entity> = [], pub far: Vec<bxr.Shape> = [] }
+
+/// Hands the meshes over. With a `cell` it also has a plain shape for whoever is far away, with nothing much
+/// smaller than that.
+pub fn Heap.build(move h: Heap, mut w: bxr.World, p: Paints, name: str, cell: f32 = 0.0) -> Built {
+    let far: Vec<bxr.Shape> = if cell > 0.0 { shapes(mut w, w.join(h.pieces(p, cell), true)) } else { [] }
+    spawn(mut w, shapes(mut w, w.join(h.pieces(p))), far, name)
+}
+
+/// The same for what nobody gets near: its paints in one mesh, without patterns or varnish. Only the ground, which
+/// people stand on, keeps its grain.
+pub fn Heap.backdrop(move h: Heap, mut w: bxr.World, p: Paints, name: str) -> Built {
+    let around: Vec<bxr.Piece> = []
+    let ground: Vec<bxr.Piece> = []
     let i: u64 = 0
-    for m in h.m {
-        if m.vertex_count() > 0 {
-            let m = m.clone()
-            m.optimize()
-            let e = w.spawn(w.mesh(m), p.id[i], math.Vec3.ZERO)
-            w.set_name(e, "$name $i")
-            w.set_pickable(e, false)
-            out.push(e)
-        }
+    for q in h.pieces(p) {
+        if i < SAND { around.push(q.clone()) } else if q.mesh.triangle_count() > 0 { ground.push(q.clone()) }
         i += 1
     }
-    Built { all: out }
+    let all = shapes(mut w, w.join(around, true))
+    for q in shapes(mut w, ground) { all.push(q) }
+    spawn(mut w, all, [], name)
+}
+
+fn spawn(mut w: bxr.World, near: [bxr.Shape], move far: Vec<bxr.Shape>, name: str) -> Built {
+    let all: Vec<bxr.Entity> = []
+    for s in near {
+        let e = w.spawn(s.mesh, s.material, math.Vec3.ZERO)
+        w.set_name(e, "$name ${all.len()}")
+        w.set_pickable(e, false)
+        all.push(e)
+    }
+    if far.len() > 0 { w.set_far(all, far, AFAR) }
+    Built { all, far }
+}
+
+/// Another just like it, which the graphics card draws along with it.
+pub fn Built.again(b: Built, mut w: bxr.World, name: str) -> Built {
+    let near: Vec<bxr.Shape> = []
+    for e in b.all { near.push(bxr.Shape { mesh: w.mesh_of(e), material: w.material_of(e) }) }
+    spawn(mut w, near, b.far.clone(), name)
 }
 
 /// A place in the world for something made around its own origin: turned about +Y, and made smaller.

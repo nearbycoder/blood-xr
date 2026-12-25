@@ -9,9 +9,6 @@ const INK: u32 = 0xf4f1ea
 const HOT_INK: u32 = 0xff6a4d
 const GOOD_INK: u32 = 0x8fe388
 
-/// Words that fly up from where something was earned.
-struct Pop { text: bxr.ui.Text, at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0 }
-
 struct Bale { e: bxr.Entity, rest: math.Vec3, age: f32 = 99.0, down: bool = true }
 
 pub struct Boards {
@@ -23,9 +20,8 @@ pub struct Boards {
     head: bxr.ui.Text
     lines: [bxr.ui.Text; 3]
     plate: bxr.Entity
-    pops: Vec<Pop>
+    pops: bxr.ui.Pops
     bales: Vec<Bale>
-    next: u64 = 0
     kind: u32 = 9
     second: u32 = 9999
     shown: Outcome = .Open
@@ -36,7 +32,6 @@ pub struct Boards {
     news: f32 = 9.0
 }
 
-const POPS: u64 = 6
 /// Letters in the longest line, so that nothing is allocated during a shift.
 const LONGEST: u64 = 100
 /// Where the numbers are, on the front of the mill.
@@ -54,14 +49,8 @@ pub fn Boards.new(mut w: bxr.World) -> Boards {
     // Letters are all there is here, so the pen does without the rest of the kit.
     let pen = bxr.ui.Pen.new(mut w)
     let quad = w.mesh(bxr.geo.quad(3.5, 1.34))
-    let dark = w.material(bxr.Material { shade: 0, color: math.Vec3.new(0.004, 0.005, 0.007), opacity: 0.86, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE })
+    let dark = w.material(bxr.Material { shade: 0, color: math.Vec3.new(0.004, 0.005, 0.007), opacity: 0.86 }.see_through())
     let plate = w.spawn(quad, dark, math.Vec3.new(0.0, 2.05, -6.04))
-    let pops: Vec<Pop> = []
-    for _ in 0..POPS {
-        let text = label(mut w, pen, "+000000 000", bxr.input.Pose.IDENTITY, 0.13, GOLD_INK)
-        text.show(mut w, false)
-        pops.push(Pop { text })
-    }
     let pack = w.mesh(bxr.workshop.bale())
     let rust = w.material(bxr.Material { roughness: 0.62, metallic: 0.45 })
     let bales: Vec<Bale> = []
@@ -85,20 +74,11 @@ pub fn Boards.new(mut w: bxr.World) -> Boards {
             label(mut w, pen, "", words(1.88), 0.125, GOLD_INK, LONGEST)
             label(mut w, pen, "", words(1.63), 0.125, GOLD_INK, LONGEST)
         ]
-        plate, pops, bales
+        plate, pops: bxr.ui.Pops.new(mut w, pen, 6, "+000000 000"), bales
     }
 }
 
-/// A free pop, showing at a place. The caller writes it.
-priv fn Boards.pop(mut b: Boards, mut w: bxr.World, at: math.Vec3, color: u32) -> u64 {
-    let i = b.next
-    b.next = (i + 1) % POPS
-    b.pops[i].text.set_color(mut w, color)
-    b.pops[i].text.show(mut w, true)
-    b.pops[i].at = at
-    b.pops[i].age = 0.0
-    i
-}
+priv fn Boards.pop(mut b: Boards, mut w: bxr.World, at: math.Vec3, n: i64, color: u32) { b.pops.count(mut w, at, "+", n, bxr.ui.Pop { degrees: 1.8, color, life: 1.3 }) }
 
 priv fn Boards.how(mut b: Boards, mut w: bxr.World, best: u32) {
     b.head.set(mut w, "Break it up")
@@ -120,17 +100,13 @@ pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: 
     }
     if got.points > 0 {
         let high = if got.car { math.Vec3.new(0.0, 2.3, bxr.workshop.ROLL + 2.4) } else { s.seen.at.add(math.Vec3.new(0.0, 0.40, 0.35)) }
-        let i = b.pop(mut w, high, if got.order { GOOD_INK } else if s.chain > 2 { HOT_INK } else { GOLD_INK })
-        b.pops[i].text.set_int(mut w, "+", got.points.to_i64())
+        b.pop(mut w, high, got.points.to_i64(), if got.order { GOOD_INK } else if s.chain > 2 { HOT_INK } else { GOLD_INK })
         // A chain climbs a scale.
         let step = 1.0 + 0.125 * (s.chain - 1).to_f32()
         if got.order || got.car { w.sound_near(snd.done, 0.75, if got.car { 0.84 } else { 1.0 }) }
         else if got.part { w.sound_near(snd.point, 0.8, step) }
     }
-    if got.time > 0.0 {
-        let i = b.pop(mut w, math.Vec3.new(-1.0, 2.75, bxr.workshop.ROLL + 2.4), INK)
-        b.pops[i].text.set_int(mut w, "+", got.time.to_i64())
-    }
+    if got.time > 0.0 { b.pop(mut w, math.Vec3.new(-1.0, 2.75, bxr.workshop.ROLL + 2.4), got.time.to_i64(), INK) }
     if got.missed { w.sound_near(snd.miss, 0.6, 1.0) }
     if got.ended {
         w.sound_near(snd.horn, 0.9, if s.cleared { 1.26 } else { 0.8 })
@@ -150,17 +126,7 @@ pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: 
     b.count(mut w, s, snd)
     b.foreman(mut w, s, bay, f.dt)
     b.stack(mut w, s, got, bay, snd, f.dt)
-    for p in mut b.pops {
-        if p.age > 1.3 { continue }
-        p.age += f.dt
-        let rest = std.f32.max(1.0 - p.age / 1.3, 0.0)
-        let at = p.at.add(math.Vec3.new(0.0, 0.75 * (1.0 - rest * rest), 0.0))
-        // As big to the eye wherever it was earned, and it arrives with a jump.
-        let far = at.distance(f.head.pos)
-        let jump = 1.0 + 0.5 * std.f32.exp(-p.age * 14.0)
-        p.text.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, std.f32.max(far * 0.24, 0.4) * jump)
-        p.text.show(mut w, p.age <= 1.3)
-    }
+    b.pops.step(mut w, f.head.pos, f.dt)
 }
 
 const NEXT: [str; 7] = [

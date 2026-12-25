@@ -1,0 +1,120 @@
+/// Soft light in the air: a glow round something hot, a flash, a wisp of smoke. A fixed pool in one draw, and as
+/// large as the game asks for. All of it is additive and see-through, so a large one costs what it covers.
+namespace bxr.play
+
+@derive(Copy)
+priv struct Glow { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.1, grow: f32 = 0.0, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE, rise: f32 = 0.0 }
+
+pub struct Glows {
+    pub material: bxr.MaterialId
+    /// For people who don't want flashes: `flash` is faint, and slow to come.
+    pub calm: bool = false
+    pool: Pool
+    priv all: Vec<Glow>
+    priv next: u64 = 0
+    /// Those asked for in this frame alone.
+    priv spots: [Glow; 4] = [Glow {}; 4]
+    priv spotted: u64 = 0
+}
+
+/// How much of itself `SHADE_GLOW` shows face on.
+const FACE: f32 = 0.45
+
+/// Room for `most` of them, and the oldest makes way. `round` ones are bright over more of themselves, as a ball of
+/// light is; the others are a bright point in a wide haze.
+pub fn Glows.new(mut w: bxr.World, most: u64 = 16, round: bool = false) -> Glows {
+    // Squared by its last number: the other eye sees a near disc a little from the side, and without that
+    // the edge of it would show.
+    let material = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 5
+        emissive: math.Vec3.splat(4.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0)
+    })
+    w.name_material(material, "soft light")
+    let mesh = w.mesh(disc(round))
+    Glows { material, pool: Pool.new(mut w, mesh, material, most), all: Vec.filled(most, Glow {}) }
+}
+
+/// A soft light at `at` that drifts with `vel`, grows by `grow` metres and fades over `life`. `color` above 1 is
+/// brighter, and a very dark one is smoke with light on it. It comes in the first `rise` of its life, 0 to 1.
+pub fn Glows.glow(mut g: Glows, at: math.Vec3, vel: math.Vec3, size: f32, grow: f32, life: f32, color: math.Vec3, rise: f32 = 0.0) {
+    if g.all.len() == 0 { return }
+    g.all[g.next] = Glow { at, vel, size, grow, age: 0.0, life, tint: color, rise }
+    g.next = after(g.next, g.all.len())
+}
+
+/// Lights up the air round `at` for a moment, `size` metres each way. `bright` is about 1.
+pub fn Glows.flash(mut g: Glows, at: math.Vec3, size: f32, color: math.Vec3, bright: f32 = 1.0, life: f32 = 0.35) {
+    let much = 0.146 * bright * if g.calm { 0.18 } else { 1.0 }
+    g.glow(at, math.Vec3.ZERO, size * 0.6, size * 0.5, if g.calm { 0.85 } else { life }, color.scale(much), if g.calm { 0.33 } else { 0.125 })
+}
+
+/// A soft light for this frame only, such as where a gun points. There can be four.
+pub fn Glows.spot(mut g: Glows, at: math.Vec3, size: f32, color: math.Vec3) {
+    if g.spotted >= 4 { return }
+    g.spots[g.spotted] = Glow { at, size, age: 0.0, life: 1.0, tint: color }
+    g.spotted += 1
+}
+
+pub fn Glows.clear(mut g: Glows) { for i in 0..g.all.len() { g.all[i].age = g.all[i].life } }
+
+/// How many there are.
+pub fn Glows.live(g: Glows) -> u64 {
+    let n: u64 = 0
+    for h in g.all { if h.age < h.life { n += 1 } }
+    n
+}
+
+/// Puts one that is alive where it is now, turned to the eye.
+priv fn Glows.put(mut g: Glows, h: Glow, eye: math.Vec3) {
+    let u = h.age / h.life
+    let come = if u < h.rise { u / h.rise } else { 1.0 }
+    let c = h.tint.scale((1.0 - u) * (1.0 - u) * come)
+    // A tint goes no higher than 1. The rest of it is its own number.
+    let top = larger(larger(c.x, c.y), larger(c.z, 0.0001))
+    g.pool.put(Stamp { at: h.at, rot: bxr.ui.facing(h.at, eye), size: math.Vec3.splat(h.size + h.grow * std.f32.sqrt(u)), tint: bxr.rgba(c.x / top, c.y / top, c.z / top, 1.0), param: top - 1.0 })
+}
+
+/// Moves and draws them, turned to the eye. Call it once a frame, after what adds to them.
+pub fn Glows.step(mut g: Glows, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+    let spots = g.spotted
+    g.spotted = 0
+    for i in 0..spots + g.all.len() {
+        let h = if i < spots { g.spots[i] } else { g.all[i - spots] }
+        if h.age >= h.life { continue }
+        if i >= spots {
+            h.age += dt
+            h.at = h.at.add(h.vel.scale(dt))
+            h.vel = h.vel.scale(1.0 - smaller(2.0 * dt, 1.0))
+            g.all[i - spots] = h
+            if h.age >= h.life { continue }
+        }
+        g.put(h, eye)
+    }
+    g.pool.draw(mut w)
+}
+
+/// A disc of light one metre in radius that fades to nothing at its edge, facing +Z. Its normals are what makes
+/// `SHADE_GLOW` fade.
+@inline(never)
+priv fn disc(round: bool) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rings: u32 = 9
+    let sides: u32 = 22
+    for r in 0..rings + 1 {
+        let far = r.to_f32() / rings.to_f32()
+        // To the power of 1.5, or 1.75: so softly that the bright ones show no edge either. `pow` is large.
+        let left = 1.0 - if round { far * far } else { far }
+        let b = left * std.f32.sqrt(left) * if round { 1.0 } else { std.f32.sqrt(std.f32.sqrt(left)) }
+        for s in 0..sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let away = std.f32.sqrt(1.0 - b * b)
+            let _ = m.vertex(v3(cs * far, sn * far, 0.0), v3(-sn * away, cs * away, b), 0.5, 0.5)
+            if r == 0 { continue }
+            // To the ring inside it, of which the first is all one point.
+            let a = r * sides + s
+            let next = r * sides + (s + 1) % sides
+            for t in [(a - sides, a, next), (a - sides, next, next - sides)] { if r > 1 || t.1 == a { m.triangle(t.0, t.1, t.2) } }
+        }
+    }
+    m
+}

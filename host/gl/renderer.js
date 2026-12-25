@@ -8,8 +8,8 @@ import { OVERLAY_DEPTH, OVERLAY_MATERIALS, SLOTS } from '../overlay.js';
 import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
-  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_LAMP, KEY_MADE, KEY_MORPH, KEY_MULTIVIEW,
-  KEY_ROUND, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey, shadeOf,
+  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CARD, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_LAMP, KEY_LOOKS, KEY_MADE, KEY_MORPH,
+  KEY_MULTIVIEW, KEY_ROUND, KEY_SOFT, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey, shadeOf, takesLooks,
 } from './shaders.js';
 import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
@@ -131,6 +131,8 @@ export class GLRenderer {
     gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
     // The sky can be the first thing drawn, and its program names this block without reading it.
     gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.materialBuffer, 0, abi.MATERIAL_STRIDE * 4);
+    /** The world's materials without the gaps, for meshes whose vertices choose among them. Made when one is there. */
+    this.looksBuffer = null;
     this.empty = gl.createVertexArray();
     this.#stale = true;
     this.#warmed = 0;
@@ -191,7 +193,20 @@ export class GLRenderer {
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.materialBuffer);
     // New storage, because the last frame may still be reading the old.
     gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
+    this.#gatherLooks();
     this.#stale = true;
+  }
+
+  #gatherLooks() {
+    const { gl, table, keys } = this;
+    if (!keys.subarray(0, this.#count).some((key) => key & KEY_LOOKS)) return;
+    this.looks ??= new Float32Array(abi.MAX_MATERIALS * abi.MATERIAL_STRIDE);
+    for (let i = 0; i < this.#count; i++) {
+      for (let k = 0; k < abi.MATERIAL_STRIDE; k++) this.looks[i * abi.MATERIAL_STRIDE + k] = table[i * MATERIAL_FLOATS + k];
+    }
+    this.looksBuffer ??= gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.looksBuffer);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.looks, gl.DYNAMIC_DRAW);
   }
 
   setOverlayMesh(id, vertices, indices) {
@@ -221,7 +236,8 @@ export class GLRenderer {
     // Smoother than this and the highlight's peak leaves the range of a 16-bit float.
     table[at + abi.MAT_ROUGHNESS] = Math.max(table[at + abi.MAT_ROUGHNESS], 0.1);
     const p = at + abi.MAT_PARAMS;
-    if (shade === abi.SHADE_GLOW) {
+    if (shade === abi.SHADE_GLOW && flags & abi.MATF_SOFT) table[p + 2] ||= 1;
+    else if (shade === abi.SHADE_GLOW) {
       table[p] ||= 1.8; // rim strength
       table[p + 1] ||= 2.5; // rim sharpness
     } else if (shade === abi.SHADE_GRID) {
@@ -246,7 +262,10 @@ export class GLRenderer {
       | (flags & abi.MATF_MORPH ? KEY_MORPH : 0)
       | (flags & abi.MATF_ROUND ? KEY_ROUND : 0)
       | (flags & abi.MATF_LAMP ? KEY_LAMP : 0)
+      | (flags & abi.MATF_SOFT ? KEY_SOFT : 0)
+      | (flags & abi.MATF_CARD ? KEY_CARD : 0)
       | (shade === abi.SHADE_LIT && flags & abi.MATF_CUT ? KEY_CUT : 0);
+    if (flags & abi.MATF_LOOKS && takesLooks(this.keys[i])) this.keys[i] |= KEY_LOOKS;
     if (letters) this.textures.loadFont();
     if (isSurface(abi, shade)) this.textures.needNoise();
   }
@@ -528,7 +547,8 @@ export class GLRenderer {
       return false;
     }
     this.#material = i;
-    gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.materialBuffer, i * ALIGN, abi.MATERIAL_STRIDE * 4);
+    if (this.keys[i] & KEY_LOOKS) gl.bindBufferBase(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.looksBuffer);
+    else gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.materialBuffer, i * ALIGN, abi.MATERIAL_STRIDE * 4);
     if (this.textureIds[i] !== 0) {
       const texture = this.textures.get(this.textureIds[i]);
       if (texture !== this.#texture) {

@@ -41,6 +41,24 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 6. **Measure on the device.** Numbers from a laptop only compare one build with another, and are
    never published as headset numbers. [`tools/measure.mjs`](TOOLS.md#what-it-costs-to-draw) does that.
 
+### Fewer draws and triangles
+
+- **`World.join(pieces)`** makes one mesh of still things in different materials, and nothing looks different: each vertex
+  names its material. Things of one shade join, and for `SHADE_MADE` of one pattern. Colours can still be changed with
+  `update_material`. A pixel costs a little more than with one material, so join what would be many draws, not two.
+  With `plain` it also leaves out patterns and varnish: that is for far shapes.
+- **`World.set_far(near, far, metres)`** draws a thing as something plainer from a distance on, for `spawn_batch` with
+  `set_batch_far`. The entities stay what they were, so hiding, moving and picking them works as before.
+- **`Mesh.coarse(cell)`** makes such a shape. **`Mesh.seen_from(eyes)`** takes out triangles that turn their back on
+  everywhere a player can be, and **`Mesh.leave_out`** any others.
+- **`bxr.halo(light, power)`** on a `bxr.geo.soft_disc(0.5)` is a soft light of 8 triangles that faces the eye.
+- **`Material.see_through()`** for smoke, panes and shadows. `MATF_BLEND` alone hides what is drawn after it behind it.
+
+```blood
+for p in w.join(pieces) { let e = w.spawn(w.mesh(p.mesh.clone()), p.material, at) }
+w.set_far([tree], [bxr.Shape { mesh: w.mesh(m.coarse(0.2)), material: bark }], 12.0)
+```
+
 ## The bridge between headsets
 
 | | Quest 3, Quest 2 | Galaxy XR | XREAL Aura | Original Quest |
@@ -83,6 +101,7 @@ name a wheel or a right click should ask `Frame.device` first: it is `DEVICE_PHO
 | `engine/workshop` | `bxr.workshop` | [Rooms, machines and things that break](WORKSHOP.md) |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks, and [legs that walk](WORLDS.md#creatures) |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, [getting about](#getting-about), and [the hands people see](#hands) |
+| `engine/play` | `bxr.play` | Time that slows, a pause, hits that are felt, sparks and chips, and menus with several screens: [PLAY.md](PLAY.md) |
 | `engine/arms` | `bxr.arms` | A gun in each hand, what shots do, and the dead who come for the player: [ARMS.md](ARMS.md) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
@@ -110,7 +129,7 @@ name a wheel or a right click should ask `Frame.device` first: it is `DEVICE_PHO
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
 other beyond that. The exceptions are `bxr.solid`, which lets hands use what is in `bxr.phys`, `bxr.bricks`, whose loose bricks fall in it, `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
-`bxr.model`, `bxr.arms`, which uses `bxr.anim`, `bxr.interact` and `bxr.ui`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
+`bxr.model`, `bxr.play`, which uses `bxr.anim`, `bxr.interact` and `bxr.ui`, `bxr.arms`, which uses those and `bxr.play`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
 contains the last three.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
@@ -218,8 +237,9 @@ yet, so it is an opt-in until it has been measured on a headset. A canvas can't 
 browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 
 A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
-because `param` starts at 0. Its third parameter fades it where it turns away from
-the eye, so with `MATF_ADDITIVE` a sphere becomes a soft light without an edge. `TEXT` and `GRID` always blend and never write depth.
+because `param` starts at 0. With `MATF_SOFT` its uv says how bright each point is, so a soft light is a flat
+piece of a few triangles, and `MATF_CARD` turns that to the eye. Without it the third parameter fades it where it turns
+away from the eye. `TEXT` and `GRID` always blend and never write depth.
 
 Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
 its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.

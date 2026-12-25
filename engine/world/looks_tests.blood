@@ -1,0 +1,159 @@
+namespace bxr
+
+// Meshes 0 and 1 are the near and the far one.
+fn shown_mesh(b: Buffers) -> u32 { if b.out[bxr.abi.OUT_DRAWS] == 0 { 99 } else { b.draws[bxr.abi.DRAW_MESH] } }
+
+fn eye_at(z: f32) -> bxr.input.Frame {
+    let f = looking_ahead()
+    f.head.pos = math.Vec3.new(0.0, 0.0, z)
+    f.views[0].view = math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -z))
+    f
+}
+
+test "a far shape comes and goes with the distance to the ball around it, with some slack" {
+    let w = World.new()
+    let near = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let far = w.mesh(bxr.geo.quad(1.0, 1.0))
+    let plain = w.material(Material {})
+    let red = w.material(Material { color: math.Vec3.X })
+    let e = w.spawn(near, plain, math.Vec3.ZERO)
+    w.set_scale(e, math.Vec3.splat(2.0))
+    w.set_far([e], [Shape { mesh: far, material: red }], 10.0)
+    let b = buffers()
+    // The ball around it ends at 1.73.
+    for (z, mesh) in [(5.0f32, 0u32), (11.6, 0), (11.8, 1), (10.9, 1), (10.6, 0), (11.6, 0), (60.0, 1), (3.0, 0)] {
+        run(mut w, eye_at(z), mut b)
+        assert shown_mesh(b) == mesh
+        assert b.draws[bxr.abi.DRAW_MATERIAL] == mesh
+        assert b.out[bxr.abi.OUT_CULLED] == 0
+        assert w.mesh_of(e) == near && w.material_of(e) == plain
+    }
+    run(mut w, eye_at(30.0), mut b)
+    // The host may ask twice.
+    run(mut w, eye_at(30.0), mut b)
+    assert shown_mesh(b) == 1
+    w.set_shown(e, false)
+    run(mut w, eye_at(30.0), mut b)
+    assert shown_mesh(b) == 99
+    w.set_shown(e, true)
+    run(mut w, eye_at(30.0), mut b)
+    assert shown_mesh(b) == 1
+    w.set_far([e], [Shape { mesh: far, material: red }], 0.0)
+    run(mut w, eye_at(30.0), mut b)
+    assert shown_mesh(b) == 0
+}
+
+test "it hides with its owner and moves with it" {
+    let w = World.new()
+    let near = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let far = w.mesh(bxr.geo.quad(1.0, 1.0))
+    let plain = w.material(Material {})
+    let owner = w.spawn(near, plain, math.Vec3.new(0.0, 500.0, 0.0))
+    let e = w.spawn(near, plain, math.Vec3.ZERO)
+    w.set_parent(e, .Some(owner))
+    w.set_pos(e, math.Vec3.new(0.0, -500.0, 0.0))
+    w.set_far([e], [Shape { mesh: far, material: plain }], 10.0)
+    let b = buffers()
+    run(mut w, eye_at(20.0), mut b)
+    assert shown_mesh(b) == 1
+    w.set_shown(owner, false)
+    run(mut w, eye_at(20.0), mut b)
+    assert shown_mesh(b) == 99
+    w.set_shown(owner, true)
+    w.set_pos(e, math.Vec3.new(0.0, -500.0, 12.0))
+    run(mut w, eye_at(20.0), mut b)
+    assert shown_mesh(b) == 0
+    // Whoever takes its slot has nothing to do with it.
+    w.despawn(e)
+    let other = w.spawn(near, plain, math.Vec3.ZERO)
+    assert other.slot == e.slot
+    run(mut w, eye_at(20.0), mut b)
+    assert shown_mesh(b) == 0
+}
+
+test "the entities of one thing become far together, by the ball around all of them" {
+    let w = World.new()
+    let plain = w.material(Material {})
+    let long = w.mesh(bxr.geo.cuboid(math.Vec3.new(1.0, 1.0, 9.0)))
+    let knob = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let far = w.mesh(bxr.geo.quad(1.0, 1.0))
+    let all = [w.spawn(knob, plain, math.Vec3.ZERO), w.spawn(long, plain, math.Vec3.ZERO)]
+    w.set_far(all, [Shape { mesh: far, material: plain }], 10.0)
+    let b = buffers()
+    // Its end is at 4.5, though that of the first is at 0.5.
+    run(mut w, eye_at(14.0), mut b)
+    assert b.out[bxr.abi.OUT_TRIANGLES] == 24
+    run(mut w, eye_at(15.0), mut b)
+    assert b.out[bxr.abi.OUT_TRIANGLES] == 2
+}
+
+test "a batch is far one by one, small things vanish, and a warm frame does not allocate" {
+    let w = World.new()
+    let near = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.1)))
+    let far = w.mesh(bxr.geo.quad(0.1, 0.1))
+    let plain = w.material(Material {})
+    let all = w.spawn_batch(near, plain, 8)
+    let at = w.positions(all)
+    for i in 0..8u64 { at[i] = math.Vec3.new(0.0, 0.0, -4.0 * i.to_f32()) }
+    w.set_batch_far(all, .Some(Shape { mesh: far, material: plain }), 10.0)
+    let e = w.spawn(near, plain, math.Vec3.ZERO)
+    w.set_far([e], [], 10.0)
+    let b = buffers()
+    let f = eye_at(5.0)
+    run(mut w, f, mut b)
+    assert b.out[bxr.abi.OUT_DRAWS] == 2 && b.out[bxr.abi.OUT_INSTANCES] == 9
+    assert b.out[bxr.abi.OUT_TRIANGLES] == 3 * 12 + 6 * 2
+    let g = eye_at(11.0)
+    let before = std.perf.heap_allocs()
+    run(mut w, g, mut b)
+    assert b.out[bxr.abi.OUT_INSTANCES] == 8 && b.out[bxr.abi.OUT_CULLED] == 1
+    assert b.out[bxr.abi.OUT_TRIANGLES] == 8 * 2
+    assert std.perf.heap_allocs() == before
+}
+
+test "what stands still is joined by what one draw can show, and keeps its material" {
+    let w = World.new()
+    let made = Material { shade: bxr.abi.SHADE_MADE }
+    let ids = [
+        w.material(Material {}), w.material(Material { roughness: 0.2 }), w.material(Material { flags: bxr.abi.MATF_BLEND })
+        w.material(made), w.material(Material { params: math.Vec4.new(0.0, 3.0, 1.0, 1.0), ..made }), w.material(Material { texture: 7 })
+        w.material(Material { params: math.Vec4.new(0.0, 3.0, 2.0, 1.0), ..made }), w.material(Material { metallic: 1.0, ..made })
+    ]
+    let pieces: Vec<Piece> = []
+    for id in ids { pieces.push(Piece { mesh: bxr.geo.cuboid(math.Vec3.ONE), material: id }) }
+    pieces.push(Piece { mesh: bxr.geo.Mesh.new(), material: ids[0] })
+    let all = w.join(pieces)
+    // Plain ones, glass, two without a pattern, two with one, and a picture.
+    assert all.len() == 5
+    let triangles: u64 = 0
+    for p in all {
+        triangles += p.mesh.triangle_count()
+        let one = p.mesh.triangle_count() == 12
+        assert one == (p.material == ids[2] || p.material == ids[5])
+        assert one != ((w.material_at(p.material).flags & bxr.abi.MATF_LOOKS) != 0)
+        if !one {
+            let (a, b) = (p.mesh.look_of(0).to_u64(), p.mesh.look_of(47).to_u64())
+            assert a != b
+            assert w.material_at(ids[a]).shade == w.material_at(p.material).shade
+            assert w.material_at(ids[a]).params.y == w.material_at(p.material).params.y
+        }
+    }
+    assert triangles == 8 * 12
+    // Again costs no more materials.
+    let n = w.material_count()
+    let _ = w.join(pieces)
+    assert w.material_count() == n
+    // One more, the plainest there is, for all of `SHADE_MADE`.
+    assert w.join(pieces, true).len() == 4 && w.material_count() == n + 1
+    assert w.join(pieces, true).len() == 4 && w.material_count() == n + 1
+    assert w.join(pieces).len() == 5 && w.material_count() == n + 1
+}
+
+test "short words for light and for glass set all that belongs to them" {
+    let h = halo(math.Vec3.X, 4.0)
+    assert h.flags == bxr.abi.MATF_SOFT | bxr.abi.MATF_CARD | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
+    assert h.params == math.Vec4.new(0.0, 1.0, 4.0, 0.0)
+    let glass = Material { flags: bxr.abi.MATF_TWO_SIDED, roughness: 0.1 }.see_through()
+    assert glass.flags == bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE && glass.roughness == 0.1
+    assert glass.see_through().flags == glass.flags
+}

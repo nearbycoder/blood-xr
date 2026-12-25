@@ -1,0 +1,174 @@
+/// Materials for light and for glass, many still things in few draws, and plainer shapes for what is far away.
+namespace bxr
+
+/// A soft light that is added to what is behind it and always faces the eye, for [`bxr.geo.soft_disc`]: round a
+/// lamp, a candle, a spark. `light` is how bright its middle is. It is a ball of light that thins towards its
+/// edge, faster with a larger `power`; with a `round` of 0 it comes to a point in the middle, as a glare does.
+/// ```
+/// let glow = w.spawn(w.mesh(bxr.geo.soft_disc(0.5)), w.material(bxr.halo(warm.scale(0.3), 3.0)), lamp)
+/// w.set_scale(glow, math.Vec3.splat(0.2))
+/// ```
+pub fn halo(light: math.Vec3, power: f32 = 3.0, round: f32 = 1.0) -> Material {
+    Material {
+        shade: bxr.abi.SHADE_GLOW, layer: 2, emissive: light, params: math.Vec4.new(0.0, round, power, 0.0)
+        flags: bxr.abi.MATF_SOFT | bxr.abi.MATF_CARD | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
+    }
+}
+
+/// The same material, but one sees through it as far as its opacity says, to everything behind it. With
+/// `bxr.abi.MATF_BLEND` alone it hides what is drawn after it, though it is behind: that is right for a closed
+/// thing whose own back shouldn't show, and wrong for smoke, panes, shadows and pictures with clear parts.
+pub fn Material.see_through(m: Material) -> Material {
+    Material { flags: m.flags | bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, ..m }
+}
+
+/// A mesh and what it is made of.
+pub struct Piece {
+    pub mesh: bxr.geo.Mesh
+    pub material: MaterialId
+}
+
+/// Puts what stands still together in as few meshes as it can, and nothing looks different: one for all that is
+/// `SHADE_LIT`, one for each pattern of `SHADE_MADE`, one for `SHADE_WORN`, and so on. Each vertex names its
+/// material (see `bxr.abi.MATF_LOOKS`), so `update_material` still works on every one of them. What can't be
+/// joined, because it is see-through, has a picture of its own, bends or morphs, comes back as it was.
+///
+/// The pieces must be in one space and move, hide and be picked as one. With `plain`, patterns of `SHADE_MADE`
+/// are left out and all of those are one mesh: for what is only seen from afar. Do this once, while loading.
+/// ```
+/// for p in w.join(pieces) { let e = w.spawn(w.mesh(p.mesh.clone()), p.material, at) }
+/// ```
+pub fn World.join(mut w: World, pieces: [Piece], plain: bool = false) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let done: Vec<bool> = Vec.filled(pieces.len, false)
+    for i in 0..pieces.len {
+        if done[i] || pieces[i].mesh.vertex_count() == 0 { continue }
+        let like = w.material_at(pieces[i].material)
+        let whole = pieces[i].mesh.clone()
+        let more: u64 = 0
+        for k in i + 1..pieces.len {
+            if done[k] || pieces[k].mesh.vertex_count() == 0 || !alike(like, w.material_at(pieces[k].material), plain) { continue }
+            if more == 0 { whole.look(pieces[i].material.raw) }
+            let part = pieces[k].mesh.clone()
+            part.look(pieces[k].material.raw)
+            whole.append(part)
+            done[k] = true
+            more += 1
+        }
+        out.push(Piece { mesh: whole, material: if more == 0 { pieces[i].material } else { looks(mut w, like, plain) } })
+    }
+    out
+}
+
+/// The material of a mesh whose vertices name others. One serves every mesh of the same kind.
+priv fn looks(mut w: World, like: Material, plain: bool) -> MaterialId {
+    for i in 0..w.material_count() {
+        let id = MaterialId { raw: i.to_u32() }
+        let m = w.material_at(id)
+        if m.flags & bxr.abi.MATF_LOOKS == 0 { continue }
+        m.flags ^= bxr.abi.MATF_LOOKS
+        if alike(like, m, plain) && (!plain || like.shade != bxr.abi.SHADE_MADE || pattern(m) == PLAIN) { return id }
+    }
+    let p = like.params
+    // White, so that a tint of the whole is what somebody who paints it in the editor asked for.
+    w.material(Material { flags: like.flags | bxr.abi.MATF_LOOKS, color: math.Vec3.ONE, params: math.Vec4.new(p.x, if plain { PLAIN.to_f32() } else { p.y }, p.z, p.w), ..like })
+}
+/// The pattern of `SHADE_MADE` that has neither pattern nor varnish, and so costs least.
+const PLAIN: u32 = 17
+
+priv fn pattern(m: Material) -> u32 { if m.shade == bxr.abi.SHADE_MADE { m.params.y.to_u32() } else { 0 } }
+
+/// Whether one draw can show both.
+priv fn alike(a: Material, b: Material, plain: bool) -> bool {
+    a.shade == b.shade && a.flags == b.flags && a.texture == b.texture && joins(a) && joins(b) && (plain || pattern(a) == pattern(b))
+}
+
+priv fn joins(m: Material) -> bool {
+    let fine = bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_LAMP | bxr.abi.MATF_FAR
+    if (m.flags | fine) != fine { return false }
+    m.shade == bxr.abi.SHADE_WORN || m.shade == bxr.abi.SHADE_MADE
+        || m.texture == 0 && (m.shade == bxr.abi.SHADE_LIT || m.shade == bxr.abi.SHADE_GLOW || m.shade == bxr.abi.SHADE_UNLIT)
+}
+
+/// A mesh and a material that are in the world already.
+@derive(Copy)
+pub struct Shape { pub mesh: MeshId, pub material: MaterialId }
+
+/// What a slot turns into when the eyes are more than `metres` from the ball around it. While a frame is
+/// written, `was` keeps what it is from near.
+@derive(Copy)
+struct Far {
+    slot: u32
+    gen: u32
+    group: u32
+    metres: f32
+    middle: math.Vec3
+    radius: f32
+    now: bool = false
+    was: u32 = 0
+}
+
+/// Draws a thing as `far` while the eyes are more than `metres` from the ball around it, and as itself again a
+/// little nearer than that, so that nobody who stands there sees it flicker. After a jump it is right at once.
+/// `near` is every entity it is made of; they must stand, turn and grow as one. `far` can't be more shapes than
+/// that, and with none the thing is gone when it is far. Say it again to change it, with 0 metres to end it.
+///
+/// Only the picture changes: [`World.mesh_of`], [`World.pick`] and all else still know the near shape, and
+/// hiding, moving and tinting work as ever. [`bxr.geo.Mesh.coarse`] and [`World.join`] with `plain` make far
+/// shapes. Look at the moment it changes, not at the shape from near.
+/// ```
+/// w.set_far([tree], [bxr.Shape { mesh: w.mesh(m.coarse(0.2)), material }], 12.0)
+/// ```
+pub fn World.set_far(mut w: World, near: [Entity], far: [Shape], metres: f32) {
+    assert far.len <= near.len
+    let box = math.Aabb.EMPTY
+    for e in near {
+        let m = w.meshes[w.mesh_of(e).raw.to_u64()]
+        box = math.Aabb { min: box.min.min(m.lo), max: box.max.max(m.hi) }
+    }
+    for k in 0..near.len {
+        let i = slot(w, near[k])
+        let group = if k < far.len { group_of(mut w, far[k].mesh, far[k].material) } else { nothing(mut w) }
+        from_afar(mut w, i, group, metres, box)
+    }
+}
+
+/// [`World.set_far`] for everything in a batch, each by its own distance.
+pub fn World.set_batch_far(mut w: World, b: Batch, far: Option<Shape>, metres: f32) {
+    let r = members(w, b)
+    let group = if far is .Some(s) { group_of(mut w, s.mesh, s.material) } else { nothing(mut w) }
+    for i in r.first.to_u64()..(r.first + r.count).to_u64() {
+        if w.gen[i] == 0 { continue }
+        let m = w.meshes[w.groups[w.group[i].to_u64()].mesh.to_u64()]
+        from_afar(mut w, i, group, metres, math.Aabb { min: m.lo, max: m.hi })
+    }
+}
+
+priv fn nothing(mut w: World) -> u32 { let none = w.mesh(bxr.geo.Mesh.new()); group_of(mut w, none, MaterialId { raw: 0 }) }
+
+priv fn from_afar(mut w: World, i: u64, group: u32, metres: f32, box: math.Aabb) {
+    let known = w.fars.find_index { f => f.slot.to_u64() == i } ?? w.fars.len()
+    let far = Far { slot: i.to_u32(), gen: if metres > 0.0 { w.gen[i] } else { 0 }, group, metres, middle: box.min.add(box.max).scale(0.5), radius: box.min.distance(box.max) * 0.5 }
+    if known == w.fars.len() { w.fars.push(far) } else { w.fars[known] = far }
+}
+
+/// Makes plain what is far, for as long as this frame is written, and afterwards what it was. All of it in one
+/// function that isn't copied anywhere, since every world carries it.
+@inline(never)
+fn swap_fars(mut w: World, eye: math.Vec3, back: bool) {
+    for k in 0..w.fars.len() {
+        let f = w.fars[k]
+        let i = f.slot.to_u64()
+        if w.gen[i] != f.gen { continue }
+        if !back {
+            let scale = w.scale[i]
+            let away = eye.sub(w.pos[i]).distance(w.rot[i].mul_vec3(f.middle.mul(scale))) - stretch(f.radius, scale)
+            f.now = away > if f.now { f.metres * 0.9 } else { f.metres }
+            f.was = w.group[i]
+            w.fars[k] = f
+        }
+        if !f.now { continue }
+        w.group[i] = if back { f.was } else { f.group }
+        refresh(mut w, i)
+    }
+}

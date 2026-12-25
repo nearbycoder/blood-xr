@@ -2,8 +2,6 @@
 /// were won.
 namespace nightwatch
 
-priv const POPS: u64 = 6
-
 pub struct Page {
     /// Counting down after a pause.
     big: bxr.ui.Text
@@ -11,8 +9,7 @@ pub struct Page {
     score: bxr.ui.Text
     /// What each hit is multiplied by, beside the score.
     times: bxr.ui.Text
-    pops: Vec<Pop> = []
-    next: u64 = 0
+    pops: bxr.ui.Pops
     /// Seconds the caption has been up.
     age: f32 = 0.0
     /// A caption that the game set, as against a hint.
@@ -20,11 +17,7 @@ pub struct Page {
     shown_score: i64 = -1
     hint: u32 = 99
     wide: f32 = 0.0
-    /// The number that is up, and none at 9.
-    counted: u32 = 9
 }
-
-priv struct Pop { text: bxr.ui.Text, at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0 }
 
 /// From one line of a caption to the next, in radians.
 priv const LINE: f32 = 0.048
@@ -39,13 +32,11 @@ pub fn Page.new(mut w: bxr.World) -> Page {
         line: bxr.ui.Text.new(mut w, kit, "", o, style, 90)
         score: bxr.ui.Text.new(mut w, kit, "", o, style, 9)
         times: bxr.ui.Text.new(mut w, kit, "", o, style, 2)
+        pops: bxr.ui.Pops.new(mut w, kit.words(), 6, "+00000")
     }
     p.big.show(mut w, false)
-    for _ in 0..POPS {
-        let t = bxr.ui.Text.new(mut w, kit, "", o, bxr.ui.TextStyle { color: 0xffd9a0, ..style }, 6)
-        t.show(mut w, false)
-        p.pops.push(Pop { text: t })
-    }
+    // Before the lanterns and their poles.
+    p.pops.reach = 1.0
     p
 }
 
@@ -56,13 +47,10 @@ fn Game.say(mut g: Game, mut w: bxr.World, s: str) {
     g.page.hint = 99
 }
 
-fn Game.pop(mut g: Game, mut w: bxr.World, at: math.Vec3, points: i64) {
-    let i = g.page.next
-    g.page.next = (i + 1) % POPS
-    g.page.pops[i].at = at
-    g.page.pops[i].age = 0.0
-    g.page.pops[i].text.set_int(mut w, "+", points)
-    g.page.pops[i].text.show(mut w, true)
+/// Three, two, one, where the eyes are, and nothing at 0.
+fn Page.count(mut p: Page, mut w: bxr.World, n: u32) {
+    p.big.show(mut w, n > 0)
+    if n > 0 { p.big.set_int(mut w, "", n.to_i64()) }
 }
 
 priv const HINTS: [str; 4] = [
@@ -101,13 +89,12 @@ fn Game.write_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         g.page.score.set_style(mut w, bxr.ui.TextStyle { size: size * 0.86, wrap: 0.0, ..style })
         g.page.times.set_style(mut w, bxr.ui.TextStyle { size: size * 0.86, color: 0xffd9a0, wrap: 0.0, ..style })
         g.page.big.set_style(mut w, bxr.ui.TextStyle { size: size * 4.0, wrap: 0.0, ..style })
-        for i in 0..POPS { g.page.pops[i].text.set_style(mut w, bxr.ui.TextStyle { size: bxr.ui.size_for_angle(1.0, 1.3), color: 0xffd9a0, ..style }) }
     }
     g.page.age += dt
     let waiting = g.night.phase == .Waiting
     if g.page.said && g.page.age > 6.0 && g.night.phase == .Night { g.say(mut w, "") }
     // Above the menu, and gone with it. Whoever has been through a night knows how.
-    let asks = waiting && g.menu.screen == .Main
+    let asks = waiting && g.menu.screens.screen == .Main
     if asks && !g.page.said {
         let hint = g.which_hint(f)
         if hint != g.page.hint {
@@ -115,7 +102,10 @@ fn Game.write_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
             g.page.line.set(mut w, HINTS[hint.to_u64()])
         }
     } else if !asks && g.page.hint != 99 { g.say(mut w, "") }
-    g.write_count(mut w, far)
+    if g.pause.count > 0.0 {
+        let at = g.beneath(0.04, far)
+        g.page.big.place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, g.eye) })
+    }
     // The words hang from their middle, so more lines than two would climb into the title.
     let more = std.f32.max(g.page.line.block.lines.to_f32() - 2.0, 0.0) * LINE
     let line_at = if asks { g.beneath(if f.mode == bxr.abi.MODE_FLAT { std.f32.atan(0.17 * f.half_view().1) } else { 0.17 }, far) } else { g.beneath(0.272 + more * 0.5, far) }
@@ -126,30 +116,7 @@ fn Game.write_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     g.page.times.place(mut w, bxr.input.Pose { pos: score_at.add(side), rot: bxr.ui.facing(score_at, g.eye) })
     g.write_score(mut w, waiting)
 
-    for i in 0..POPS {
-        let age = g.page.pops[i].age
-        if age > 1.1 { continue }
-        g.page.pops[i].age = age + dt
-        if age + dt > 1.1 { g.page.pops[i].text.show(mut w, false); continue }
-        // The words were sized for one metre away. Bringing them near keeps them that big anywhere.
-        let to = g.page.pops[i].at.sub(g.eye)
-        let long = std.f32.max(to.length(), 0.1)
-        let place = g.eye.add(to.scale(1.0 / long)).add(math.Vec3.Y.scale(0.05 + 0.05 * bxr.anim.ease(.OutCubic, age)))
-        g.page.pops[i].text.place(mut w, bxr.input.Pose { pos: place, rot: bxr.ui.facing(place, g.eye) })
-    }
-}
-
-/// Three, two, one, where the eyes are.
-priv fn Game.write_count(mut g: Game, mut w: bxr.World, far: f32) {
-    let n = if g.paused { 0 } else { std.f32.ceil(g.count).to_u32() }
-    if n != g.page.counted {
-        g.page.counted = n
-        g.page.big.show(mut w, n > 0)
-        if n > 0 { g.page.big.set_int(mut w, "", n.to_i64()) }
-    }
-    if n == 0 { return }
-    let at = g.beneath(0.04, far)
-    g.page.big.place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, g.eye) })
+    g.page.pops.step(mut w, g.eye, dt, !g.menu.up())
 }
 
 priv fn Game.write_score(mut g: Game, mut w: bxr.World, waiting: bool) {
