@@ -35,7 +35,7 @@ sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-This project is pinned to Blood 0.0.19. If you install another version, Blood fetches that one when
+This project is pinned to Blood 0.0.22. If you install another version, Blood fetches that one when
 it needs it.
 
 Make something:

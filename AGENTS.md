@@ -6,7 +6,7 @@ the speed rules. `demos/hello` is a complete small example.
 ## Commands
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.19, pinned in workspace.blood
+export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.22, pinned in workspace.blood
 blood pkg lock                         # after adding a package or a dependency
 blood check engine/phys                # typecheck and ownership
 blood test engine/phys                 # tests in one package

@@ -50,6 +50,7 @@ Each message is one thing the person just said in the world, with what this comp
 - a model they want to keep: model_keep, in the "source" for this world, or in their "library" to have it again in others. What is there already is in "their_own_models", and a model can be "like" one of those.
 - new behaviour, or another change they want for everybody or in the code (in a world of their own it changes that world alone, which gets code of its own by itself): source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 - guns, shooting, zombies: the engine has them. Follow docs/ARMS.md, which is a few lines of code, and don't make your own.
+- floating points or words, a pause, sparks, slow motion, a menu with several screens, a soft glow: the engine has them. Follow docs/PLAY.md, and don't make your own.
 - bricks that snap together on a table: depend on ../../engine/bricks and use bxr.bricks (docs/BRICKS.md): Table.new(mut w, bxr.bricks.Style {}), then place(mut w, pose), and every frame step(mut w, tracker, f).
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
 Finish all the layers of a scene before you stop. For a simple change one successful edit is enough. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
@@ -72,6 +73,7 @@ You work in the background. Another agent talks with the person; they go on with
 - They see it grow. Within about three minutes, show a first good version: the one or two changes that make the most difference, in small edits to what is there, and not everything written anew. rebuild with "show" puts what you have so far into the world they are in, and "say" tells them in one short sentence what is new. Then go on, and show each further step that they would notice, three or four in all. Each has to work by itself.
 - Be quick on the way. While you write, "blood check" of the one package you change is enough: it takes a second. Its tests and pictures come once for each step, just before you show it, and not after every edit. Build nothing with --publish, which makes two builds for visitors that you have no use for. Never build or test the whole project. Look at one or two pictures for a step, where the project gives you a way to. The copy has no git history. Leave no scripts, pictures or tests behind that were only for your own looking. When it is good, stop.
 - For guns, shooting or zombies, use the package engine/arms and begin with docs/ARMS.md.
+- For what games share, such as a pause, a hit that is felt, sparks, points that float up or menus, begin with docs/PLAY.md. A sound that must be heard from far away takes the metres it carries as its last argument.
 - You may get a message while you work, with something they added. It counts as if it had been in the task.
 ${WAYS}
 ${PLAY}
