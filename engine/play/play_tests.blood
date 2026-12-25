@@ -1,0 +1,456 @@
+namespace bxr.play
+
+const DT: f32 = 1.0 / 90.0
+
+/// A world and what it sends the host, frame by frame.
+struct Bench { w: bxr.World, f: bxr.input.Frame, t: bxr.input.Tracker, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32> }
+
+fn bench() -> Bench {
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = bxr.abi.MODE_VR
+    f.dt = DT
+    f.view_count = 1
+    for i in 0..2u64 {
+        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    }
+    let b = Bench {
+        w: bxr.World.new(), f, t: bxr.input.Tracker.new()
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 64, 0.0), draws: Vec.filled(bxr.abi.DRAW_STRIDE * 64, 0)
+        events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0), env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+    b.end()
+    b
+}
+
+/// Hands this frame's events over.
+fn Bench.end(mut b: Bench) {
+    b.w.finish(b.f, mut b.out, mut b.inst, mut b.draws, mut b.events, mut b.env)
+    b.w.begin()
+}
+
+/// How many events of a kind the last frame had. For hands, `a` is which.
+fn Bench.heard(b: Bench, kind: u32, a: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if b.events[at] == kind && b.events[at + 1] == a { n += 1 }
+    }
+    n
+}
+
+// ── Pace ───────────────────────────────────────────────────────────────────────────────────────
+
+test "time slows quickly, stays slow for as long as asked, and comes back" {
+    let p = Pace.new()
+    assert p.step(DT) == DT
+    p.slow(0.2, 0.5)
+    let game: f32 = 0.0
+    for _ in 0..18u64 { game += p.step(DT) }
+    assert p.flow < 0.25
+    for _ in 0..27u64 { let _ = p.step(DT) }
+    assert p.flow < 0.21
+    for _ in 0..90u64 { let _ = p.step(DT) }
+    assert p.flow > 0.97 && game < 18.0 * DT * 0.6
+}
+
+test "it takes as long in real time at 30 frames a second as at 120" {
+    let ends: [f32; 2] = [0.0; 2]
+    let rates: [f32; 2] = [30.0, 120.0]
+    for i in 0..2u64 {
+        let p = Pace.new()
+        p.slow(0.2, 0.3)
+        for _ in 0..(rates[i] * 0.6).to_u64() { ends[i] += p.step(1.0 / rates[i]) }
+    }
+    assert (ends[0] - ends[1]).abs() < 0.03
+}
+
+test "of two at once the slower wins, and what the game asks for counts too" {
+    let p = Pace.new(60.0, 60.0)
+    p.slow(0.5, 1.0)
+    p.slow(0.2, 0.2)
+    p.slow(0.6, 0.2)
+    for _ in 0..30u64 { let _ = p.step(DT) }
+    assert p.flow < 0.21
+    p.reset()
+    assert p.flow == 1.0 && p.falls == 60.0
+    p.slow(0.5, 1.0)
+    for _ in 0..30u64 { let _ = p.step(DT, 0.1) }
+    assert p.flow < 0.11
+    for _ in 0..90u64 { let _ = p.step(DT, 0.8) }
+    assert (p.flow - 0.8).abs() < 0.01
+}
+
+test "a hit holds the game for a moment, and a hail of them doesn't stop it" {
+    let p = Pace.new()
+    p.hold(0.05)
+    let game: f32 = 0.0
+    for _ in 0..20u64 { game += p.step(DT) }
+    // It lost what the hold took, to a part of a frame.
+    assert (20.0 * DT - game - 0.05 * (1.0 - HELD)).abs() < 0.0005 && p.flow == 1.0
+    game = 0.0
+    for _ in 0..180u64 {
+        p.hold(0.05)
+        game += p.step(DT)
+    }
+    assert game > 180.0 * DT * 0.35
+}
+
+test "without time nothing passes" {
+    let p = Pace.new()
+    p.hold(0.05)
+    for _ in 0..50u64 { assert p.step(0.0) == 0.0 }
+    assert p.held > 0.049
+}
+
+// ── Pause ──────────────────────────────────────────────────────────────────────────────────────
+
+fn Bench.asks(mut b: Bench, mut p: Pause, x: bool = true) -> Option<bool> {
+    b.t.update(b.f)
+    p.asked(b.t, b.f, x)
+}
+
+test "B, X and Escape ask once, however long they are held" {
+    let b = bench()
+    let p = Pause.new()
+    assert b.asks(mut p) is .None
+    for way in 0..3u64 {
+        if way == 0 { b.f.hands[1].buttons = bxr.abi.BTN_SECONDARY } else if way == 1 { b.f.hands[0].buttons = bxr.abi.BTN_PRIMARY } else { b.f.desktop.keys = bxr.abi.KEY_ESCAPE }
+        let asked: u64 = 0
+        for _ in 0..40u64 { if b.asks(mut p) is .Some(on) { asked += 1; assert on } }
+        assert asked == 1
+        b.f.hands[0].buttons = 0
+        b.f.hands[1].buttons = 0
+        b.f.desktop.keys = 0
+        for _ in 0..20u64 { assert b.asks(mut p) is .None }
+    }
+}
+
+test "A and the X that a game keeps for itself ask for nothing, and what was held before counts for nothing" {
+    let b = bench()
+    let p = Pause.new()
+    let _ = b.asks(mut p)
+    b.f.hands[1].buttons = bxr.abi.BTN_PRIMARY
+    b.f.hands[0].buttons = bxr.abi.BTN_PRIMARY
+    for _ in 0..10u64 { assert b.asks(mut p, false) is .None }
+    // Still down when it means a pause again.
+    for _ in 0..10u64 { assert b.asks(mut p) is .None }
+}
+
+test "the headset's menu asks for a pause until there is one, and never for the end of it" {
+    let b = bench()
+    let p = Pause.new()
+    b.f.menu_open = true
+    assert b.asks(mut p) == .Some(true) && b.asks(mut p) == .Some(true)
+    p.stop()
+    for _ in 0..5u64 { assert b.asks(mut p) is .None }
+    b.f.menu_open = false
+    assert b.asks(mut p) is .None && p.on
+    b.f.desktop.keys = bxr.abi.KEY_ESCAPE
+    assert b.asks(mut p) == .Some(false)
+}
+
+test "it counts three, two, one and gives each number once" {
+    let p = Pause.new()
+    assert p.step(DT) is .None && !p.still()
+    p.stop()
+    assert p.still() && p.step(DT) is .None
+    p.go()
+    let said: u32 = 0
+    let frames: f32 = 0.0
+    while p.still() {
+        if p.step(DT) is .Some(n) { said = said * 10 + n + 1 }
+        frames += 1.0
+        assert frames < 400.0
+    }
+    assert said == 4321 && (frames * DT - 3.0 / 1.4).abs() < 0.03 && !p.on
+    assert p.step(DT) is .None
+}
+
+test "paused in the middle of the count, it counts from three again" {
+    let p = Pause.new()
+    p.go()
+    for _ in 0..80u64 { let _ = p.step(DT) }
+    assert p.count < 2.0
+    p.stop()
+    assert p.count == 0.0 && p.still()
+    p.go()
+    assert p.step(DT) == .Some(3)
+    p.clear()
+    assert !p.still() && p.step(DT) is .None
+}
+
+// ── Pulses ─────────────────────────────────────────────────────────────────────────────────────
+
+test "a buzz comes when it should, as often as it should, in the right hand" {
+    let b = bench()
+    let p = Pulses.new()
+    p.add(1, 0.8, 30.0, 0.1, 3, 0.1)
+    let felt: [u64; 2] = [0; 2]
+    let first: u64 = 0
+    for i in 0..60u64 {
+        p.step(mut b.w, DT)
+        b.end()
+        for h in 0..2u32 { felt[h.to_u64()] += b.heard(bxr.abi.EVENT_HAPTIC, h) }
+        if felt[1] == 1 && first == 0 { first = i }
+    }
+    assert felt[0] == 0 && felt[1] == 3 && (first.to_f32() * DT - 0.1).abs() < 0.02
+}
+
+test "both hands feel what is for both, nobody what is for neither, and too many are dropped" {
+    let b = bench()
+    let p = Pulses.new()
+    p.add(BOTH, 0.5, 30.0)
+    p.add(NEITHER, 0.5, 30.0)
+    p.add(0, 0.0, 30.0)
+    p.step(mut b.w, DT)
+    b.end()
+    assert b.heard(bxr.abi.EVENT_HAPTIC, 0) == 1 && b.heard(bxr.abi.EVENT_HAPTIC, 1) == 1
+    for _ in 0..50u64 { p.add(0, 1.0, 10.0) }
+    p.step(mut b.w, DT)
+    b.end()
+    assert b.heard(bxr.abi.EVENT_HAPTIC, 0) == 12
+}
+
+// ── Flash ──────────────────────────────────────────────────────────────────────────────────────
+
+const LANTERN: bxr.Lamp = bxr.Lamp { pos: math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, reach: 4.0, color: math.Vec3 { x: 1.0, y: 0.6, z: 0.2 } }
+
+test "a flash takes the lamp from the lantern and gives it back, dark in between" {
+    let w = bxr.World.new()
+    let f = Flash.new()
+    f.rest = LANTERN
+    f.step(mut w, DT)
+    assert w.env.lamp.pos == LANTERN.pos && w.env.lamp.color == LANTERN.color
+    let at = v3(0.0, 0.0, -5.0)
+    f.light(at, math.Vec3.splat(10.0), 9.0, 0.3)
+    f.step(mut w, DT)
+    assert w.env.lamp.pos == at && w.env.lamp.reach == 9.0 && w.env.lamp.color.x > 8.0
+    let was = w.env.lamp
+    for _ in 0..40u64 {
+        f.step(mut w, DT)
+        // It never jumps from place to place while it is bright.
+        if w.env.lamp.pos != was.pos { assert was.color.x < 1.0 && w.env.lamp.color.x < 0.2 }
+        was = w.env.lamp
+    }
+    assert w.env.lamp.pos == LANTERN.pos && w.env.lamp.color == LANTERN.color
+}
+
+test "the brighter of two flashes wins, and a dim one only when the other has faded" {
+    let w = bxr.World.new()
+    let f = Flash.new()
+    f.light(v3(1.0, 0.0, 0.0), math.Vec3.splat(20.0), 6.0, 0.3)
+    f.light(v3(2.0, 0.0, 0.0), math.Vec3.splat(4.0))
+    f.step(mut w, DT)
+    assert w.env.lamp.pos.x == 1.0
+    for _ in 0..18u64 { f.step(mut w, DT) }
+    f.light(v3(2.0, 0.0, 0.0), math.Vec3.splat(4.0))
+    f.step(mut w, DT)
+    assert w.env.lamp.pos.x == 2.0
+    for _ in 0..60u64 { f.step(mut w, DT) }
+    assert w.env.lamp.reach == 0.0
+}
+
+test "a lamp that a world lights itself is left alone, and a calm light has no flashes" {
+    let w = bxr.World.new()
+    w.env.lamp = LANTERN
+    let f = Flash.new()
+    for _ in 0..5u64 { f.step(mut w, DT) }
+    assert w.env.lamp.reach == LANTERN.reach
+    f.calm = true
+    f.light(math.Vec3.ZERO, math.Vec3.splat(20.0))
+    f.step(mut w, DT)
+    assert w.env.lamp.reach == LANTERN.reach && f.left() == 0.0
+}
+
+// ── Impact ─────────────────────────────────────────────────────────────────────────────────────
+
+test "one hit is felt, heard, seen and holds the game, all in its own frame" {
+    let b = bench()
+    let i = Impact.new()
+    let at = v3(0.0, 1.0, -2.0)
+    i.hit(mut b.w, Hit { at, hard: 1.0, hand: 1, sound: bxr.abi.SND_IMPACT, light: math.Vec3.splat(9.0) })
+    assert b.w.env.lamp.pos == at
+    b.end()
+    assert b.heard(bxr.abi.EVENT_HAPTIC, 1) == 1 && b.heard(bxr.abi.EVENT_HAPTIC, 0) == 0 && b.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_IMPACT) == 1
+    assert i.step(mut b.w, DT) < DT * 0.1
+    for _ in 0..40u64 { let _ = i.step(mut b.w, DT) }
+    assert i.step(mut b.w, DT) == DT && b.w.env.lamp.reach == 0.0
+}
+
+test "a harder hit holds longer, and one with no hold holds nothing" {
+    let w = bxr.World.new()
+    let long: [f32; 3] = [0.0; 3]
+    let hard: [f32; 3] = [0.0, 1.0, 7.0]
+    for k in 0..3u64 {
+        let i = Impact.new()
+        i.hit(mut w, Hit { at: math.Vec3.ZERO, hard: hard[k] })
+        long[k] = i.pace.held
+    }
+    assert long[0] > 0.0 && long[1] > long[0] * 2.0 && long[2] == long[1]
+    let i = Impact.new()
+    i.hit(mut w, Hit { at: math.Vec3.ZERO, hold: 0.0 })
+    assert i.pace.held == 0.0
+}
+
+test "what a hand was going to feel comes while the game stands still" {
+    let b = bench()
+    let i = Impact.new()
+    i.hit(mut b.w, Hit { at: math.Vec3.ZERO, hand: 0, wait: 0.05, times: 2 })
+    let felt: u64 = 0
+    for _ in 0..60u64 {
+        assert i.step(mut b.w, DT, 1.0, true) == 0.0
+        b.end()
+        felt += b.heard(bxr.abi.EVENT_HAPTIC, 0)
+    }
+    assert felt == 2
+}
+
+test "none of it allocates once it runs" {
+    let b = bench()
+    let i = Impact.new()
+    let p = Pause.new()
+    for _ in 0..3u64 {
+        for k in 0..20u32 { i.hit(mut b.w, Hit { at: math.Vec3.ZERO, hand: k % 4, wait: 0.02, times: 2, sound: bxr.abi.SND_IMPACT, light: math.Vec3.ONE }) }
+        b.end()
+    }
+    let before = std.perf.heap_allocs()
+    for k in 0..200u32 {
+        i.hit(mut b.w, Hit { at: math.Vec3.ZERO, hand: k % 4, wait: 0.02, times: 2, sound: bxr.abi.SND_IMPACT, light: math.Vec3.ONE })
+        let _ = i.step(mut b.w, DT)
+        let _ = p.asked(b.t, b.f)
+        if p.step(DT) is .None { p.go() }
+        b.end()
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+// ── Sparks, glows and chips ────────────────────────────────────────────────────────────────────
+
+fn eye() -> math.Vec3 { v3(0.0, 1.6, 0.0) }
+
+fn shown(w: bxr.World, b: bxr.Batch) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.len() { if w.batch_entity(b, i) is .Some(e) { if w.shown(e) { n += 1 } } }
+    n
+}
+
+test "a pool never holds more than it was made for, and one of none does nothing" {
+    let w = bxr.World.new()
+    for most in [0u64, 1, 9] {
+        let s = Sparks.new(mut w, most)
+        let g = Glows.new(mut w, most)
+        let c = Chips.new(mut w, most)
+        s.burst(eye(), math.Vec3.Y, 30, 3.0, math.Vec3.ONE)
+        c.burst(eye(), math.Vec3.Y, 30, 3.0, 0.02, math.Vec3.ONE)
+        for _ in 0..30u64 { g.flash(eye(), 0.3, math.Vec3.ONE); g.spot(eye(), 0.1, math.Vec3.ONE) }
+        s.step(mut w, DT)
+        g.step(mut w, eye(), DT)
+        c.step(mut w, DT)
+        assert s.live() == most && g.live() == most && c.live() == most
+        assert shown(w, s.pool.batch) == most && shown(w, g.pool.batch) == most && shown(w, c.pool.batch) == most
+        s.clear()
+        g.clear()
+        c.clear()
+        assert s.live() == 0 && g.live() == 0 && c.live() == 0
+    }
+}
+
+test "sparks fall and go out" {
+    let w = bxr.World.new()
+    let s = Sparks.new(mut w)
+    s.burst(eye(), math.Vec3.Y, 20, 3.0, math.Vec3.ONE)
+    s.line(eye(), eye(), 0.01, math.Vec3.ONE)
+    assert s.live() == 20
+    for _ in 0..40u64 { s.step(mut w, DT) }
+    assert s.live() == 0
+}
+
+test "a flash comes at once, a calm one softly, and a spot is there for a frame" {
+    let w = bxr.World.new()
+    let peak: [f32; 2] = [-1.0; 2]
+    let first: [f32; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        let g = Glows.new(mut w, 4, true)
+        g.calm = k == 1
+        g.flash(eye().add(math.Vec3.NEG_Z), 0.3, math.Vec3.splat(3.0), 1.0, 0.3)
+        for i in 0..90u64 {
+            g.step(mut w, eye(), DT)
+            if shown(w, g.pool.batch) == 0 { continue }
+            let now = w.params(g.pool.batch)[0]
+            if i == 1 { first[k] = now }
+            peak[k] = larger(peak[k], now)
+        }
+        assert g.live() == 0
+    }
+    assert peak[0] + 1.0 > (peak[1] + 1.0) * 4.0
+    let g = Glows.new(mut w, 4)
+    g.spot(eye(), 0.1, math.Vec3.ONE)
+    g.step(mut w, eye(), DT)
+    assert shown(w, g.pool.batch) == 1
+    g.step(mut w, eye(), DT)
+    assert shown(w, g.pool.batch) == 0
+}
+
+test "chips lie still on the ground there is, level or not, and shrink away" (seed: u64) {
+    let w = bxr.World.new()
+    let c = Chips.new(mut w, 12)
+    c.life = 6.0
+    c.rng = bxr.anim.Rng.new(seed + 1)
+    c.burst(v3(0.0, 2.0, 0.0), math.Vec3.Y, 12, 2.0, 0.03, math.Vec3.ONE)
+    let rang: u64 = 0
+    for _ in 0..360u64 {
+        c.step_on(mut w, DT) { px, _z => 0.3 * px }
+        if c.rang is .Some(_) { rang += 1 }
+    }
+    assert rang > 0
+    for b in c.all {
+        assert b.live && b.still
+        assert (b.pos.y - 0.3 * b.pos.x - b.size * c.lies).abs() < 0.02
+    }
+    for _ in 0..200u64 { c.step(mut w, DT) }
+    assert c.live() == 0
+}
+
+test "none of the pools allocates once it runs" {
+    let b = bench()
+    let s = Sparks.new(mut b.w)
+    let g = Glows.new(mut b.w)
+    let c = Chips.new(mut b.w)
+    for k in 0..2u64 {
+        s.rehearse(mut b.w, eye(), k == 0)
+        g.rehearse(mut b.w, eye(), k == 0)
+        c.rehearse(mut b.w, eye(), k == 0)
+        b.end()
+    }
+    let before = std.perf.heap_allocs()
+    for k in 0..200u64 {
+        // The world itself makes room for what is see-through in the first of them.
+        if k == 1 { before = std.perf.heap_allocs() }
+        s.burst(eye(), math.Vec3.Y, 3, 3.0, math.Vec3.ONE)
+        c.burst(eye(), math.Vec3.Y, 3, 3.0, 0.02, math.Vec3.ONE)
+        g.flash(eye(), 0.3, math.Vec3.ONE)
+        s.step(mut b.w, DT)
+        g.step(mut b.w, eye(), DT)
+        c.step(mut b.w, DT)
+        b.end()
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a pool shows what was put in this frame, no more than it has room for, and nothing the next" {
+    let b = bench()
+    let mesh = b.w.mesh(bxr.geo.quad(1.0, 1.0))
+    let look = b.w.material(bxr.Material {})
+    let p = Pool.new(mut b.w, mesh, look, 3)
+    assert shown(b.w, p.batch) == 0
+    for i in 0..5u64 { p.put(Stamp { at: v3(i.to_f32(), 0.0, 0.0), tint: i.to_u32(), param: 2.0 }) }
+    p.draw(mut b.w)
+    assert shown(b.w, p.batch) == 3 && b.w.positions(p.batch)[2].x == 2.0 && b.w.colors(p.batch)[2] == 2 && b.w.params(p.batch)[2] == 2.0
+    p.put(Stamp {})
+    p.draw(mut b.w)
+    assert shown(b.w, p.batch) == 1 && b.w.positions(p.batch)[0] == math.Vec3.ZERO && b.w.params(p.batch)[0] == 0.0
+    p.draw(mut b.w)
+    assert shown(b.w, p.batch) == 0
+}

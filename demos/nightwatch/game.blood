@@ -44,11 +44,9 @@ pub struct Game {
     pub book: Book = Book {}
     /// How the last night went.
     pub outcome: Outcome = Outcome { night: 0, won: false, score: 0, before: 0, stars: 0, lit: 0, share: 0, longest: 0, double: 0, seconds: 0.0, next: false }
-    pub paused: bool = false
-    /// Counting down to going on, from [`BEATS`].
-    pub count: f32 = 0.0
-    /// 1 is real time. Slower for a moment after a great shot.
-    pub pace: f32 = 1.0
+    pub pause: bxr.play.Pause
+    /// What a hit feels like. Time nearly stops for a moment after a great shot.
+    pub hits: bxr.play.Impact
     sky: Sky
     ears: Ears = Ears {}
     town: Town
@@ -70,21 +68,16 @@ pub struct Game {
     /// What has been explained since the page opened.
     told_stone: bool = false
     told_point: [bool; 2] = [false; 2]
-    keys: u32 = 0
-    buttons: u32 = 0
     /// The hour hand turns smoothly even when the night starts again.
     clock: f32 = 0.0
 }
-
-/// Beats before time goes on after a pause.
-const BEATS: f32 = 3.0
 
 /// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
 pub fn keep(g: Game) -> str {
     let lit: u32 = 0
     for i in 0..LANTERNS { if g.lanterns.all[i].lit { lit += 1u32 << i.to_u32() } }
     let q = g.quiver
-    "{\"night\":${g.night.phase == .Night},\"time\":${g.night.time},\"score\":${g.night.score},\"best\":${g.book.most()},\"rate\":${g.night.rate},\"lit\":${lit},\"which\":${g.night.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.paused},\"book\":\"${g.book.write()}\"}"
+    "{\"night\":${g.night.phase == .Night},\"time\":${g.night.time},\"score\":${g.night.score},\"best\":${g.book.most()},\"rate\":${g.night.rate},\"lit\":${lit},\"which\":${g.night.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.pause.on},\"book\":\"${g.book.write()}\"}"
 }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
@@ -137,7 +130,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "pause" {
         if g.night.phase != .Night { return "There is no night to stop." }
         let on = args.contains("true")
-        if on != g.paused { g.set_paused(mut w, on) }
+        if on != g.pause.on { g.set_paused(mut w, on) }
         return if on { "Paused." } else { "It goes on after a count of three." }
     }
     if name == "@busy" { return if g.night.phase == .Night { "the night" } else { "" } }
@@ -193,7 +186,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     loco.hand_teleport = false
     loco.hand_turn = false
     loco.on_page = false
-    let g = Game { night: Night.new(), creatures, lanterns, arrows, bow, quiver, sky, menu, gore, town, doors, looks, snd, tracker: bxr.input.Tracker.new(), loco, hands, page }
+    let g = Game { night: Night.new(), creatures, lanterns, arrows, bow, quiver, sky, menu, gore, town, doors, looks, snd, tracker: bxr.input.Tracker.new(), loco, hands, page, pause: bxr.play.Pause.new(), hits: bxr.play.Impact.new(24.0) }
     g.menu.show_night(mut w, 0, g.book)
     g.menu.open(mut w, .Main)
     g
@@ -213,12 +206,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let _ = g.loco.step(mut w, g.tracker, f)
 
     g.hang_menu(mut w, f)
-    if g.wants_pause(f) {
-        if g.night.phase == .Night { g.set_paused(mut w, !g.paused) } else if g.menu.up() && !g.menu.low() { g.obey_menu(mut w, .Back) }
+    // X changes the arrow while the left hand draws.
+    if g.pause.asked(g.tracker, f, g.bow.hand == 0) is .Some(on) {
+        if g.night.phase == .Night { g.set_paused(mut w, on) } else if !f.menu_open && g.menu.up() && !g.menu.low() { g.obey_menu(mut w, .Back) }
     }
-    // The headset's own menu stops time by itself. This leaves the pause menu behind it, and a count to go on.
-    if f.menu_open && !g.paused && g.night.phase == .Night { g.set_paused(mut w, true) }
-    if g.count > 0.0 && !g.paused { g.count_down(mut w, dt) }
+    if g.pause.step(dt) is .Some(n) {
+        g.page.count(mut w, n)
+        sound(mut w, bxr.abi.SND_BEAT, g.eye.add(math.Vec3.new(0.0, 0.0, -1.5)), 0.5, if n == 0 { 1.5 } else { 1.0 })
+    }
 
     // What a pointer is on decides whether a press draws the bow.
     let sight = if flat { through(f, f.desktop.cursor.x, f.desktop.cursor.y) } else { math.Vec3.NEG_Z }
@@ -226,22 +221,22 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let puller = bxr.input.other_hand(g.bow.hand)
     let near_quiver = flat && g.quiver.stock[0] + g.quiver.stock[1] > 0 && g.quiver.pos.sub(g.eye).normalize_or_zero().dot(sight) > 0.9955
     let one = g.bow.hold == .One
-    let covered = if flat { near_quiver || g.menu.covers(g.eye, sight) } else {
-        one && g.menu.covers(hands[0].aim.pos, hands[0].aim.forward()) && hands[0].active || one && hands[1].active && g.menu.covers(hands[1].aim.pos, hands[1].aim.forward())
+    let covered = if flat { near_quiver || g.menu.screens.covers(g.eye, sight) } else {
+        one && g.menu.screens.covers(hands[0].aim.pos, hands[0].aim.forward()) && hands[0].active || one && hands[1].active && g.menu.screens.covers(hands[1].aim.pos, hands[1].aim.forward())
     }
-    let rays = [Ray {}; 2]
+    let rays = [bxr.play.Ray {}; 2]
     for i in 0..2u64 {
         if flat {
-            if i == 1 { rays[i] = Ray { live: !mine, from: g.eye, dir: sight, pressed: hands[1].select.held } }
+            if i == 1 { rays[i] = bxr.play.Ray { live: !mine, from: g.eye, dir: sight, pressed: hands[1].select.held } }
             continue
         }
         // A hand at the string is there to shoot.
         let at_string = i == puller && !one && hands[i].pinch.distance(g.bow.pos) < 0.32 && g.menu.low()
-        rays[i] = Ray { live: hands[i].active && !mine && !at_string, from: hands[i].aim.pos, dir: hands[i].aim.forward(), pressed: hands[i].select.held }
+        rays[i] = bxr.play.Ray { live: hands[i].active && !mine && !at_string, from: hands[i].aim.pos, dir: hands[i].aim.forward(), pressed: hands[i].select.held }
     }
-    let act = g.menu.step(mut w, rays, g.eye, f.blend, !flat, dt)
-    if act != .Nothing { g.obey_menu(mut w, act) }
-    let still = g.paused || g.count > 0.0
+    let act = g.menu.screens.step(mut w, rays, g.eye, f.blend, !flat, dt)
+    if act is .Some(a) { g.obey_menu(mut w, a) }
+    let still = g.pause.still()
     let safe = still || (g.menu.up() && !g.menu.low()) || (covered && !mine)
 
     if g.quiver.step(f, hands, puller, !mine && !still, near_quiver && hands[1].select.down, dt) {
@@ -251,10 +246,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     if !(mine && g.bow.draw > 0.0) || g.bow.point != g.quiver.on { g.bow.point = if g.quiver.has(g.quiver.on) { g.quiver.on } else { .Plain } }
 
-    // Time nearly stops for a great shot. The hands never do.
-    if !still { g.night.slow = std.f32.max(g.night.slow - dt, 0.0) }
-    g.pace += ((if g.night.slow > 0.0 { 0.2 } else { 1.0 }) - g.pace) * (1.0 - std.f32.exp(-dt * (if g.night.slow > 0.0 { 24.0 } else { 6.0 })))
-    let now = if still { 0.0 } else { dt * g.pace }
+    let now = g.hits.step(mut w, dt, 1.0, still)
 
     let waiting = g.night.phase == .Waiting
     g.town.step(mut w, g.mood(), g.time, g.clock, g.night.day, g.night.dim, dt)
@@ -311,45 +303,24 @@ fn Game.start(mut g: Game, mut w: bxr.World) {
 }
 
 /// Which look the sky has: that of the night that is, or is chosen.
-priv fn Game.mood(g: Game) -> u64 { if g.night.phase == .Waiting && g.menu.screen == .Results { g.outcome.night } else { g.night.which } }
+priv fn Game.mood(g: Game) -> u64 { if g.night.phase == .Waiting && g.menu.screens.screen == .Results { g.outcome.night } else { g.night.which } }
 
 // ── Menus and pauses ───────────────────────────────────────────────────────────────────────────
 
-/// B, a left palm turned to the face, Escape, and X unless that hand draws and X changes the arrow.
-priv fn Game.wants_pause(mut g: Game, f: bxr.input.Frame) -> bool {
-    let pressed = f.desktop.keys & (g.keys ^ 0xffff_ffff)
-    g.keys = f.desktop.keys
-    let down = if f.hands[0].kind == bxr.abi.HAND_CONTROLLER { f.hands[0].buttons } else { 0 }
-    let x = g.bow.hand == 0 && (down & (g.buttons ^ 0xffff_ffff) & bxr.abi.BTN_PRIMARY) != 0
-    let palm = f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND && g.tracker.hands[0].menu.down
-    g.buttons = down
-    x || palm || g.tracker.hands[1].menu.down || (pressed & bxr.abi.KEY_ESCAPE) != 0
-}
-
 fn Game.set_paused(mut g: Game, mut w: bxr.World, on: bool) {
-    g.paused = on
     if on {
-        g.count = 0.0
+        g.pause.stop()
+        g.page.count(mut w, 0)
         g.menu.open(mut w, .Pause)
         sound(mut w, bxr.abi.SND_CLICK, g.eye.add(math.Vec3.new(0.0, -0.3, -0.8)), 0.5, 0.7)
         return
     }
     g.menu.open(mut w, .None)
-    g.count = BEATS
-    g.page.counted = 9
-}
-
-priv fn Game.count_down(mut g: Game, mut w: bxr.World, dt: f32) {
-    let before = std.f32.ceil(g.count)
-    let whole = g.count >= BEATS
-    g.count = std.f32.max(g.count - dt * 1.4, 0.0)
-    let now = std.f32.ceil(g.count)
-    if whole || now != before { sound(mut w, bxr.abi.SND_BEAT, g.eye.add(math.Vec3.new(0.0, 0.0, -1.5)), 0.5, if now == 0.0 { 1.5 } else { 1.0 }) }
+    g.pause.go()
 }
 
 fn Game.obey_menu(mut g: Game, mut w: bxr.World, act: Act) {
     match act {
-        .Nothing => {}
         .Begin | .Next => { if g.book.opened(g.night.which) { g.start(mut w) } }
         .Again => { g.night.which = g.outcome.night; g.start(mut w) }
         .Restart => g.start(mut w)
@@ -359,20 +330,20 @@ fn Game.obey_menu(mut g: Game, mut w: bxr.World, act: Act) {
         }
         .OpenSettings => { g.menu.show_settings(g.set); g.menu.open(mut w, .Settings) }
         .OpenHelp => g.menu.open(mut w, .Help)
-        .Back => { let under = g.menu.under; g.menu.open(mut w, under) }
+        .Back => { let under = g.menu.screens.under; g.menu.open(mut w, under) }
         .Resume => g.set_paused(mut w, false)
-        .Pause => { if g.night.phase == .Night && !g.paused { g.set_paused(mut w, true) } }
+        .Pause => { if g.night.phase == .Night && !g.pause.on { g.set_paused(mut w, true) } }
         .MainMenu => { g.menu.show_night(mut w, g.night.which, g.book); g.menu.open(mut w, .Main) }
         .End => {
-            g.paused = false
-            g.count = 0.0
+            g.pause.clear()
+            g.page.count(mut w, 0)
             g.clear_sky()
             for i in 0..LANTERNS { g.lanterns.all[i].douse() }
             g.quiver.stock = [0; 2]
             g.quiver.on = .Plain
             g.night.phase = .Waiting
             g.night.time = 0.0
-            g.night.slow = 0.0
+            g.hits.reset()
             g.say(mut w, "")
             g.menu.show_night(mut w, g.night.which, g.book)
             g.menu.open(mut w, .Main)
@@ -408,30 +379,30 @@ fn page_half(f: bxr.input.Frame) -> (f32, f32) {
 
 /// The two that leave the bow free hang low, under the lantern that begins. The others are straight ahead.
 priv fn Game.hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    let size = g.menu.extent()
+    let size = g.menu.screens.extent()
     if f.mode == bxr.abi.MODE_FLAT {
         let (half, tall) = page_half(f)
         let at = if g.menu.low() {
-            let far = std.f32.max(std.f32.max(size.x / (1.88 * half), size.y / ((if g.menu.screen == .Results { 0.88 } else { 0.74 }) * tall)), 0.8)
+            let far = std.f32.max(std.f32.max(size.x / (1.88 * half), size.y / ((if g.menu.screens.screen == .Results { 0.88 } else { 0.74 }) * tall)), 0.8)
             math.Vec3.new(0.0, size.y * 0.5 - 0.965 * tall * far, -far)
         } else {
             let far = std.f32.max(std.f32.max(size.x * 0.55 / half, size.y * 0.54 / tall), 1.0)
             math.Vec3.new(0.0, 0.0, -far)
         }
-        if g.menu.up() { g.menu.place(bxr.input.Pose { pos: f.head.point(at), rot: f.head.rot }) }
+        if g.menu.up() { g.menu.screens.place(bxr.input.Pose { pos: f.head.point(at), rot: f.head.rot }) }
         let d: f32 = 1.2
         let corner = math.Vec3.new((0.085 - half) * d, (tall - 0.075) * d, -d)
-        g.menu.set_corner(mut w, g.night.phase == .Night && !g.paused && g.count <= 0.0, bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
+        g.menu.screens.set_corner(mut w, g.night.phase == .Night && !g.pause.still(), bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
         return
     }
-    let away = g.menu.pose
-    g.menu.set_corner(mut w, false, away)
+    let away = g.menu.screens.pose
+    g.menu.screens.set_corner(mut w, false, away)
     if !g.menu.up() || (!g.menu.unhung() && g.settled > 0.6) { return }
     // A pause comes wherever they are looking. The others belong to the balcony.
     let yaw = if g.menu.low() { g.stage.yaw } else { bxr.input.heading(f.head) }
     let turn = turn_y(yaw)
     let at = f.head.pos.add(turn.mul_vec3(if g.menu.low() { math.Vec3.new(0.0, -0.50, -0.98) } else { math.Vec3.new(0.0, -0.10, -1.12) }))
-    g.menu.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) })
+    g.menu.screens.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) })
 }
 
 /// The player has come from a page into a headset, or back, or this is the first frame.

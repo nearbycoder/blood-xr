@@ -96,6 +96,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/workshop` | `bxr.workshop` | [Rooms, machines and things that break](WORKSHOP.md) |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks, and [legs that walk](WORLDS.md#creatures) |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, [getting about](#getting-about), and [the hands people see](#hands) |
+| `engine/play` | `bxr.play` | Time that slows, a pause, hits that are felt, sparks and chips, and menus with several screens: [PLAY.md](PLAY.md) |
 | `engine/arms` | `bxr.arms` | A gun in each hand, what shots do, and the dead who come for the player: [ARMS.md](ARMS.md) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
@@ -123,7 +124,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
 other beyond that. The exceptions are `bxr.solid`, which lets hands use what is in `bxr.phys`, `bxr.bricks`, whose loose bricks fall in it, `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
-`bxr.model`, `bxr.arms`, which uses `bxr.anim`, `bxr.interact` and `bxr.ui`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
+`bxr.model`, `bxr.play`, which uses `bxr.anim`, `bxr.interact` and `bxr.ui`, `bxr.arms`, which uses those and `bxr.play`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
 contains the last three.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,

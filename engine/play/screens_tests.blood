@@ -1,0 +1,197 @@
+namespace bxr.play
+
+@derive(Copy, Eq)
+enum Page { None, Main, Settings }
+
+@derive(Copy, Eq)
+enum Ask { Play, Open, Calm, Stop }
+
+/// Two screens and a corner button, hung a metre in front of the eye.
+struct Desk { b: Bench, s: Screens<Page, Ask> }
+
+fn desk() -> Desk {
+    let b = bench()
+    let kit = bxr.ui.Kit.new(mut b.w, bxr.ui.Theme.blood())
+    let s = Screens.new<Page, Ask>(mut b.w, .None)
+    let style = bxr.ui.PanelStyle { width: 0.5 }
+    let p = bxr.ui.Panel.new(kit, style)
+    s.wire(.Main, p.primary("Play"), .Play)
+    s.wire(.Main, p.button("Settings"), .Open)
+    s.add(mut b.w, .Main, move p)
+    p = bxr.ui.Panel.new(kit, style)
+    s.wire(.Settings, p.toggle("Calm", false), .Calm)
+    s.add(mut b.w, .Settings, move p)
+    s.add_corner(mut b.w, kit, .Stop)
+    s.place(bxr.input.Pose { pos: v3(0.0, 1.6, -1.0), rot: math.Quat.IDENTITY })
+    Desk { b, s }
+}
+
+/// A hand that points at a button from a metre away.
+fn Desk.aim(d: Desk, ask: Ask, pressed: bool = false) -> Ray {
+    for wire in d.s.wires {
+        if wire.act != ask { continue }
+        let panel = d.s.panels[d.s.at(wire.screen)]
+        let r = panel.rect(wire.id)
+        return Ray { live: true, from: eye(), dir: panel.pose().point(v3(r.x, r.y, 0.0)).sub(eye()).normalize_or_zero(), pressed }
+    }
+    assert false
+    Ray {}
+}
+
+/// A number of frames with the same hands, and the last thing that was asked for in them.
+fn Desk.run(mut d: Desk, rays: [Ray; 2], frames: u64) -> Option<Ask> {
+    let out: Option<Ask> = .None
+    for _ in 0..frames {
+        if d.s.step(mut d.b.w, rays, eye(), 0, true, DT) is .Some(a) { out = .Some(a) }
+        d.b.end()
+    }
+    out
+}
+
+fn Desk.one(mut d: Desk, r: Ray, frames: u64) -> Option<Ask> { d.run([Ray {}, r], frames) }
+
+test "a button asks for what it was wired to, with either hand" {
+    let d = desk()
+    assert !d.s.up() && d.run([Ray {}; 2], 5) is .None
+    d.s.open(mut d.b.w, .Main)
+    for hand in 0..2u64 {
+        for ask in [Ask.Play, .Open] {
+            let rays = [Ray {}; 2]
+            rays[hand] = d.aim(ask)
+            assert d.run(rays, 40) is .None
+            rays[hand].pressed = true
+            assert d.run(rays, 5) is .None
+            rays[hand].pressed = false
+            assert d.run(rays, 2) == .Some(ask)
+        }
+    }
+}
+
+test "a trigger that was down when the screen came presses nothing until it has been let go" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let (up, down) = (d.aim(.Play), d.aim(.Play, true))
+    assert d.one(down, 60) is .None
+    assert d.one(up, 3) is .None
+    assert d.one(down, 3) is .None
+    assert d.one(up, 3) == .Some(.Play)
+}
+
+test "nothing is pressed in the first moment of a screen" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let (up, down) = (d.aim(.Play), d.aim(.Play, true))
+    for _ in 0..4u64 {
+        assert d.one(up, 2) is .None
+        assert d.one(down, 2) is .None
+    }
+    // A press that began in that moment doesn't count when it ends after it either.
+    assert d.one(down, 40) is .None
+    assert d.one(up, 3) is .None
+}
+
+test "sliding off before letting go presses nothing" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let (up, down) = (d.aim(.Play), d.aim(.Play, true))
+    let _ = d.one(up, 40)
+    let _ = d.one(down, 3)
+    let off = up
+    off.dir = math.Vec3.X
+    off.pressed = true
+    let _ = d.one(off, 3)
+    off.pressed = false
+    assert d.one(off, 3) is .None
+}
+
+test "a hand that swings neither presses nor lets go of a press as one" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let (up, down) = (d.aim(.Play), d.aim(.Play, true))
+    let _ = d.one(up, 40)
+    let (fast, fast_up) = (down, up)
+    fast.speed = 3.0
+    fast_up.speed = 3.0
+    // Down in a swing.
+    assert d.one(fast, 3) is .None
+    assert d.one(fast_up, 3) is .None
+    // Down at rest, and let go in a swing.
+    assert d.one(down, 3) is .None
+    assert d.one(fast_up, 1) is .None
+    assert d.one(up, 3) is .None
+    // Down in a swing and held until it is over.
+    let _ = d.one(fast, 3)
+    let _ = d.one(down, 3)
+    assert d.one(up, 3) is .None
+    // And then as ever.
+    let _ = d.one(down, 3)
+    assert d.one(up, 3) == .Some(.Play)
+}
+
+test "a hand that is lost lets go without pressing" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let (up, down) = (d.aim(.Play), d.aim(.Play, true))
+    let _ = d.one(up, 40)
+    let _ = d.one(down, 3)
+    assert d.one(Ray {}, 3) is .None
+    assert d.one(up, 3) is .None
+}
+
+test "back goes to the screen that was under it, and another opening of the same doesn't forget that" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    d.s.open(mut d.b.w, .Settings, true)
+    d.s.open(mut d.b.w, .Settings, true)
+    assert d.s.screen == .Settings && d.s.panels[1].shown() && !d.s.panels[0].shown()
+    let _ = d.one(d.aim(.Calm), 40)
+    let _ = d.one(d.aim(.Calm, true), 3)
+    assert d.one(d.aim(.Calm), 3) == .Some(.Calm)
+    d.s.back(mut d.b.w)
+    assert d.s.screen == .Main && d.s.panels[0].shown() && !d.s.panels[1].shown()
+    d.s.open(mut d.b.w, .None)
+    assert !d.s.up() && !d.s.panels[0].shown() && d.s.extent() == math.Vec2.ZERO
+}
+
+test "the corner button works with no screen up, and only while it is shown" {
+    let d = desk()
+    let at = bxr.input.Pose { pos: v3(0.6, 2.0, -1.2), rot: math.Quat.IDENTITY }
+    let r = Ray { live: true, from: eye(), dir: at.pos.sub(eye()).normalize_or_zero() }
+    let down = r
+    down.pressed = true
+    d.s.set_corner(mut d.b.w, true, at)
+    assert d.s.over_corner(r.from, r.dir) && d.s.covers(r.from, r.dir) && !d.s.covers(r.from, math.Vec3.X)
+    let _ = d.one(r, 3)
+    let _ = d.one(down, 3)
+    assert d.one(r, 3) == .Some(.Stop)
+    d.s.set_corner(mut d.b.w, false, at)
+    assert !d.s.over_corner(r.from, r.dir)
+    let _ = d.one(down, 3)
+    assert d.one(r, 3) is .None
+}
+
+test "a finger presses by touching" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let at = eye().add(d.aim(.Play).dir.scale(1.0))
+    let r = Ray { live: true, from: eye(), dir: math.Vec3.X }
+    assert d.s.touch(mut d.b.w, 1, at) is .None
+    let _ = d.one(r, 40)
+    let got: Option<Ask> = .None
+    for i in 0..30u64 {
+        let out = 0.10 - i.to_f32() * 0.006
+        if d.s.touch(mut d.b.w, 1, v3(at.x, at.y, d.s.pose.pos.z + out)) is .Some(a) { got = .Some(a) }
+        assert d.one(r, 1) is .None
+    }
+    assert got == .Some(.Play)
+}
+
+test "a menu that is only looked at doesn't allocate" {
+    let d = desk()
+    d.s.open(mut d.b.w, .Main)
+    let r = d.aim(.Play)
+    let _ = d.one(r, 60)
+    let before = std.perf.heap_allocs()
+    let _ = d.one(r, 100)
+    assert std.perf.heap_allocs() == before
+}

@@ -1,0 +1,215 @@
+/// The menus of a game: panels, of which one is up at a time, pointed at with either hand and pressed with its
+/// trigger. What is on them, how they look and what a press does is the game's; this is what goes wrong without
+/// care. A press counts when the trigger comes up over the button it went down on, and not at all from a trigger
+/// that was down when the screen came, in a screen's first moment, or from a hand that is swinging.
+///
+/// `S` is the game's own enum of screens, one of which means none, and `A` that of what a button asks for.
+///
+/// ```blood
+/// let s = bxr.play.Screens.new<Screen, Act>(mut w, .None)
+/// s.wire(.Main, p.primary("Play"), .Play)
+/// s.add(mut w, .Main, move p)
+/// s.open(mut w, .Main)
+/// if s.step(mut w, rays, f.head.pos, f.blend, !flat, dt) is .Some(act) { ... }
+/// ```
+namespace bxr.play
+
+@derive(Copy)
+pub struct Wire<S, A> { pub screen: S, pub id: bxr.ui.Id, pub act: A }
+
+/// One hand as a menu sees it. On a page the mouse is the right one.
+@derive(Copy)
+pub struct Ray {
+    pub live: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub pressed: bool = false
+    /// Where its line is drawn from, if that isn't just in front of the hand.
+    pub tip: Option<math.Vec3> = .None
+    /// Metres a second. A hand that swings neither points nor presses.
+    pub speed: f32 = 0.0
+}
+
+pub struct Screens<S, A> {
+    /// The one that is up.
+    pub screen: S
+    /// Where `back` goes.
+    pub under: S
+    /// Seconds since the screen changed.
+    pub since: f32 = 0.0
+    /// Nothing is pressed this soon after that.
+    pub hush: f32 = 0.3
+    /// A hand faster than this is swinging, in metres a second.
+    pub swings: f32 = 1.5
+    /// How long the line of a hand is that points past the panel, in metres. 0 for none.
+    pub stray: f32 = 0.0
+    /// In the order they were added; `at` finds one.
+    pub panels: Vec<bxr.ui.Panel> = []
+    pub wires: Vec<Wire<S, A>> = []
+    /// Where they hang, in the world.
+    pub pose: bxr.input.Pose
+    priv none: S
+    priv names: Vec<S> = []
+    /// The trigger has been seen up since the screen changed.
+    priv armed: [bool; 2] = [false; 2]
+    priv lines: [bxr.interact.Beam; 2]
+    priv look: bxr.interact.Look
+    /// The small button on a page, if there is one.
+    priv corner: Vec<bxr.ui.Panel> = []
+    priv corner_act: Vec<A> = []
+    priv cornered: bool = false
+}
+
+/// `none` is the screen that stands for no screen.
+pub fn Screens.new<S: Copy, A>(mut w: bxr.World, none: S, look: Option<bxr.interact.Look> = .None) -> Screens<S, A> {
+    let l = look ?? bxr.interact.Look.new(mut w)
+    let lines = [bxr.interact.Beam.new(mut w, l), bxr.interact.Beam.new(mut w, l)]
+    Screens { screen: none, under: none, none, pose: away(), lines, look: l }
+}
+
+priv fn away() -> bxr.input.Pose { bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY } }
+
+/// Pressing `id` on `screen` asks for `act`.
+@inline(never)
+pub fn Screens.wire<S: Copy, A: Copy>(mut s: Screens<S, A>, screen: S, id: bxr.ui.Id, act: A) { s.wires.push(Wire { screen, id, act }) }
+
+/// Builds the panel of a screen, out of sight.
+@inline(never)
+pub fn Screens.add<S: Copy, A>(mut s: Screens<S, A>, mut w: bxr.World, screen: S, move p: bxr.ui.Panel) {
+    p.build(mut w, away())
+    p.show(mut w, false)
+    s.panels.push(p)
+    s.names.push(move screen)
+}
+
+/// A small button in the corner of a page, for a pause where there is no hand to ask with.
+pub fn Screens.add_corner<S, A: Copy>(mut s: Screens<S, A>, mut w: bxr.World, kit: bxr.ui.Kit, act: A, sign: str = "⏸", width: f32 = 0.105, padding: f32 = 0.010) {
+    let p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width, padding })
+    let _ = p.button(sign)
+    p.build(mut w, away())
+    p.show(mut w, false)
+    s.corner.push(p)
+    s.corner_act.push(move act)
+}
+
+/// The place in `panels` of a screen that was added.
+pub fn Screens.at<S: Eq, A>(s: Screens<S, A>, screen: S) -> u64 {
+    for i in 0..s.names.len() { if s.names[i] == screen { return i } }
+    assert false
+    0
+}
+
+pub fn Screens.up<S: Eq, A>(s: Screens<S, A>) -> bool { s.screen != s.none }
+
+/// Shows a screen instead of the one there is, or none. With `over`, `back` returns to the one there was.
+pub fn Screens.open<S: Copy + Eq, A>(mut s: Screens<S, A>, mut w: bxr.World, screen: S, over: bool = false) {
+    if s.up() { let k = s.at(s.screen); s.panels[k].show(mut w, false) }
+    if over && s.screen != screen { s.under = s.screen }
+    s.screen = screen
+    s.since = 0.0
+    s.armed = [false; 2]
+    for i in 0..2u64 { s.lines[i].hide(mut w) }
+    if !s.up() { return }
+    let k = s.at(screen)
+    s.panels[k].place(s.pose)
+    s.panels[k].show(mut w, true)
+}
+
+pub fn Screens.back<S: Copy + Eq, A>(mut s: Screens<S, A>, mut w: bxr.World) { let to = s.under; s.open(mut w, to) }
+
+/// Hangs whatever is up at `pose`, and what comes after it.
+pub fn Screens.place<S: Copy + Eq, A>(mut s: Screens<S, A>, pose: bxr.input.Pose) {
+    if s.pose.pos == pose.pos && s.pose.rot == pose.rot { return }
+    s.pose = pose
+    if s.up() { let k = s.at(s.screen); s.panels[k].place(pose) }
+}
+
+/// Size of the screen that is up, in metres.
+pub fn Screens.extent<S: Copy + Eq, A>(s: Screens<S, A>) -> math.Vec2 { if s.up() { s.panels[s.at(s.screen)].extent() } else { math.Vec2.ZERO } }
+
+/// As large as whoever reads them, for a world in which people change size.
+pub fn Screens.resize<S, A>(mut s: Screens<S, A>, size: f32) {
+    for i in 0..s.panels.len() { s.panels[i].resize(size) }
+    for i in 0..s.corner.len() { s.corner[i].resize(size) }
+}
+
+/// Shows or hides the small button.
+pub fn Screens.set_corner<S, A>(mut s: Screens<S, A>, mut w: bxr.World, on: bool, pose: bxr.input.Pose) {
+    if s.corner.len() == 0 { return }
+    if on { s.corner[0].place(pose) }
+    if s.cornered != on { s.corner[0].show(mut w, on) }
+    s.cornered = on
+}
+
+/// Whether a ray is on the small button, so that it does nothing else.
+pub fn Screens.over_corner<S, A>(s: Screens<S, A>, from: math.Vec3, dir: math.Vec3) -> bool { s.cornered && s.corner[0].hit(from, dir).is_some() }
+
+/// Whether a ray is on any of it.
+pub fn Screens.covers<S: Copy + Eq, A>(s: Screens<S, A>, from: math.Vec3, dir: math.Vec3) -> bool {
+    s.over_corner(from, dir) || s.up() && s.panels[s.at(s.screen)].hit(from, dir).is_some()
+}
+
+/// The button an event is about, if it was pressed.
+priv fn pressed_on(e: bxr.ui.Event) -> Option<bxr.ui.Id> { match e { .Click(id) => .Some(id), .Toggle { id, .. } => .Some(id), _ => .None } }
+
+/// Which of the `wires` an event is about, once it has been heard and felt.
+priv fn Screens.asks<S: Copy + Eq, A: Copy>(s: Screens<S, A>, mut w: bxr.World, e: bxr.ui.Event, hand: u32) -> Option<u64> {
+    s.panels[s.at(s.screen)].feedback(mut w, e, hand)
+    let id = pressed_on(e) ?? return .None
+    for k in 0..s.wires.len() { if s.wires[k].screen == s.screen && s.wires[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// For a game in which fingers press too: the end of the finger of hand `i`, before `step` and besides its ray.
+pub fn Screens.touch<S: Copy + Eq, A: Copy>(mut s: Screens<S, A>, mut w: bxr.World, i: u64, tip: math.Vec3) -> Option<A> {
+    if !s.up() || s.since <= s.hush { return .None }
+    let k = s.at(s.screen)
+    let e = s.panels[k].poke_from(i, tip) ?? return .None
+    let wire = s.asks(mut w, e, i.to_u32()) ?? return .None
+    .Some(s.wires[wire].act)
+}
+
+/// Feeds both hands to whatever is on show, and says what was pressed. `beams` draws a line from each hand, for
+/// a headset. Call it every frame with real time.
+pub fn Screens.step<S: Copy + Eq, A: Copy>(mut s: Screens<S, A>, mut w: bxr.World, rays: [Ray; 2], eye: math.Vec3, blend: u32, beams: bool, dt: f32) -> Option<A> {
+    s.since += dt
+    let out: Option<A> = .None
+    if s.cornered {
+        for i in 0..2u64 {
+            let r = rays[i]
+            if !r.live { continue }
+            if s.corner[0].pointer_from(i, r.from, r.dir, r.pressed) is .Some(e) {
+                s.corner[0].feedback(mut w, e, 9)
+                if e is .Click(_) { out = .Some(s.corner_act[0]) }
+            }
+        }
+        s.corner[0].update(mut w, dt, blend)
+    }
+    if !s.up() { return out }
+    let k = s.at(s.screen)
+    let off = s.pose.rot.mul_vec3(math.Vec3.Z)
+    for i in 0..2u64 {
+        let r = rays[i]
+        if !r.live {
+            // Whatever it held, it lets go of without pressing.
+            let _ = s.panels[k].pointer_from(i, r.from, off, false)
+            s.lines[i].hide(mut w)
+            continue
+        }
+        let swinging = r.speed > s.swings
+        // Seen up, but not before the screen has been there for a moment. After a swing it has to let go again.
+        if r.pressed { if swinging { s.armed[i] = false } } else if s.since >= s.hush { s.armed[i] = true }
+        let pressed = r.pressed && s.armed[i]
+        // A swinging hand points nowhere, so that letting go in the middle of a swing presses nothing.
+        let event = s.panels[k].pointer_from(i, r.from, if swinging { off } else { r.dir }, pressed)
+        if event is .Some(e) { if s.asks(mut w, e, if beams { i.to_u32() } else { 9 }) is .Some(wire) { out = .Some(s.wires[wire].act) } }
+        if !beams { continue }
+        let far = s.panels[k].hit(r.from, r.dir)
+        let long = far ?? s.stray
+        if long <= 0.0 { s.lines[i].hide(mut w); continue }
+        let from = r.tip ?? r.from.add(r.dir.scale(smaller(0.06, long * 0.5)))
+        s.lines[i].show(mut w, eye, from, r.from.add(r.dir.scale(long)), off, if pressed { s.look.active } else { s.look.idle }, pressed)
+    }
+    s.panels[k].update(mut w, dt, blend)
+    out
+}
