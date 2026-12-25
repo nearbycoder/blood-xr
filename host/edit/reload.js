@@ -28,8 +28,10 @@ export function explain(x, error) {
   } catch { /* the reason is a bonus */ }
   const stack = [];
   for (const line of String(error.stack).split('\n')) {
-    const name = /\.tmp\.(\S+)/.exec(line)?.[1] ?? /\bat (\S+) \(wasm:/.exec(line)?.[1];
-    if (!name || /^_*blood_trap|^__/.test(name)) continue;
+    // `at NAME (wasm://…:wasm-function[1]:0x2)`, or `NAME@http://…:wasm-function[1]:0x2` outside Chrome. NAME begins with
+    // the module's own, and the first few are Blood's on its way to stopping.
+    const name = /(?:\bat )?([^\s@]+)(?: \(|@)\S*wasm-function\[/.exec(line)?.[1].replace(/^(?:module\.wasm|\.tmp)\./, '');
+    if (!name || /^_*blood_trap|^__|^\.L__blood/.test(name)) continue;
     // `blood$hello_hello.update$<hash>` is `hello.update`. A package can have such a line in its name.
     stack.push(name.replace(/^blood\$(.+?)_(?=\1\.)/, '').replace(/^blood\$[^_$.]*_/, '').replace(/^blood\$/, '').replace(/\$[0-9a-f]{8,}$/, ''));
   }
