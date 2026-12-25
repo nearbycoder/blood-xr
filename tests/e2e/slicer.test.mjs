@@ -6,6 +6,7 @@ import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { decode } from '../../tools/songs/score.mjs';
 import { open } from './browser.mjs';
+import { fingers } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -390,6 +391,51 @@ test('settings are kept for the next visit', async (t) => {
   const all = await kept();
   assert.deepEqual(all.slice(0, 5), ['3', '1', '1', '261', '1']);
   assert.ok(Number(all[5]) >= 5 && Number(all[5]) <= 7, `volume ${all[5]}`);
+  assert.deepEqual(errors, []);
+});
+
+test('a finger cuts in portrait and a swipe back through pause is not a tap', { timeout: 90_000 }, async (t) => {
+  const viewport = { width: 390, height: 844 };
+  const { page, errors } = await visit(t, { viewport });
+  const touch = await fingers(page);
+  const at = ({ x, y }) => ({ x: x * viewport.width, y: y * viewport.height });
+  const tap = async (point) => {
+    await touch('touchStart', [point]);
+    await frames(page, 5);
+    await touch('touchEnd');
+    await frames(page, 4);
+  };
+  await tap(at({ x: 0.5, y: 0.5 }));
+  await tap(at(await find(page, 'songs')));
+  await tap(at(await find(page, 'play')));
+  await arrives(page, 'playing');
+  await page.evaluate(() => { window.heard = {}; });
+  // A finger can start anywhere. Put it down to one side of the next seam, then sweep across.
+  for (let i = 0; i < 4; i++) {
+    const next = await page.waitForFunction(() => window.look().seen.find((s) => s.depth > 2.5 && s.depth < 3.4));
+    const shape = await next.jsonValue();
+    const { x, y } = at(shape);
+    const along = (s) => ({ x: x + s * Math.cos(shape.angle), y: y - s * Math.sin(shape.angle) });
+    await touch('touchStart', [along(-76)]);
+    await frames(page, 2);
+    for (const s of [-40, 0, 40, 76]) { await touch('touchMove', [along(s)]); await frames(page, 1); }
+    await touch('touchEnd');
+    await frames(page, 3);
+    if (await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE)) break;
+  }
+  assert.ok(await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE));
+  const pause = at(await find(page, 'pause'));
+  await touch('touchStart', [pause]);
+  await frames(page, 6);
+  await touch('touchMove', [at({ x: 0.5, y: 0.5 })]);
+  await frames(page, 3);
+  await touch('touchMove', [pause]);
+  await frames(page, 3);
+  await touch('touchEnd');
+  await frames(page, 4);
+  assert.equal((await screen(page)).screen, 'playing');
+  await tap(pause);
+  await arrives(page, 'paused');
   assert.deepEqual(errors, []);
 });
 

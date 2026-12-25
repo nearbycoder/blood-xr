@@ -81,6 +81,8 @@ pub struct Game {
 
     tracker: bxr.input.Tracker
     blades: [Blade; 2]
+    /// A paired beat has one vessel for each blade.
+    cut_beat: [f32; 2] = [-1.0; 2]
     pilots: [Pilot; 2]
     /// Seconds since the player last did anything.
     idle: f32
@@ -183,8 +185,10 @@ pub struct Game {
 const AIRBORNE: u64 = 28
 const FLASHES: u64 = 6
 const POPS: u64 = 6
-/// Blades slower than this, in metres a second, push instead of cutting.
+/// A flick counts at once at this speed. A slower stroke must travel a hand's breadth first.
 const CUTS_AT: f32 = 1.0
+const STROKE_MIN: f32 = 0.10
+const BLADE_WIDTH: f32 = 1.15
 /// A full swing before the cut, in metres: with an arm, and with a mouse.
 const FULL_ARM: f32 = 0.7
 const FULL_MOUSE: f32 = 0.45
@@ -707,6 +711,7 @@ priv fn begin_round(mut g: Game) {
     g.clock.loose = false
     g.rounds += 1
     g.tally = Tally {}
+    g.cut_beat = [-1.0; 2]
     let live = [g.tracker.hands[0].live, g.tracker.hands[1].live]
     // Two hands unless the headset has only ever seen one of them.
     g.one = g.mode == bxr.abi.MODE_FLAT || (live[0] != live[1])
@@ -858,7 +863,8 @@ priv fn move_blades(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor
             b.rot = at.rot
             b.hilt = at.pos.add(at.rot.mul_vec3(math.Vec3.new(0.0, 0.0, if h.handle && s.source != .Hand { -0.07 } else { 0.0 })))
             b.tip = b.hilt.add(at.rot.mul_vec3(math.Vec3.new(0.0, 0.0, -LENGTH)))
-            b.swing_to(Edge { from: b.hilt, to: b.tip }, dt)
+            let bend = at.rot.mul_vec3(math.Vec3.Y).scale(edge_at(i, 1.0).y * BLADE_WIDTH)
+            b.swing_to(Edge { from: b.hilt, to: b.tip, bend }, dt)
         }
         b.live = true
         b.handle = h.handle
@@ -1074,19 +1080,47 @@ priv fn miss(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: math
     }
 }
 
+@derive(Copy)
+priv struct Strike { touch: Contact, motion: math.Vec3, normal: math.Vec3 }
+
+@inline(never)
+priv fn strike(b: Blade, from: math.Vec3, to: math.Vec3, wide: f32, l: Layout, flat: bool) -> Option<Strike> {
+    if !b.live || !b.swept { return .None }
+    let .Some(touch) = sweep(b.before, b.edge, from, to, wide, l.squash) else { return .None }
+    let motion = b.motion(touch.along)
+    // A cursor has one speed on screen, even when its ray meets a shape further away.
+    let fast = if flat { b.motion(b.reach).length() } else { motion.length() }
+    if fast < CUTS_AT && (b.swing < STROKE_MIN || fast < SWING_STOPS) { return .None }
+    let .Some(normal) = plane_of(b.edge, motion) else { return .None }
+    .Some(Strike { touch, motion, normal })
+}
+
+// One fast sweep can reach both halves of a pair in one frame. The order of slots in the pool
+// should never decide whether that stroke keeps the streak.
+priv fn reaches_own(g: Game, h: u64, beat: f32, l: Layout) -> bool {
+    for s in g.flying {
+        if s.used && s.note.beat == beat && s.note.hand.to_u64() == h {
+            let to = l.at(s.note, (beat - g.clock.beat) * g.clock.spb)
+            return strike(g.blades[h], s.was, to, l.radius, l, false).is_some()
+        }
+    }
+    false
+}
+
 /// Cuts a shape if a blade went through it this frame.
 priv fn cut_by(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: math.Quat, l: Layout) -> bool {
     // Anything further off than a blade can reach needs no test.
     if -at.z > l.plane + 1.6 { return false }
     let wide = l.radius * if s.note.big { HEART } else { 1.0 }
-    for h in 0..2u64 {
+    // When both blades reach the same glass together, its own blade gets the cut.
+    let paired = g.stage == .Playing && !g.one && g.mode != bxr.abi.MODE_FLAT
+    for i in 0..2u64 {
+        let h = i ^ s.note.hand.to_u64()
+        if paired && g.cut_beat[h] == s.note.beat { continue }
         let b = g.blades[h]
-        if !b.live || !b.swept { continue }
-        let .Some(touch) = sweep(b.before, b.edge, s.was, at, wide, l.squash) else { continue }
-        let motion = b.motion(touch.along)
-        let fast = motion.length()
-        if fast < CUTS_AT { continue }
-        let .Some(n) = plane_of(b.edge, motion) else { continue }
+        let .Some(hit) = strike(b, s.was, at, wide, l, g.mode == bxr.abi.MODE_FLAT) else { continue }
+        if paired && i != 0 && reaches_own(g, h, s.note.beat, l) { continue }
+        let (touch, motion, n) = (hit.touch, hit.motion, hit.normal)
         let place = s.was.lerp(at, touch.time)
         let on = b.before.at(touch.along).lerp(b.edge.at(touch.along), touch.time)
         let off = std.f32.clamp(n.dot(on.sub(place)) / wide, -1.0, 1.0)
@@ -1100,6 +1134,7 @@ priv fn cut_by(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: ma
             right_hand: s.note.big || (g.stage == .Playing && g.one) || s.note.hand.to_u64() == h || g.mode == bxr.abi.MODE_FLAT
         }
         let clean = c.points().to_f32() / 100.0
+        if paired { g.cut_beat[h] = s.note.beat }
         split(mut g, mut w, s.note, place, turn, n, off, motion, wide, clean)
         g.pours[h] = Pour { left: 0.07 + 0.11 * clean, along: touch.along, strength: 0.25 + 0.75 * clean, hand: s.note.hand }
         reward(mut g, mut w, c, s.note, place, motion, h)
@@ -1297,7 +1332,15 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
             }
             rot = rot.mul(math.Quat.from_rotation_z(g.roll[i]))
         }
-        let wide: f32 = if flat { 1.40 } else { 1.15 }
+        let wide: f32 = if flat { 1.40 } else { BLADE_WIDTH }
+        if flat && !g.demo() {
+            // The point, including its upturn, stays on the cursor as the blade rolls.
+            let rise = edge_at(i, 1.0).y * wide
+            if long > rise {
+                rot = rot.mul(math.Quat.from_rotation_x(-std.f32.asin(rise / long)))
+                long = std.f32.sqrt(long * long - rise * rise)
+            }
+        }
         let size = math.Vec3.new(wide, wide, long)
         put(mut w, g.bodies[i], hilt, rot, size)
         put(mut w, g.edges[i], hilt, rot, size)

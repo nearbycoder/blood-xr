@@ -1,0 +1,136 @@
+namespace slicer
+
+// One level seam on the next second, coming all the way in through the usual input and drawing code.
+fn practice(mode: u32, hand: u32) -> Player {
+    let p = player(mode, 1.6)
+    wait(mut p, 4)
+    ground(mut p.g, mut p.w)
+    p.g.resting = false
+    p.g.stage = .Playing
+    begin_round(mut p.g)
+    p.g.clock.beat = 4.0 - 1.0 / p.g.clock.spb
+    p.g.notes.clear()
+    p.g.notes.push(Note { beat: 4.0, hand, shape: hand * 2, x: 0.0, y: 0.0, angle: 0.0 })
+    p.g.menu.turn_over()
+    p
+}
+
+fn across_seam(mut p: Player, hand: u64, x: f32, below: f32 = 0.0) {
+    let l = layout(p.g, p.f)
+    if p.f.mode == bxr.abi.MODE_FLAT {
+        point(mut p, math.Vec3.new(x, l.middle - below, -l.plane))
+    } else {
+        let pos = math.Vec3.new(x, l.middle - below, -0.10)
+        p.f.hands[hand].grip = bxr.input.Pose { pos, rot: math.Quat.IDENTITY }
+        p.f.hands[hand].aim = p.f.hands[hand].grip
+    }
+}
+
+test "contact at the upturned point of the red blade opens the glass" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    // The hilt passes under the shell. The last few centimetres of the blade enter it.
+    for i in 0..90u64 {
+        across_seam(mut p, 0, 2.0 * (i.to_f32() * DT - 0.96), 0.18)
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 1 && p.g.tally.combo == 1
+}
+
+test "contact on a page is exactly at the drawn point even as the blade rolls" {
+    let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+    for x in [-0.4f32, 0.1, 0.45, -0.3] {
+        across_seam(mut p, 1, x)
+        frame(mut p)
+        let e = p.g.edges[1]
+        let tip = p.w.pos(e).add(p.w.rot(e).mul_vec3(edge_at(1, 1.0).mul(p.w.scale(e))))
+        assert tip.distance(p.g.blades[1].edge.at(p.g.blades[1].reach)) < 0.001
+    }
+}
+
+test "contact from a steady learning stroke counts in either direction, a drift does not" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        for h in 0..2u64 {
+            if mode == bxr.abi.MODE_FLAT && h == 0 { continue }
+            for speed in [-0.58f32, 0.58, 0.18] {
+                let p = practice(mode, h.to_u32())
+                for i in 0..90u64 {
+                    across_seam(mut p, h, speed * (i.to_f32() * DT - 1.0))
+                    frame(mut p)
+                }
+                assert p.g.tally.cut + p.g.tally.missed == 1
+                assert (p.g.tally.combo == 1) == (speed.abs() > 0.5)
+            }
+        }
+    }
+}
+
+test "contact by both blades together gives the right blade its own cut exactly once" {
+    let p = practice(bxr.abi.MODE_VR, RIGHT)
+    for i in 0..90u64 {
+        for h in 0..2u64 { across_seam(mut p, h, 2.0 * (i.to_f32() * DT - 1.0)) }
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 1 && p.g.tally.combo == 1 && p.g.next_pop == 1
+}
+
+test "contact with one half of a pair leaves the other for the second blade" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    p.g.notes[0].x = -0.42
+    p.g.notes.push(Note { beat: 4.0, hand: RIGHT, shape: LANTERN, x: 0.42, y: 0.0, angle: 0.0 })
+    across_seam(mut p, 1, 0.48)
+    for i in 0..75u64 {
+        across_seam(mut p, 0, std.f32.max(-0.7, 6.0 * (i.to_f32() * DT - 0.99)))
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 1
+    assert p.g.tally.combo == 1
+    for i in 0..12u64 {
+        across_seam(mut p, 1, 0.41 - i.to_f32() * 0.07)
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 2 && p.g.tally.combo == 2
+}
+
+test "contact on a button that turns into a swing and returns is no press" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let p = practice(mode, RIGHT)
+        if mode == bxr.abi.MODE_VR { set_paused(mut p.g, mut p.w, true) }
+        wait(mut p, 35)
+        let stage = p.g.stage
+        let act = if stage == .Playing { Act.Pause } else { Act.Resume }
+        let .Some(at) = p.g.menu.place_of(act) else { assert false; return }
+        point(mut p, at)
+        wait(mut p, 24)
+        trigger(mut p, true)
+        wait(mut p, 4)
+        point(mut p, at.add(math.Vec3.new(0.7, -0.45, 0.0)))
+        wait(mut p, 10)
+        point(mut p, at)
+        wait(mut p, 24)
+        trigger(mut p, false)
+        wait(mut p, 3)
+        assert p.g.stage == stage
+        assert push(mut p, act) && p.g.stage != stage
+    }
+}
+
+test "contact with both halves in one frame gives the blade its half in either chart order" {
+    for first in [RIGHT, LEFT] {
+        let p = practice(bxr.abi.MODE_VR, first)
+        p.g.notes.clear()
+        for h in [first, 1 - first] {
+            p.g.notes.push(Note { beat: 4.0, hand: h, shape: h * 2, x: if h == LEFT { -0.42 } else { 0.42 }, y: 0.0, angle: 0.0 })
+        }
+        let l = layout(p.g, p.f)
+        wait(mut p, 71)
+        let b = Blade {}
+        for x in [-0.4f32, 0.4] {
+            let from = math.Vec3.new(x, l.middle, -0.24)
+            b.swing_to(Edge { from, to: from.add(math.Vec3.NEG_Z.scale(LENGTH)) }, 1.0 / 30.0)
+            b.live = true
+        }
+        p.g.blades[0] = b
+        fly(mut p.g, mut p.w, l)
+        assert p.g.tally.cut == 1 && p.g.tally.combo == 1
+    }
+}
