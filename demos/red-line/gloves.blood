@@ -1,79 +1,175 @@
-/// White gloves. The rider's own hands wear them, and so do some others on the line. Each is drawn from the
-/// places of its joints alone, so a hand in a mirror is the same thing with those places mirrored.
+/// White gloves on the ends of leather sleeves. The rider's own hands wear them, and so do some others on the
+/// line. Each is the engine's smooth skin, put on bones that are found from the places of the joints alone, so
+/// a hand in a mirror is the same thing with those places mirrored.
 namespace red_line
 
 pub const JOINTS: u64 = bxr.abi.JOINT_COUNT
 
-/// Rods between these joints, the finger ends last.
-priv const FROM: [u64; 24] = [0, 1, 2, 3, 0, 5, 6, 7, 8, 0, 10, 11, 12, 13, 0, 15, 16, 17, 18, 0, 20, 21, 22, 23]
-priv const TO: [u64; 24] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
-const RODS: u64 = 24
-
+/// Where the joints of a hand are. `side` is 1 for a right hand and -1 for a left one.
 @derive(Copy)
-pub struct Grip { pub at: [math.Vec3; 25], pub live: bool = false }
+pub struct Grip { pub at: [math.Vec3; 25], pub live: bool = false, pub side: f32 = 1.0 }
 
-pub struct Gloves { beads: Vec<bxr.Entity>, rods: Vec<bxr.Entity>, cuffs: Vec<bxr.Entity>, shown: Vec<bool> }
+/// How a skin was last put on: the bones in the palm's own space, where the light was, and where the arm.
+@derive(Copy)
+priv struct Fit { bones: [math.Vec3; 25] = [math.Vec3 { x: 9.0, y: 9.0, z: 9.0 }; 25], palm: math.Quat = math.Quat.IDENTITY, arm: math.Quat = math.Quat.IDENTITY }
 
-/// Room for `hands` of them.
-pub fn Gloves.new(mut w: bxr.World, hands: u64) -> Gloves {
+/// Whether nobody would see the difference: no joint has moved by a third of a millimetre, and nothing has turned by
+/// three degrees. Hands that only travel, as those on a controller mostly do, keep their skin then.
+priv fn Fit.like(a: Fit, b: Fit) -> bool {
+    if a.palm.dot(b.palm).abs() < 0.99966 || a.arm.dot(b.arm).abs() < 0.99966 { return false }
+    for j in 0..JOINTS { if a.bones[j].distance_sq(b.bones[j]) > 0.0000001 { return false } }
+    true
+}
+
+/// Skins come in pairs, a left one and a right one. A mirror changes a hand from one to the other.
+pub struct Gloves { skins: Vec<bxr.interact.Skin>, sleeves: Vec<bxr.Entity>, seams: Vec<bxr.Entity>, shown: Vec<bool>, worn: Vec<u64>, last: Vec<Fit> }
+
+/// Room for `hands` of them, two to a pair.
+pub fn Gloves.new(mut w: bxr.World, bones: Bones, hands: u64) -> Gloves {
     let white = w.material(bxr.Material { shade: bxr.abi.SHADE_WORN, color: v3(0.86, 0.82, 0.74), roughness: 0.9, params: math.Vec4.new(0.0, 0.0, 0.12, 0.0) })
     w.name_material(white, "white gloves")
-    let ball = bxr.geo.sphere(1.0, 10, 7)
-    stage_light(mut ball) { _, _ => 1.0 }
-    let rod = bxr.geo.cylinder(1.0, 1.0, 9).transformed(math.Transform.from_translation(v3(0.0, 0.5, 0.0)))
-    stage_light(mut rod) { _, _ => 1.0 }
-    let cuff = bxr.geo.lathe([math.Vec2.new(0.030, -0.012), math.Vec2.new(0.036, -0.010), math.Vec2.new(0.040, 0.030), math.Vec2.new(0.046, 0.052), math.Vec2.new(0.043, 0.054), math.Vec2.new(0.030, 0.020), math.Vec2.new(0.0, 0.020)], 16, 0.8)
-    stage_light(mut cuff) { _, _ => 1.0 }
-    let (b, r, c) = (w.mesh(ball), w.mesh(rod), w.mesh(cuff))
-    let g = Gloves { beads: [], rods: [], cuffs: [], shown: [] }
-    for _ in 0..hands {
-        for _ in 0..JOINTS { g.beads.push(w.spawn(b, white, math.Vec3.ZERO)) }
-        for _ in 0..RODS { g.rods.push(w.spawn(r, white, math.Vec3.ZERO)) }
-        g.cuffs.push(w.spawn(c, white, math.Vec3.ZERO))
-        g.shown.push(true)
+    let sleeve = w.mesh(coat_end())
+    let lines = w.mesh(seams())
+    let g = Gloves { skins: [], sleeves: [], seams: [], shown: [], worn: [], last: [] }
+    for _ in 0..hands / 2 {
+        let (left, right) = bxr.interact.skins(mut w, white)
+        g.skins.push(move left)
+        g.skins.push(move right)
     }
-    for i in 0..hands { g.show(mut w, i, false) }
+    for i in 0..hands {
+        let e = w.spawn_hidden(sleeve, bones.cloth)
+        let l = w.spawn_hidden(lines, bones.cloth)
+        w.set_color(e, LEATHER)
+        w.set_color(l, LEATHER)
+        g.seams.push(l)
+        w.set_name(e, if i % 2 == 0 { "left sleeve" } else { "right sleeve" })
+        g.sleeves.push(e)
+        g.shown.push(false)
+        g.worn.push(i)
+        g.last.push(Fit {})
+    }
     g
+}
+
+/// The rider's coat, as a mirror shows it too.
+pub const LEATHER: u32 = 0xff1c_348a
+
+/// A sleeve from the wrist at its origin to the elbow along +Z, with a paler turned-up edge and two buttons.
+priv fn coat_end() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        math.Vec2.new(0.0255, 0.026), math.Vec2.new(0.0320, 0.012), math.Vec2.new(0.0375, 0.011), math.Vec2.new(0.0400, 0.016), math.Vec2.new(0.0425, 0.046), math.Vec2.new(0.0405, 0.052), math.Vec2.new(0.0365, 0.054)
+        math.Vec2.new(0.0375, 0.075), math.Vec2.new(0.0405, 0.110), math.Vec2.new(0.0430, 0.150), math.Vec2.new(0.0470, 0.200), math.Vec2.new(0.0500, 0.240), math.Vec2.new(0.0450, 0.268), math.Vec2.new(0.0250, 0.286), math.Vec2.new(0.0, 0.292)
+    ], 18, 0.8)
+    // Folds where the cloth gathers.
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        if p.y < 0.060 { continue }
+        let k = 1.0 + 0.045 * std.f32.sin(p.y * 210.0 + 1.6 * std.f32.sin(std.f32.atan2(p.x, p.z) * 2.0))
+        m.set_position(i, v3(p.x * k, p.y, p.z * k))
+    }
+    m.recompute_normals(1.0)
+    m = m.transformed(math.Transform.from_scale_rotation_translation(v3(1.0, 1.0, 0.88), math.Quat.from_rotation_x(std.f32.HALF_PI), math.Vec3.ZERO))
+    for i in 0..m.vertex_count() {
+        let z = m.position(i).z
+        let fold = 0.84 + 0.16 * std.f32.sin(z * 210.0)
+        keep_light(mut m, i, lit_side(m.normal(i)).scale(if z < 0.053 { 1.5 } else { fold }), 0.9)
+    }
+    for k in 0..2u64 {
+        let button = bxr.geo.sphere(0.0056, 8, 5)
+        for i in 0..button.vertex_count() { keep_light(mut button, i, lit_side(button.normal(i)).mul(v3(2.6, 3.6, 2.2)), 1.0) }
+        m.append(button, math.Transform.from_translation(v3(0.0, 0.0365, 0.024 + k.to_f32() * 0.016)))
+    }
+    m
+}
+
+/// The three seams on the back of a glove, about its wrist.
+priv fn seams() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for k in 0..3u64 {
+        let x = (k.to_f32() - 1.0) * 0.0165
+        m.append(bxr.geo.tube([v3(x * 0.70, 0.0150, -0.030), v3(x * 0.85, 0.0178, -0.046), v3(x, 0.0150, -0.066)], 0.0021, 6))
+    }
+    for i in 0..m.vertex_count() { keep_light(mut m, i, lit_side(m.normal(i)).scale(0.55), 0.8) }
+    m
 }
 
 pub fn Gloves.show(mut g: Gloves, mut w: bxr.World, i: u64, on: bool) {
     if g.shown[i] == on { return }
     g.shown[i] = on
-    for j in 0..JOINTS { w.set_shown(g.beads[i * JOINTS + j], on) }
-    for j in 0..RODS { w.set_shown(g.rods[i * RODS + j], on) }
-    w.set_shown(g.cuffs[i], on)
+    w.set_shown(g.sleeves[i], on)
+    w.set_shown(g.seams[i], on)
+    w.set_shown(g.skins[g.worn[i]].entity, on)
 }
 
-priv fn thick(joint: u64) -> f32 {
-    if joint == 0 { return 0.021 }
-    if joint < 5 { return if joint == 1 { 0.0165 } else { 0.0135 - (joint.to_f32() - 2.0) * 0.0012 } }
-    let k = (joint - 5) % 5
-    if k == 0 { 0.0165 } else { 0.0128 - k.to_f32() * 0.0009 }
+/// What turns -Z into `way`, as little as can be from `rot`.
+priv fn swung(rot: math.Quat, way: math.Vec3) -> math.Quat { math.Quat.from_rotation_arc(rot.mul_vec3(math.Vec3.NEG_Z), way).mul(rot) }
+
+/// The bones, turns and all, about the wrist. Only places are known, but a finger can only bend one way.
+fn bones_of(h: Grip) -> bxr.interact.Bones {
+    let b = bxr.interact.Bones {}
+    let o = h.at[0]
+    let back = h.at[21].sub(o).cross(h.at[6].sub(o)).scale(h.side)
+    let palm = bxr.anim.look_rotation(h.at[11].sub(o), back)
+    b.at[0] = bxr.input.Pose { pos: math.Vec3.ZERO, rot: palm }
+    for k in 0..5u64 {
+        let first: u64 = if k == 0 { 1 } else { k * 5 }
+        let last: u64 = if k == 0 { 4 } else { first + 4 }
+        // A thumb lies on its side.
+        let rot = if k == 0 { palm.mul(math.Quat.from_rotation_y(h.side * 0.95)).mul(math.Quat.from_rotation_x(-0.30)).mul(math.Quat.from_rotation_z(h.side * 0.9)) } else { palm }
+        for j in first..=last {
+            if j < last { rot = swung(rot, h.at[j + 1].sub(h.at[j]).normalize_or_zero()) }
+            b.at[j] = bxr.input.Pose { pos: h.at[j].sub(o), rot }
+        }
+    }
+    b
 }
 
-pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, i: u64, h: Grip, size: f32, lit: f32) {
+@inline(never)
+priv fn whiten(turn: math.Mat3, mut verts: [f32]) {
+    for v in 0..verts.len / bxr.abi.VERTEX_STRIDE {
+        let o = v * bxr.abi.VERTEX_STRIDE
+        let uv = packed(lit_side(turn.mul_vec3(v3(verts[o + 3], verts[o + 4], verts[o + 5]))), 1.0)
+        verts[o + 6] = uv.x
+        verts[o + 7] = uv.y
+    }
+}
+
+/// Puts on a pair's glove, at joints that are in the space of `at`, which is `size` times as large as life. The
+/// sleeve comes from `elbow`, in the same space.
+pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, i: u64, h: Grip, elbow: math.Vec3, at: bxr.input.Pose, size: f32, lit: f32) {
+    let k = i / 2 * 2 + (if h.side > 0.0 { 1u64 } else { 0u64 })
+    if k != g.worn[i] { g.show(mut w, i, false); g.worn[i] = k }
     g.show(mut w, i, h.live)
     if !h.live { return }
     let dim = clamp01(lit) - 1.0
-    for j in 0..JOINTS {
-        let e = g.beads[i * JOINTS + j]
-        w.set_pos(e, h.at[j])
-        w.set_scale(e, math.Vec3.splat(thick(j) * size))
-        w.set_param(e, dim)
+    let b = bones_of(h)
+    let palm = b.at[0].rot
+    // The heel of the glove goes into the sleeve, however the wrist is bent.
+    let arm = swung(palm, h.at[0].sub(elbow).normalize_or_zero())
+    b.at[0].rot = arm
+    let wrist = Placed { at, size }.of(h.at[0])
+    let back = palm.conjugate()
+    let fit = Fit { palm, arm: back.mul(arm) }
+    for j in 0..JOINTS { fit.bones[j] = back.mul_vec3(b.at[j].pos) }
+    if !g.last[k].like(fit) {
+        g.last[k] = fit
+        for j in 0..JOINTS { b.at[j] = bxr.input.Pose { pos: fit.bones[j], rot: back.mul(b.at[j].rot) } }
+        g.skins[k].wear(mut w, b, bxr.input.Pose { pos: wrist, rot: at.rot })
+        // The skin leaves room for stains. White cloth takes the light there, by the way each corner faces.
+        let turn = math.Mat3.from_quat(palm)
+        w.write_stream(g.skins[k].mesh) { mut verts, mut to => whiten(turn, mut verts); (verts.len / bxr.abi.VERTEX_STRIDE, to.len) }
     }
-    for j in 0..RODS {
-        let e = g.rods[i * RODS + j]
-        let a = FROM[j]
-        let b = TO[j]
-        // From the wrist to each finger the glove is one broad thing: the back of the hand.
-        lay(mut w, e, h.at[a], h.at[b], (if a == 0 { 0.0185 } else { thick(b) }) * size)
-        w.set_param(e, dim)
+    w.set_pos(g.skins[k].entity, wrist)
+    w.set_rot(g.skins[k].entity, at.rot.mul(palm))
+    let e = g.skins[k].entity
+    w.set_scale(e, math.Vec3.splat(size))
+    w.set_param(e, dim)
+    for (s, turn) in [(g.sleeves[i], arm), (g.seams[i], palm)] {
+        w.set_pos(s, wrist)
+        w.set_rot(s, at.rot.mul(turn))
+        w.set_scale(s, math.Vec3.splat(size * g.skins[k].size))
+        w.set_param(s, dim)
     }
-    let up = h.at[0].sub(h.at[11]).normalize_or_zero()
-    w.set_pos(g.cuffs[i], h.at[0])
-    w.set_rot(g.cuffs[i], math.Quat.from_rotation_arc(math.Vec3.Y, up))
-    w.set_scale(g.cuffs[i], math.Vec3.splat(size))
-    w.set_param(g.cuffs[i], dim)
 }
 
 /// Where a finger's joints are along it, when it is straight, and how wide apart the fingers start.
@@ -82,7 +178,7 @@ priv const ALONG: [f32; 5] = [0.030, 0.088, 0.128, 0.153, 0.172]
 /// Makes up the joints of a hand that is only known by its grip. `side` is 1 for a right hand. The curls are
 /// for the thumb, the first finger and the others.
 pub fn made_up(grip: bxr.input.Pose, side: f32, curl: [f32; 3], size: f32) -> Grip {
-    let g = Grip { at: [math.Vec3.ZERO; 25], live: true }
+    let g = Grip { at: [math.Vec3.ZERO; 25], live: true, side }
     // In a grip the fingers reach along -Y, the back of a right hand is +X and its thumb is at -Z.
     g.at[0] = grip.point(v3(side * 0.012, 0.085, 0.022).scale(size))
     for k in 0..5u64 {
@@ -123,7 +219,7 @@ pub fn of_rider(f: bxr.input.Frame, s: bxr.input.HandState, i: u64, car: bxr.inp
     if !s.live || f.mode == bxr.abi.MODE_FLAT && i == 0 { return Grip { at: [math.Vec3.ZERO; 25] } }
     if f.mode == bxr.abi.MODE_FLAT { return made_up(on_page(car, f.head.pos, s.aim.forward(), s.select.value), 1.0, [0.35, 0.06, 0.72], 1.0) }
     if s.source == .Hand && f.has_joints(i) {
-        let g = Grip { at: [math.Vec3.ZERO; 25], live: true }
+        let g = Grip { at: [math.Vec3.ZERO; 25], live: true, side: bxr.input.side(i) }
         for j in 0..JOINTS { g.at[j] = f.joint_pos(i, j) }
         return g
     }

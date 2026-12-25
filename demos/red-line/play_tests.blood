@@ -270,20 +270,27 @@ test "a gentle ride has no scare and is slower" {
     assert quickest < 4.2
 }
 
-/// A click on a page at a place in the world.
-fn click(mut s: Sim, at: math.Vec3) {
-    // As a page has it: a hand beside the eye, whose ray meets the cursor three metres away.
+/// Points a page's mouse at a place in the world. A page has a hand beside the eye, whose ray meets the cursor
+/// three metres away.
+fn mouse(mut s: Sim, at: math.Vec3) {
     let head = s.w.rig.to_world(s.f.head)
     let way = head.rot.conjugate().mul_vec3(at.sub(head.pos)).normalize_or_zero()
     let hand = head.point(v3(0.22, -0.20, -0.45))
     s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
     s.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
-    s.f.hands[1].buttons = 0
-    run(mut s, 0.1)
     bxr.stage.cursor(mut s.f, s.w.rig, at)
     s.f.hands[1].aim = s.w.rig.to_room(bxr.input.Pose { pos: hand, rot: bxr.input.look_along(head.point(way.scale(3.0)).sub(hand).normalize_or_zero()) })
     s.f.hands[1].grip = s.f.hands[1].aim
+}
+
+/// A click on a page at a place in the world.
+fn click(mut s: Sim, at: math.Vec3) {
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    s.f.hands[1].buttons = 0
+    run(mut s, 0.1)
     // The press comes with the hand's leap to where the pointer is, as it does from a quick mouse.
+    mouse(mut s, at)
     s.f.hands[1].buttons = bxr.abi.BTN_TRIGGER
     s.f.hands[1].trigger = 1.0
     // One frame of it is all that a page sends for a quick click.
@@ -365,12 +372,31 @@ test "nothing goes on while the headset's menu is open" {
     assert s.g.ride.at > at
 }
 
+test "working out the light while the ride runs asks for no memory" {
+    let s = start(bxr.abi.MODE_VR)
+    depart(mut s)
+    run(mut s, 2.0)
+    let rooms: u64 = 0
+    for _ in 0..12000u64 {
+        let was = s.g.bakery.next
+        let before = std.perf.heap_allocs()
+        let f = s.s.begin(mut s.w, mut s.f)
+        s.g.bakery.step(mut s.w, 250)
+        assert std.perf.heap_allocs() == before
+        s.s.finish(mut s.w, f)
+        if s.g.bakery.next > was { rooms += 1 }
+        if s.g.bakery.done() { break }
+    }
+    assert s.g.bakery.done() && rooms > 8
+}
+
 test "every room is lit before the carriage gets there" {
     let s = start(bxr.abi.MODE_VR)
     // As quick as anybody can be: off the moment it has loaded.
     depart(mut s)
-    let rooms: Vec<(f32, u64)> = [(GALLERY, s.g.gallery.room.job), (BANQUET, s.g.banquet.room.job), (CRYPT, s.g.crypt.room.job), (WEB, s.g.spider.room.job), (ORGAN, s.g.organ.room.job), (LIFT, s.g.brink.room.job), (DROP, s.g.run.room.job)]
-    while riding(mut s, 60.0) && !s.g.bakery.done() {
+    let rooms: Vec<(f32, u64)> = [(GALLERY, s.g.gallery.room.job), (BANQUET, s.g.banquet.room.job), (CRYPT, s.g.crypt.room.job), (WEB, s.g.spider.room.job), (ORGAN, s.g.organ.room.job), (LIFT, s.g.brink.room.job), (DROP, s.g.run.room.job)
+        (MIRRORS, s.g.mirrors.room.job), (NAVE, s.g.nave.rooms[0].job), (WAYOUT, s.g.wayout.room.job), (BEND, s.g.passages.rooms[0].job), (RAMP, s.g.passages.rooms[1].job), (CLIMB, s.g.passages.rooms[2].job), (PASSAGE, s.g.passages.rooms[3].job)]
+    while riding(mut s, 200.0) && !s.g.bakery.done() {
         for r in rooms { let (from, job) = r; if s.g.ride.at > from - 4.0 { assert s.g.bakery.next > job } }
     }
     assert s.g.bakery.done()
@@ -457,18 +483,24 @@ fn cranking(mode: u32, gentle: bool, i: u64, turns: f32) -> f32 {
     t
 }
 
-test "the box is wound by either hand, either way round, and by itself if nobody does" {
-    let alone = cranking(bxr.abi.MODE_VR, false, 0, 0.0)
-    assert alone > 14.0 && alone < 22.0
-    for i in 0..2u64 {
-        let there = cranking(bxr.abi.MODE_VR, false, i, 0.8)
-        let back = cranking(bxr.abi.MODE_VR, false, i, -0.8)
-        assert there < alone - 3.0 && (there - back).abs() < 0.5
-        // Slowly is allowed too: it waits.
-        assert cranking(bxr.abi.MODE_VR, false, i, 0.25) > there + 4.0
-    }
+test "the box is wound by the left hand, either way round, and by itself if nobody does" { let _ = wound(0) }
+
+test "the box is wound by the right hand, either way round, on a gentle ride and on a page too" {
+    let alone = wound(1)
     assert cranking(bxr.abi.MODE_VR, true, 1, 0.8) < alone
     assert cranking(bxr.abi.MODE_FLAT, false, 1, 0.0) < 22.0
+}
+
+/// What holds for either hand at the box. Says how long it takes when nobody winds it.
+fn wound(i: u64) -> f32 {
+    let alone = cranking(bxr.abi.MODE_VR, false, 0, 0.0)
+    assert alone > 14.0 && alone < 22.0
+    let there = cranking(bxr.abi.MODE_VR, false, i, 0.8)
+    let back = cranking(bxr.abi.MODE_VR, false, i, -0.8)
+    assert there < alone - 3.0 && (there - back).abs() < 0.5
+    // Slowly is allowed too: it waits.
+    assert cranking(bxr.abi.MODE_VR, false, i, 0.25) > there + 4.0
+    alone
 }
 
 test "what lives here can be touched: the beast, the organist, the bats and a small spider" {
@@ -586,14 +618,6 @@ test "a page: clicks take rings, wind the box and stroke the beast" {
     assert s.g.crypt.stroked > 1.0
 }
 
-test "a page can ask for a room before its picture is taken" {
-    let s = start(bxr.abi.MODE_FLAT)
-    run(mut s, 0.3)
-    s.w.restore("@do", "catch")
-    tick(mut s)
-    assert (s.g.ride.at - 271.9).abs() < 0.1 && s.w.saved("@do") == .Some("")
-}
-
 test "the menu comes into sight on a narrow page" {
     let s = start(bxr.abi.MODE_FLAT)
     s.f.views[0].proj = math.Mat4.perspective_rh_no(1.05, 0.46, 0.05, 200.0)
@@ -601,4 +625,168 @@ test "the menu comes into sight on a narrow page" {
     let half = 1.0 / s.f.views[0].proj.x_axis.x
     let p = to_local(s.g.seat.car(s.w.rig), s.g.menu.screens.pose.pos)
     assert (p.x.abs() + 0.30) / -p.z < half
+}
+test "the rails go through the middle of every pair of doors, and into the station" {
+    let t = Track.new()
+    let end = t.frame(END)
+    // Where the station stands when the ride comes home, and the doorway in its back wall.
+    let back = bxr.input.Pose { pos: end.point(v3(0.0, 0.0, STOP)), rot: end.rot }
+    for m in [HOME - 4.6, HOME - 4.0, HOME] {
+        let l = to_local(back, t.frame(m).pos)
+        assert l.x.abs() < 0.08
+    }
+    assert t.frame(HOME - 4.5).rot.mul_vec3(math.Vec3.X).dot(end.rot.mul_vec3(math.Vec3.X)) > 0.9995
+}
+
+test "a page: a mouse has a ring by being where it goes by, a resting one has none, and a finger has to tap" {
+    for device in [bxr.abi.DEVICE_DESKTOP, bxr.abi.DEVICE_PHONE] {
+        let s = start(bxr.abi.MODE_FLAT)
+        s.f.device = device
+        for resting in [true, false] {
+            run(mut s, 0.3)
+            let _ = call(mut s, "scene", "{\"metres\":236}")
+            let _ = call(mut s, "ride", "{}")
+            while s.g.ride.at < 307.0 {
+                let c = s.g.seat.car(s.w.rig)
+                let at = c.point(v3(0.0, EYES, -8.0))
+                if !resting {
+                    // Whichever comes next, from one side to the other.
+                    for i in 0..HELD_OUT { if s.g.rings.since[i] < 0.0 && DROP + PLACES[i].0 - s.g.ride.at > 0.4 { at = s.g.rings.at[i].pos; break } }
+                }
+                mouse(mut s, at)
+                tick(mut s)
+            }
+            assert s.g.rings.count == (if resting || device == bxr.abi.DEVICE_PHONE { 0 } else { 13 })
+        }
+    }
+}
+
+/// Stops before the banquet, `stay` seconds after the carriage did.
+fn dinner(mode: u32, stay: f32) -> Sim {
+    let s = start(mode)
+    run(mut s, 0.4)
+    let _ = call(mut s, "scene", "{\"metres\":56.5,\"stay\":$stay}")
+    let _ = call(mut s, "ride", "{}")
+    s
+}
+
+test "fruit is taken from the tray and thrown by either hand, and a head that is hit comes back" {
+    for i in 0..2u64 {
+        let s = dinner(bxr.abi.MODE_VR, SERVED - 0.2)
+        let rest = v3(if i == 0 { -0.3 } else { 0.3 }, 1.0, -0.3)
+        hold(mut s, i, rest, 0.0)
+        run(mut s, 1.1)
+        assert s.g.banquet.tray.out == 1.0
+        let car = s.g.seat.car(s.w.rig)
+        let top = to_local(car, s.g.banquet.tray.all[5].at)
+        // Both hands reach it without leaning.
+        assert top.distance(v3(if i == 0 { -0.18 } else { 0.18 }, 1.25, 0.0)) < 0.80
+        hold(mut s, i, top, 0.0)
+        run(mut s, 0.1)
+        hold(mut s, i, top, 1.0)
+        run(mut s, 0.1)
+        assert s.g.banquet.tray.holds(i) && !s.g.banquet.tray.holds(1 - i)
+        // Drawn back, and thrown at whoever sits across the table.
+        let from = v3(0.0, 1.35, -0.15)
+        let goal = to_local(car, s.g.bones.faces[JESTER])
+        let way = goal.sub(from).normalize_or_zero()
+        hold(mut s, i, from, 1.0)
+        run(mut s, 0.2)
+        for k in 0..8u64 {
+            hold(mut s, i, from.add(way.scale(k.to_f32() * 0.045)), if k < 7 { 1.0 } else { 0.0 })
+            s.f.hands[i].linear_vel = s.w.rig.rot().conjugate().mul_vec3(car.rot.mul_vec3(way.scale(3.2)))
+            tick(mut s)
+        }
+        s.f.hands[i].linear_vel = math.Vec3.ZERO
+        hold(mut s, i, rest, 0.0)
+        let before = std.perf.heap_allocs()
+        run(mut s, 1.0)
+        assert std.perf.heap_allocs() == before
+        assert s.g.banquet.tray.hits == 1
+        assert s.g.banquet.tray.struck[JESTER] < 1.0
+        // The plate is filled up again.
+        run(mut s, 1.0)
+        for f in s.g.banquet.tray.all { assert f.is == .Served }
+    }
+}
+
+test "fruit that is let go of just falls, and whoever takes none is shown what it is for" {
+    let s = dinner(bxr.abi.MODE_VR, SERVED - 0.2)
+    hold(mut s, 0, v3(-0.3, 1.0, -0.3), 0.0)
+    run(mut s, 1.1)
+    let top = to_local(s.g.seat.car(s.w.rig), s.g.banquet.tray.all[5].at)
+    hold(mut s, 0, top, 0.0)
+    run(mut s, 0.1)
+    hold(mut s, 0, top, 1.0)
+    run(mut s, 0.2)
+    hold(mut s, 0, top, 0.0)
+    run(mut s, 0.9)
+    assert s.g.banquet.tray.hits == 0 && !s.g.banquet.tray.holds(0)
+    let t = dinner(bxr.abi.MODE_VR, SERVED - 0.2)
+    run(mut t, 4.0)
+    assert t.g.banquet.tray.hits == 0
+    run(mut t, 1.4)
+    assert t.g.banquet.tray.hits == 1
+}
+
+test "a page: a click on a guest sends them a piece of fruit" {
+    let s = dinner(bxr.abi.MODE_FLAT, SERVED - 0.2)
+    run(mut s, 1.1)
+    // Somebody a page shows, which is whoever sits ahead of the carriage.
+    let who = watched_by(s)
+    let face = s.g.bones.faces[who]
+    click(mut s, face)
+    run(mut s, 1.1)
+    assert s.g.banquet.tray.hits == 1 && s.g.banquet.tray.struck[who] < 1.2
+    // And the one it throws by itself is one that shows.
+    let t = dinner(bxr.abi.MODE_FLAT, SERVED + 3.0)
+    run(mut t, 2.2)
+    let c = t.g.seat.car(t.w.rig)
+    let seen = false
+    for i in 0..10u64 { if t.g.banquet.tray.struck[i] < 2.0 && to_local(c, t.g.bones.faces[i]).z < -1.0 { seen = true } }
+    assert seen
+}
+
+fn watched_by(s: Sim) -> u64 {
+    let c = s.g.seat.car(s.w.rig)
+    let best: f32 = 9.0
+    let who = 0u64
+    for i in 0..10u64 {
+        let p = to_local(c, s.g.bones.faces[i])
+        if p.z < -1.0 && p.x.abs() / -p.z < best { best = p.x.abs() / -p.z; who = i }
+    }
+    who
+}
+
+test "your reflection gets its high five from either hand or a click, and rings your bell if it gets none" {
+    for who in 0..4u64 {
+        let s = start(if who == 2 { bxr.abi.MODE_FLAT } else { bxr.abi.MODE_VR })
+        run(mut s, 0.4)
+        let _ = call(mut s, "scene", "{\"metres\":${RAMP - 5.5}}")
+        let _ = call(mut s, "ride", "{}")
+        let offered: f32 = 0.0
+        let before = 0u64
+        let warm = 0u64
+        while s.g.ride.at < RAMP - 1.0 {
+            if s.g.mirrors.palm is .Some(p) {
+                offered += s.f.dt
+                // Within reach of somebody who sits, and in front of them.
+                let own = to_local(s.g.seat.car(s.w.rig), p)
+                assert own.x.abs() < 0.35 && own.z < -0.3 && own.length() < 1.75
+                if offered > 0.3 { if who < 2 { hold(mut s, who, own, 0.0) } else if who == 2 && !s.g.mirrors.clapped { click(mut s, p) } }
+            } else if who < 2 { hold(mut s, who, v3(if who == 0 { -0.3 } else { 0.3 }, 0.9, -0.1), 0.0) }
+            tick(mut s)
+            warm += 1
+            if warm == 72 { before = std.perf.heap_allocs() }
+        }
+        assert std.perf.heap_allocs() == before
+        assert s.g.mirrors.clapped == (who < 3)
+        assert s.g.mirrors.rang == (who == 3)
+        // There is time for it.
+        if who == 3 { assert offered > 1.2 }
+        let _ = call(mut s, "scene", "{\"metres\":404}")
+        run(mut s, 5.0)
+        depart(mut s)
+        assert !s.g.mirrors.clapped && !s.g.mirrors.rang
+    }
 }

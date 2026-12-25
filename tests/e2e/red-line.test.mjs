@@ -83,6 +83,29 @@ test('red-line: a mouse looks about, puts on a hat, takes the lantern and rides'
   assert.deepEqual(errors, []);
 });
 
+test('red-line: a mouse catches rings by pointing where they go by', async (t) => {
+  const { page, errors, close } = await visit('red-line');
+  t.after(close);
+  await ready(page);
+  await ask(page, 'ride');
+  await ask(page, 'scene', { metres: 246 });
+  await ask(page, 'ride');
+  // Metres along the line, to the right of the seat and up from the rails, as in rings.blood.
+  const rings = [[258, -0.66, 1.4], [262, 0.66, 1.4], [266, -0.66, 1.4], [270, 0.66, 1.4], [275.5, 0.64, 1.52], [281, -0.68, 1.26], [288.5, 0.68, 1.26], [297.5, -0.64, 1.52]];
+  for (const [metres, x, y] of rings) {
+    // Where it will be when it is two metres away. Nothing is pressed.
+    const [px, py] = await page.evaluate(([x, y, proj]) => {
+      const lens = window.app.x.input;
+      return [(0.5 + x / 2 * lens[proj] / 2) * innerWidth, (0.5 - y / 2 * lens[proj + 5] / 2) * innerHeight];
+    }, [x, y - 1.58, abi.IN_VIEWS + 16]);
+    await page.mouse.move(px, py);
+    await until(async () => (await ride(page)).at > metres - 0.8, `the ring at ${metres} m`, 15000);
+  }
+  const bits = (await ride(page)).rings.toString(2).replaceAll('0', '').length;
+  assert.ok(bits >= 5, `${bits} rings`);
+  assert.deepEqual(errors, []);
+});
+
 test('red-line: a thumb on a phone looks about and starts the ride', async (t) => {
   const { page, errors, close } = await visit('red-line', { viewport: { width: 390, height: 844 } });
   t.after(close);
