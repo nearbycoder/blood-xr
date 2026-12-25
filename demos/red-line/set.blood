@@ -58,6 +58,10 @@ pub const CANDLE: math.Vec3 = math.Vec3 { x: 1.0, y: 0.46, z: 0.13 }
 
 pub struct Set {
     parts: Vec<bxr.geo.Mesh>
+    /// What lies on the walls. It casts no shadows of its own.
+    relief: Vec<bxr.geo.Mesh>
+    /// What only casts shadows.
+    unseen: bxr.geo.Mesh
     pub lamps: Vec<Lamp>
     /// Light from nowhere, above and below.
     pub above: math.Vec3
@@ -68,8 +72,9 @@ pub struct Set {
 
 pub fn Set.new(frame: bxr.input.Pose) -> Set {
     let parts: Vec<bxr.geo.Mesh> = []
-    for _ in 0..PAINTS { parts.push(bxr.geo.Mesh.new()) }
-    Set { parts, lamps: [], above: v3(0.010, 0.010, 0.016), below: v3(0.006, 0.004, 0.004), frame }
+    let relief: Vec<bxr.geo.Mesh> = []
+    for _ in 0..PAINTS { parts.push(bxr.geo.Mesh.new()); relief.push(bxr.geo.Mesh.new()) }
+    Set { parts, relief, unseen: bxr.geo.Mesh.new(), lamps: [], above: v3(0.010, 0.010, 0.016), below: v3(0.006, 0.004, 0.004), frame }
 }
 
 pub fn Set.put(mut s: Set, paint: u64, m: bxr.geo.Mesh, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ONE) {
@@ -148,32 +153,48 @@ pub fn Set.doorway(mut s: Set, wall: u64, low: math.Vec3, high: math.Vec3, z: f3
 }
 
 /// How a passage looks across: a pointed arch, from the left foot over the top to the right one.
-priv const ARCH: u64 = 11
+priv const ARCH: u64 = 17
 
-/// A passage that follows the line, seen from inside, with a floor.
-pub fn Set.tunnel(mut s: Set, t: Track, wall: u64, floor: u64, from: f32, to: f32, wide: f32, high: f32, step: f32) {
-    let m = bxr.geo.Mesh.new()
-    let ground = bxr.geo.Mesh.new()
+/// The inside of a passage that follows the line.
+pub fn Set.inside(s: Set, t: Track, from: f32, to: f32, wide: f32, high: f32, step: f32) -> Wall {
+    let w = Wall { cols: ARCH, at: [], out: [], along: [], across: [] }
     let n = std.num.max(((to - from) / step).to_u64(), 1)
     for i in 0..=n {
-        let f = t.frame(between(from, to, i.to_f32() / n.to_f32()))
+        let m = between(from, to, i.to_f32() / n.to_f32())
+        w.along.push(m - from)
+        let f = t.frame(m)
         let turn = s.frame.rot.conjugate().mul(f.rot)
         for k in 0..ARCH {
             let u = k.to_f32() / (ARCH - 1).to_f32() * 2.0 - 1.0
             let a = u.abs()
             // Straight up to shoulder height, and round from there to a point.
-            let (x, y, nx, ny) = if a > 0.6 { (1.0f32, (1.0 - a) / 0.4 * 0.55, 1.0f32, 0.0f32) } else {
-                let c = a / 0.6
+            let (x, y, nx, ny) = if a > 0.76 { (1.0f32, (1.0 - a) / 0.25 * 0.55, 1.0f32, 0.0f32) } else {
+                let c = a / 0.75
                 (std.f32.sin(c * std.f32.HALF_PI), 0.55 + 0.45 * std.f32.cos(c * std.f32.HALF_PI), c, 1.0 - c)
             }
             let side: f32 = if u < 0.0 { -1.0 } else { 1.0 }
-            let _ = m.vertex(to_local(s.frame, f.point(v3(side * x * wide, y * high - 0.08, 0.0))), turn.mul_vec3(v3(-side * nx, -ny, 0.0).normalize_or_zero()), 0.0, 0.0)
-        }
-        for k in 0..5u64 {
-            let _ = ground.vertex(to_local(s.frame, f.point(v3((k.to_f32() / 2.0 - 1.0) * wide, -0.08, 0.0))), math.Vec3.Y, 0.0, 0.0)
+            let p = v3(side * x * wide, y * high - 0.08, 0.0)
+            if i == 0 { w.across.push(if k == 0 { 0.0 } else { w.across[k - 1] + to_local(s.frame, f.point(p)).distance(w.at[k - 1]) }) }
+            w.at.push(to_local(s.frame, f.point(p)))
+            w.out.push(turn.mul_vec3(v3(-side * nx, -ny, 0.0).normalize_or_zero()))
         }
     }
-    for i in 0..n.to_u32() {
+    w
+}
+
+/// Puts that passage up, with a floor. What is behind a lining is dark, so a `tone` of 0 leaves it out: then it only
+/// throws shadows.
+pub fn Set.tunnel(mut s: Set, inside: Wall, wall: u64, floor: u64, tone: f32 = 1.0) {
+    let m = bxr.geo.Mesh.new()
+    let ground = bxr.geo.Mesh.new()
+    let rows = inside.along.len()
+    for i in 0..rows {
+        for k in 0..ARCH { let _ = m.vertex(inside.at[i * ARCH + k], inside.out[i * ARCH + k], toned(tone).x, 0.0) }
+        let left = inside.at[i * ARCH]
+        let right = inside.at[i * ARCH + ARCH - 1]
+        for k in 0..5u64 { let _ = ground.vertex(left.lerp(right, k.to_f32() / 4.0), math.Vec3.Y, 0.0, 0.0) }
+    }
+    for i in 0..rows.to_u32() - 1 {
         for k in 0..ARCH.to_u32() - 1 {
             let a = i * ARCH.to_u32() + k
             let b = a + ARCH.to_u32()
@@ -187,7 +208,7 @@ pub fn Set.tunnel(mut s: Set, t: Track, wall: u64, floor: u64, from: f32, to: f3
             ground.triangle(a, b + 1, b)
         }
     }
-    s.parts[wall].append(m)
+    if tone > 0.0 { s.parts[wall].append(m) } else { s.unseen.append(m) }
     s.parts[floor].append(ground)
 }
 
@@ -228,8 +249,9 @@ priv struct Bake {
     above: math.Vec3
     below: math.Vec3
     shade: bxr.geo.Bvh
-    k: u64
     i: u64
+    /// What the last vertex saw of each lamp, and then how open it was there.
+    seen: Vec<f32>
 }
 
 pub fn Bakery.new() -> Bakery { Bakery { jobs: [], next: 0 } }
@@ -255,27 +277,28 @@ pub fn Bakery.hurry(mut b: Bakery, mut w: bxr.World, job: u64) { if job >= b.nex
 /// Gives back how many rays are left over, which is none unless the room is done.
 priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64, blind: bool) -> u64 {
     let left = rays
-    while b.k < b.parts.len() {
-        let k = b.k
+    while b.parts.len() > 0 {
+        let k = b.parts.len() - 1
         let n = b.parts[k].vertex_count()
         let i = b.i
         while i < n {
-            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade, blind)
+            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade, mut b.seen, blind)
             i += 1
             if used >= left { b.i = i; return 0 }
             left -= used
         }
-        w.update_mesh(b.ids[k], b.parts[k].clone())
-        b.k += 1
+        // Handed over whole: a copy would ask for memory in the middle of the ride.
+        w.update_mesh(b.ids[k], b.parts.pop() ?? bxr.geo.Mesh.new())
         b.i = 0
     }
     left
 }
 
-priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh, blind: bool) -> u64 {
+priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh, mut seen: [f32], blind: bool) -> u64 {
     let used: u64 = 3
     let p = m.position(i)
     let nor = m.normal(i)
+    let (tone, deep, follows) = untoned(m.uv(i).x)
     let from = p.add(nor.scale(0.015))
     // Corners are darker: a few short looks around.
     let help = if nor.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
@@ -283,12 +306,14 @@ priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec
     let v = nor.cross(u)
     let open: f32 = 1.0
     for (a, b) in [(0.8f32, 0.0f32), (-0.4, 0.7), (-0.4, -0.7)] {
-        if blind { break }
+        if blind || follows { break }
         let dir = nor.scale(0.55).add(u.scale(a)).add(v.scale(b))
         if shade.raycast(math.Ray.new(from, dir), 0.55) is .Some(h) { open -= 0.24 * (1.0 - h.t / 0.55) }
     }
+    if follows { open = seen[lamps.len]; used = 1 } else { seen[lamps.len] = open; for k in 0..lamps.len { seen[k] = 1.0 } }
     let c = below.lerp(above, nor.y * 0.5 + 0.5)
-    for l in lamps {
+    for k in 0..lamps.len {
+        let l = lamps[k]
         let d = l.at.sub(p)
         let sq = d.length_sq()
         let reach = l.reach * l.reach
@@ -303,25 +328,32 @@ priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec
         if counts < 0.004 { continue }
         // What hardly shows isn't worth looking for a shadow in.
         if counts < 0.022 { c = c.add(l.light.scale(much * 0.6)); continue }
+        if follows { c = c.add(l.light.scale(much * seen[k])); continue }
         used += 1
         // Lamps have a size, and stand in something: what is nearly there doesn't count.
         let reaches = if far < 0.3 || blind { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
+        seen[k] = reaches
         c = c.add(l.light.scale(much * reaches))
     }
-    keep_light(mut m, i, c, open)
+    keep_light(mut m, i, c.scale(tone), open * (1.0 - 0.6 * deep))
     used
 }
 
 /// Puts the room in the world, one draw whatever its paints, and leaves its light to `bakery`.
 pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, mut bakery: Bakery, name: str) -> Room {
     let whole = bxr.geo.Mesh.new()
-    if !bakery.blind { for m in s.parts { whole.append(m) } }
+    if !bakery.blind { for m in s.parts { whole.append(m) }; whole.append(s.unseen) }
     let shade = bxr.geo.Bvh.build(whole)
     let out: Vec<bxr.Entity> = []
     let parts: Vec<bxr.geo.Mesh> = []
     let ids: Vec<bxr.MeshId> = []
     let pieces: Vec<bxr.Piece> = []
-    for k in 0..PAINTS { pieces.push(bxr.Piece { mesh: s.parts[k].clone(), material: paints.all[k] }) }
+    for k in 0..PAINTS {
+        // Drawn first, so that what it hides costs nothing.
+        let m = s.relief[k].clone()
+        m.append(s.parts[k])
+        pieces.push(bxr.Piece { mesh: move m, material: paints.all[k] })
+    }
     for p in w.join(pieces) {
         parts.push(p.mesh.clone())
         let id = w.mesh(p.mesh.clone())
@@ -332,7 +364,7 @@ pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, mut bakery: Bak
         out.push(e)
     }
     let job = bakery.jobs.len()
-    bakery.jobs.push(Bake { parts, ids, lamps: s.lamps.clone(), above: s.above, below: s.below, shade, k: 0, i: 0 })
+    bakery.jobs.push(Bake { parts, ids, lamps: s.lamps.clone(), above: s.above, below: s.below, shade, i: 0, seen: Vec.filled(s.lamps.len() + 1, 1.0) })
     Room { parts: out, job }
 }
 
