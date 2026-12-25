@@ -1,4 +1,5 @@
-// Paints the small textures of the Playground and writes them into textures.blood as data URLs:
+// Paints the small texture that belongs in the download and writes it into textures.blood as a data URL. The
+// large ones are files, see pictures.mjs:
 // node demos/playground/textures.mjs (needs Chrome)
 import { writeFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
@@ -36,20 +37,10 @@ const urls = await page.evaluate(() => {
     const a = soft(Math.max(0, Math.min(1, (1 - r) * 1.5))) * lump;
     return [255, 255, 255, 255 * Math.max(0, Math.min(1, a))];
   });
-  // Stones in tar, near white, to be tinted. Nothing in it is large, or the tiles would show from the air.
-  const grit = paint(128, 0.55, (u, v) => {
-    const l = 0.72 + 0.34 * (noise(u, v, 64, 1) - 0.5) + 0.22 * (noise(u, v, 32, 2) - 0.5) + 0.12 * (noise(u, v, 13, 5) - 0.5);
-    return [255 * l, 255 * l, 255 * l, 255];
-  });
-  // Blades and tufts.
-  const turf = paint(128, 0.5, (u, v) => {
-    const l = 0.62 + 0.5 * (noise(u, v, 48, 7) - 0.5) + 0.5 * (noise(u, v, 12, 8) - 0.5);
-    return [255 * l, 255 * Math.min(1, l * 1.03), 255 * l * 0.92, 255];
-  });
-  return { puff, grit, turf };
+  return { puff };
 });
 await browser.close();
-const says = { puff: 'A soft uneven round, white with an alpha.', grit: 'Tarmac and gravel, near white. Repeats.', turf: 'Grass, near white. Repeats.' };
+const says = { puff: 'A soft uneven round, white with an alpha.' };
 writeFileSync(new URL('./textures.blood', import.meta.url), `/// Written by textures.mjs.
 namespace playground
 
