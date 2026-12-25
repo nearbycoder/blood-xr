@@ -303,7 +303,8 @@ async function main() {
   const names = named.length ? named : [...new Set(heavy)].slice(0, 6).map((m) => `m${m}`);
   for (const name of names) {
     const cost = await compare([{ name: 'whole' }, { name: `without ${name}`, without: { kind: name[0], id: Number(name.slice(1)) } }], pairs, { ...options, quiet: true });
-    tell({ name, ...cost }, () => { console.log(`\nWithout ${name}: ${says({ ...cost, sure: cost.agreed })}, ${ms(cost.before)} to ${ms(cost.after)}`); warn(cost.trouble); });
+    // Drawing less can't take longer, so where it seems to, that is noise too.
+    tell({ name, ...cost }, () => { console.log(`\nWithout ${name}: ${says({ ...cost, sure: cost.agreed && cost.share < 0 })}, ${ms(cost.before)} to ${ms(cost.after)}`); warn(cost.trouble); });
   }
 }
 
