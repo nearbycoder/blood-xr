@@ -144,7 +144,7 @@ Keep using `bxr.model.place` for a model the agent changes at runtime.
   with a reserved physics body. Call `restore` to reuse it.
 - `bxr.phys.Fragments` reserves rigid bodies for broken glass. Put the room on layer 1 and the
   vehicle on layer 2. Call `shatter` and draw each piece at its body's pose. Use
-  `bxr.anim.Particles` for short-lived sparks.
+  `bxr.play.Sparks` for the sparks.
 
 ## Play Breaker 09
 
@@ -157,11 +157,12 @@ On the page a click or a tap is a blow. Hold a part and drag to rip it off, hold
 the page to feed it to the mill. W and S push and pull what is held. R brings another car.
 
 Whatever is done first, a blow or a door torn off, starts a shift with sixty seconds on the clock. Every car that goes through buys more, less
-each time, and so does an order that is done: the board over the mouth says what the foreman wants with
-this one. Nine cars clear the line. Parts pay when they come off and again when they are fed, more the
+each time, and an order that is done buys ten seconds: the board over the mouth says what the foreman wants
+with this one, and hardly anybody clears the line without it. Nine cars clear the line. Parts pay when they come off and again when they are fed, more the
 quicker they follow each other. A car that is in the rollers when the time is up still counts. The best
 shift is kept on the device. The rules are in `demos/crusher/shift.blood` and the wrecks in
-`orders.blood`; they read `bxr.workshop.Game.tally`, which any world with the machine can.
+`orders.blood`; `human_tests.blood` plays whole shifts as somebody who is slow, misses and forgets the board, so run
+it after a change to either. The rules read `bxr.workshop.Game.tally`, which any world with the machine can.
 
 - An engine that was left in some cars jams the rollers. Three blows free it, or seven seconds.
 - Gas that goes off beside a car takes everything off it. In the mill it stops the rollers for five seconds.
@@ -172,7 +173,8 @@ The agent can call `shift` to see how things stand, `wreck` with a number from 1
 
 `bxr.workshop.Game.next` is the `Make` of the next car: its size, colour, how hard its seams are, and
 whether it carries gas or jams the mill. `Game.voice` holds the sounds, so a world can bring its own;
-Breaker 09 makes its own with `demos/crusher/sounds.mjs`.
+Breaker 09 makes its own with `demos/crusher/sounds.mjs`. They carry three metres at full strength, or the mill
+would be quieter than the chimes. `Game.still_at` says where a part is that hasn't come off yet.
 
 The car uses a single box for physics and each part that has come off has one of its own. Dents change the
 rendered shell and its trim. A car knocked out of reach comes back with its dents. A rebuild keeps the
