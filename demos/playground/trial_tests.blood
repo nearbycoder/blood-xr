@@ -309,3 +309,88 @@ test "how a kart is driven is told while the seconds are counted, and not in the
     }
     assert counted && s.g.contest.stage == .Race && s.g.contest.clock > 2.2 && s.g.contest.stays == 0.0 && s.g.ride.told
 }
+
+/// A right controller at `from` that points at a place in the room, with its trigger held or not.
+fn Sim.point(mut s: Sim, from: math.Vec3, to: math.Vec3, held: bool) {
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    s.f.hands[1].aim = bxr.input.Pose { pos: from, rot: math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero()) }
+    s.f.hands[1].grip = s.f.hands[1].aim
+    s.f.hands[1].buttons = if held { bxr.abi.BTN_TRIGGER } else { 0 }
+    s.f.hands[1].trigger = if held { 1.0 } else { 0.0 }
+}
+
+test "the menu is taken by its bar and left somewhere, on foot in the world and in a car over its road" {
+    let s = start(bxr.abi.MODE_VR)
+    let _ = s.ask("build", "{\"from\":\"comet hopper\"}")
+    let from = math.Vec3.new(0.25, 1.2, -0.25)
+    for riding in [false, true] {
+        if riding { let _ = s.ask("world", "{\"ride\":true}"); s.point(from, math.Vec3.new(3.0, 0.0, 0.0), false) }
+        s.run(1.5)
+        s.f.hands[0].kind = bxr.abi.HAND_CONTROLLER
+        s.f.hands[0].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+        for down in [true, false] { s.f.hands[0].buttons = if down { bxr.abi.BTN_SECONDARY } else { 0 }; s.run(0.1) }
+        assert s.g.menu.open && !s.g.menu.holder.pinned()
+        // The bar lies just under the page, whatever its height.
+        let p = s.w.rig.to_room(s.g.menu.pages[s.g.menu.page].pose())
+        let bar = p.point(math.Vec3.new(0.05, -s.g.menu.pages[s.g.menu.page].extent().y * 0.5 - 0.036, 0.0))
+        s.point(from, bar, false)
+        s.run(0.3)
+        assert s.g.menu.holder.caught(1) && s.g.hands.busy[1]
+        s.point(from, bar, true)
+        s.run(0.1)
+        for k in 1..=20u64 { s.point(from, bar.add(math.Vec3.X.scale(0.015 * k.to_f32())), true); s.run(0.02) }
+        s.run(0.5)
+        s.point(from, bar.add(math.Vec3.X.scale(0.3)), false)
+        s.run(0.1)
+        assert s.g.menu.holder.pinned() && s.g.menu.open
+        let put = s.g.menu.pages[s.g.menu.page].pose()
+        let seat = s.w.rig.to_room(put)
+        assert seat.pos.x > p.pos.x + 0.2
+        s.point(from, math.Vec3.new(3.0, 0.0, 0.0), false)
+        s.run(0.1)
+        s.point(from, math.Vec3.new(3.0, 0.0, 0.0), riding)
+        // They go somewhere: on foot away from it, and in the car together with it.
+        let home = s.f.head.pos
+        if !riding { s.f.head.pos = home.add(math.Vec3.new(-0.5, 0.0, 1.2)) }
+        let was = s.w.rig.pos
+        s.run(1.5)
+        // It hangs where the seat was at the start of the frame, which is what the frame is seen from.
+        let seen_from = s.w.rig
+        s.run(0.02)
+        let now = s.g.menu.pages[s.g.menu.page].pose()
+        if riding { assert s.w.rig.pos.distance(was) > 0.5 && seen_from.to_room(now).pos.distance(seat.pos) < 0.005 } else { assert now.pos.distance(put.pos) < 0.001 }
+        s.f.head.pos = home
+        s.point(from, math.Vec3.new(3.0, 0.0, 0.0), false)
+        for down in [true, false] { s.f.hands[0].buttons = if down { bxr.abi.BTN_SECONDARY } else { 0 }; s.run(0.1) }
+        assert !s.g.menu.open
+    }
+}
+
+test "in a room the first things are toys: they stand by themselves within reach, and nobody is asked to get in" {
+    let s = first_visit(bxr.abi.MODE_AR)
+    s.run(0.2)
+    let first: Vec<math.Vec3> = []
+    for t in s.g.yard.things { first.push(t.pos); assert t.reach < 0.9 && t.pos.x.abs() < 1.5 && t.pos.z < -0.9 && t.pos.z > -2.7 }
+    s.run(3.0)
+    assert s.g.yard.things.len() == WELCOME_SMALL.len()
+    for i in 0..first.len() {
+        // The spider comes to see who is there.
+        if s.g.yard.things[i].name == "spider" { continue }
+        assert s.g.yard.things[i].pos.distance(first[i]) < 0.08
+    }
+    s.f.head.pos = math.Vec3.new(0.6, 1.0, -0.9)
+    s.f.head.rot = math.Quat.from_rotation_x(-1.0)
+    s.run(0.3)
+    assert s.g.hello.over is .None && s.g.nearest_seat(14.0) is .None
+}
+
+test "a dummy stands on its stand until it is hit" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(6.0)
+    let .Some(i) = s.g.find_thing("dummy") else { assert false; return }
+    assert s.g.yard.things[i].part_pose(s.g.yard.phys, 2).0.y > 1.15
+    s.g.yard.burst(s.g.yard.things[i].pos.add(math.Vec3.new(1.0, 0.4, 0.0)), 2.0)
+    s.run(9.0)
+    assert s.g.yard.things[i].part_pose(s.g.yard.phys, 2).0.y < 0.8
+}
