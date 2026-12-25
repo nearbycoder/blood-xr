@@ -45,7 +45,7 @@ function difference(page, ...pngs) {
   }, pngs.map((png) => `data:image/png;base64,${png.toString('base64')}`));
 }
 
-for (const [name, blend, scene = ''] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2], ['of flesh and blood', 0, '?gore'], ['of models', 0, '?made'], ['of the moving lamp', 0, '?lamp'], ['of a town at night', 0, '?town'], ['of fine things', 0, '?fine'], ['of many looks in one mesh', 0, '?looks']]) {
+for (const [name, blend, scene = ''] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2], ['of flesh and blood', 0, '?gore'], ['of models', 0, '?made'], ['of the moving lamp', 0, '?lamp'], ['of a town at night', 0, '?town'], ['of a town with a map of its streets', 0, '?streets'], ['of fine things', 0, '?fine'], ['of many looks in one mesh', 0, '?looks']]) {
   test(`WebGL2 and WebGPU draw the same picture ${name}`, async (t) => {
     const gl = await picture(t, blend, '/host/gl/renderer.js', 'createGLRenderer', scene);
     if (!gl.png) return t.skip('the WebGL2 renderer has no ready() yet');
