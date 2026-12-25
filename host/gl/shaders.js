@@ -805,6 +805,10 @@ void main() {
 #if defined(BLEND) || defined(DISSOLVE)
   color *= alpha;
 #endif
+#if SHADE == UNLIT && !defined(BLEND)
+  // Nothing at all, see MATF_ROOM.
+  if ((int(m_info.y) & ROOM) != 0) color = vec4(0.0);
+#endif
 }`;
 
 const SKY_VERTEX = `
@@ -859,7 +863,7 @@ export function programSource(key) {
   const made = on(KEY_MADE);
   const defines = [
     `#define WORN ${abi.SHADE_WORN}`, `#define TOWN ${abi.SHADE_TOWN}`, `#define FINE ${abi.SHADE_FINE}`,
-    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`, `#define FAR ${abi.MATF_FAR}`,
+    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`, `#define FAR ${abi.MATF_FAR}`, `#define ROOM ${abi.MATF_ROOM}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
     `#define LIQUID ${abi.SHADE_LIQUID}`, `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,

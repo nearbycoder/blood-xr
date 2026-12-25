@@ -246,6 +246,7 @@ export const MATF_LOOKS = 32768;
 export const LOOK_STEP = 65536.0;
 export const MATF_SOFT = 65536;
 export const MATF_CARD = 131072;
+export const MATF_ROOM = 262144;
 export const ENV_WORDS = 96;
 export const ENV_SUN_DIR = 0;
 export const ENV_EXPOSURE = 3;
