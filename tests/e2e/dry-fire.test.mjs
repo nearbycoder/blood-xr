@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
+import { frames } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 const shot = (page, name) => page.screenshot({ path: `dist/shots/dry-fire-${name}.png` });
@@ -93,6 +94,9 @@ test('a visitor with a mouse takes a gun, hits the paper, and loads it again', {
   await click((await gun('pistol')).mid);
   await until(page, () => window.where().hands[1].has === 'Gun');
   const before = (await gun('pistol')).rounds;
+  await click([-0.62, 0.985, -1.02]);
+  await frames(page, 6);
+  assert.equal((await gun('pistol')).shots, 0, 'the bell used the click');
 
   // The sights come up with the right button, and what they cover is what gets hit.
   const paper = [0, 1.5, -(await where(page)).paper];
@@ -262,19 +266,47 @@ test('somebody left-handed shoots, loads with the other hand and starts the cour
   await press('right', 'squeeze', 0);
   assert.ok((await where(page)).gun.pistol.rounds >= held - 1, 'it is loaded');
   await go('right', [0.25, 1.2, -0.1]);
+  await startAtSign(page, 'left', go, tap);
+  assert.deepEqual(errors, []);
+});
 
-  // Aim at the sign: the gun is turned from where it points now to where the sign is.
-  await go('left', [-0.08, 1.45, -0.38]);
-  await page.waitForTimeout(300);
+test('a panel press stays on the panel and the right grip still works after trying the trigger', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  const { go, place, press, tap } = await controllers(page);
+  const { gun, magazines } = await where(page);
+  await go('left', [-1, 1.32, -0.1]);
+  await press('left', 'trigger', 1);
+  await place('left', magazines.find((m) => m.gun === 'pistol').at, FORWARD);
+  await frames(page, 10);
+  assert.equal((await where(page)).hands[0].has, 'Nothing');
+  await press('left', 'trigger', 0);
+  await go('left', [-0.25, 1.2, -0.1]);
+  await go('right', gun.pistol.grip);
+  await press('right', 'trigger', 1);
+  await page.waitForTimeout(wait(150));
+  assert.equal((await where(page)).hands[1].has, 'Nothing');
+  await press('right', 'squeeze', 1);
+  await until(page, () => window.where().hands[1].has === 'Gun');
+  await press('right', 'trigger', 0);
+  assert.equal((await where(page)).gun.pistol.shots, 0);
+  await startAtSign(page, 'right', go, tap);
+  assert.deepEqual(errors, []);
+});
+
+// Turn from where the gun points now to the sign.
+async function startAtSign(page, side, go, tap) {
+  const at = [side === 'left' ? -0.08 : 0.08, 1.45, -0.38];
+  await go(side, at);
+  await page.waitForTimeout(wait(300));
   const turn = (await where(page)).gun.pistol;
   const to = [-1.55, 1.86, -8].map((v, i) => v - turn.mid[i] - (i === 1 ? 0.02 : 0));
   const mul = (p, q) => [p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1], p[3] * q[1] - p[0] * q[2] + p[1] * q[3] + p[2] * q[0], p[3] * q[2] + p[0] * q[1] - p[1] * q[0] + p[2] * q[3], p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2]];
   const up = Math.asin(to[1] / Math.hypot(...to)) / 2;
   const left = Math.atan2(-to[0], -to[2]) / 2;
   const aim = mul(mul([0, Math.sin(left), 0, Math.cos(left)], [Math.sin(up), 0, 0, Math.cos(up)]), [-turn.turn[0], -turn.turn[1], -turn.turn[2], turn.turn[3]]);
-  await go('left', [-0.08, 1.45, -0.38], aim);
-  await tap('left', 'trigger');
-  await shot(page, 'left');
+  await go(side, at, aim);
+  await tap(side, 'trigger');
+  await shot(page, side);
   await until(page, () => window.where().drill === 'Wait');
-  assert.deepEqual(errors, []);
-});
+  assert.equal((await where(page)).task, 'plates');
+}
