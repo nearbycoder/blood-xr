@@ -37,157 +37,78 @@ const ROOT_Y: [f32; 5] = [0.020, 0.034, 0.012, -0.010, -0.031]
 const ROOT_Z: [f32; 5] = [0.040, -0.016, -0.019, -0.016, -0.010]
 
 pub struct Hands {
-    /// Lengths of finger that bend, and the round ends of them.
-    priv lengths: Pen
-    priv ends: Pen
-    /// For each hand: the palm, the strap round the wrist and the sleeve.
+    /// Straight lengths of finger, those that bend, and the ends.
+    priv fingers: Vec<Pen>
+    /// For each hand: the glove without its fingers, and the sleeve below and above the elbow.
     priv solid: Vec<bxr.Entity>
+    /// The first of the pictures they wear, and whether those have come. Without them all this is white.
+    priv pictures: u32
+    priv here: bool = false
     pub grasp: [Grasp; 2] = [OPEN; 2]
     /// Where each hand was drawn.
     pub at: [bxr.input.Pose; 2] = [bxr.input.Pose.IDENTITY; 2]
     priv seen: [bool; 2] = [false; 2]
+    /// Every straight bit of the hands that were drawn, with how thick it is: what shades the bench.
+    pub bones: Vec<(math.Vec3, math.Vec3, f32)> = []
     /// Where the eyes are, from which the shoulders follow.
     pub head: bxr.input.Pose = bxr.input.Pose.IDENTITY
 }
 
-/// A slice across the hand: how far back, its middle, and half its thickness and height.
-@derive(Copy)
-priv struct Slice { z: f32, x: f32, y: f32, thick: f32, high: f32 }
+/// The numbers of the three lengths of finger in their row of pens.
+priv const BONE: u64 = 0
+priv const JOINT: u64 = 1
+priv const TIP: u64 = 2
 
-const PALM: [Slice; 9] = [
-    Slice { z: 0.112, x: 0.031, y: -0.0090, thick: 0.0205, high: 0.0265 }
-    Slice { z: 0.092, x: 0.031, y: -0.0075, thick: 0.0215, high: 0.0290 }
-    Slice { z: 0.070, x: 0.030, y: -0.0045, thick: 0.0215, high: 0.0345 }
-    Slice { z: 0.046, x: 0.030, y: -0.0015, thick: 0.0195, high: 0.0400 }
-    Slice { z: 0.020, x: 0.0315, y: 0.0010, thick: 0.0165, high: 0.0435 }
-    Slice { z: -0.002, x: 0.0330, y: 0.0015, thick: 0.0142, high: 0.0445 }
-    Slice { z: -0.015, x: 0.0335, y: 0.0015, thick: 0.0120, high: 0.0430 }
-    Slice { z: -0.023, x: 0.0335, y: 0.0015, thick: 0.0080, high: 0.0395 }
-    Slice { z: -0.026, x: 0.0335, y: 0.0015, thick: 0.0010, high: 0.0330 },
-]
-const STRAP: [Slice; 6] = [
-    Slice { z: 0.127, x: 0.0315, y: -0.0100, thick: 0.0215, high: 0.0275 }
-    Slice { z: 0.127, x: 0.0315, y: -0.0100, thick: 0.0262, high: 0.0318 }
-    Slice { z: 0.124, x: 0.0315, y: -0.0098, thick: 0.0272, high: 0.0328 }
-    Slice { z: 0.099, x: 0.0310, y: -0.0082, thick: 0.0258, high: 0.0322 }
-    Slice { z: 0.096, x: 0.0310, y: -0.0080, thick: 0.0246, high: 0.0310 }
-    Slice { z: 0.096, x: 0.0310, y: -0.0080, thick: 0.0200, high: 0.0270 },
-]
-const SLEEVE: [Slice; 9] = [
-    Slice { z: 0.318, x: 0.0320, y: -0.0110, thick: 0.0010, high: 0.0010 }
-    Slice { z: 0.320, x: 0.0320, y: -0.0110, thick: 0.0330, high: 0.0350 }
-    Slice { z: 0.314, x: 0.0320, y: -0.0110, thick: 0.0395, high: 0.0415 }
-    Slice { z: 0.270, x: 0.0320, y: -0.0110, thick: 0.0390, high: 0.0412 }
-    Slice { z: 0.210, x: 0.0320, y: -0.0108, thick: 0.0362, high: 0.0386 }
-    Slice { z: 0.155, x: 0.0320, y: -0.0104, thick: 0.0322, high: 0.0356 }
-    Slice { z: 0.122, x: 0.0320, y: -0.0100, thick: 0.0300, high: 0.0340 }
-    Slice { z: 0.1185, x: 0.0320, y: -0.0098, thick: 0.0286, high: 0.0326 }
-    Slice { z: 0.124, x: 0.0320, y: -0.0100, thick: 0.0250, high: 0.0290 },
-]
-
-/// Skin over slices, squarer than a pipe. `m` is -1 for the left hand. `folds` ripples cloth.
-priv fn loft(slices: [Slice], m: f32, knuckles: f32, folds: f32) -> bxr.geo.Mesh {
-    let out = bxr.geo.Mesh.new()
-    let n: u32 = 28
-    for j in 0..slices.len() {
-        let s = slices[j]
-        for i in 0..n + 1 {
-            let a = i.to_f32() / n.to_f32() * std.f32.TAU
-            let c = std.f32.cos(a)
-            let q = std.f32.sin(a)
-            let k = std.f32.pow(std.f32.pow(c.abs(), 2.7) + std.f32.pow(q.abs(), 2.7), -1.0 / 2.7)
-            let x = c * k * s.thick
-            let y = q * k * s.high
-            // Where the fingers begin, the back of the hand rises over each.
-            if c > 0.0 && knuckles > 0.0 {
-                let bump: f32 = 0.0
-                for r in 1..5u64 { let dy = (s.y + y - ROOT_Y[r]) / 0.0085; let dz = (s.z - ROOT_Z[r] - 0.004) / 0.015; bump += std.f32.exp(-dy * dy - dz * dz) }
-                x += bump * knuckles * c
-            }
-            if folds > 0.0 && s.thick > 0.02 {
-                let f = std.f32.sin(s.z * 210.0 + a * 2.0 + std.f32.sin(a * 3.0) * 1.3) * folds
-                x += c * f
-                y += q * f
-            }
-            let _ = out.vertex(v3((s.x + x) * m, s.y + y, s.z), math.Vec3.Y, i.to_f32() / n.to_f32(), j.to_f32())
-            if i > 0 && j > 0 {
-                let p = out.vertex_count().to_u32() - 1
-                let o = p - n - 1
-                // Slices run from the wrist forward.
-                if m > 0.0 { out.triangle(o - 1, p, o); out.triangle(o - 1, p - 1, p) } else { out.triangle(o - 1, o, p); out.triangle(o - 1, p, p - 1) }
-            }
-        }
-    }
-    out.recompute_normals(1.4)
-    // The seam's two edges are one line.
-    let row = (n + 1).to_u64()
-    for j in 0..slices.len() {
-        let a = out.normal(j * row).add(out.normal(j * row + n.to_u64())).normalize_or_zero()
-        out.set_normal(j * row, a)
-        out.set_normal(j * row + n.to_u64(), a)
-    }
-    out
-}
-
-/// A length of pipe for `MATF_TUBE`: one across at the wall, from 0 to 1 along +Z.
-priv fn pipe() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let n: u32 = 14
-    let rings: u32 = 5
-    for j in 0..rings {
-        for i in 0..n + 1 {
-            let a = i.to_f32() / n.to_f32() * std.f32.TAU
-            let out = v3(std.f32.cos(a), std.f32.sin(a), 0.0)
-            let _ = m.vertex(v3(out.x, out.y, j.to_f32() / (rings - 1).to_f32()), out, i.to_f32() / n.to_f32(), j.to_f32())
-            if i > 0 && j > 0 {
-                let p = m.vertex_count().to_u32() - 1
-                let o = p - n - 1
-                m.triangle(o - 1, o, p)
-                m.triangle(o - 1, p, p - 1)
-            }
-        }
-    }
-    m
-}
-
-/// Knitted backs with leather tips.
-const KNIT: u32 = 0x565a4d
-const LEATHER: u32 = 0xa2794a
-const STITCH: u32 = 0x5a4029
-const CLOTH: u32 = 0x3d4a52
-
-pub fn Hands.new(mut w: bxr.World, l: Look) -> Hands {
-    let bent = w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, roughness: 0.58 })
-    let round = w.material(bxr.Material { flags: bxr.abi.MATF_ROUND, roughness: 0.58 })
-    let skin = w.material(bxr.Material { roughness: 0.58, color: linear(KNIT) })
-    let dark = w.material(bxr.Material { roughness: 0.6, color: linear(STITCH) })
-    let cloth = w.material(bxr.Material { roughness: 0.95, color: linear(CLOTH) })
-    w.name_material(skin, "gloves")
+/// The gloves and sleeves in wear/, which bake/wear.py makes.
+pub fn Hands.new(mut w: bxr.World, room: u32) -> Hands {
+    let first = pictures(mut w, "wear")
+    let still = w.material(finish(first, room))
+    let bent = w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, ..finish(first, room) })
+    w.name_material(still, "gloves")
     let solid: Vec<bxr.Entity> = []
-    for m in [-1.0f32, 1.0] {
-        solid.push(w.spawn(w.mesh(loft(PALM, m, 0.0042, 0.0)), skin, math.Vec3.ZERO))
-        solid.push(w.spawn(w.mesh(loft(STRAP, m, 0.0, 0.0)), dark, math.Vec3.ZERO))
-        solid.push(w.spawn(w.mesh(loft(SLEEVE, m, 0.0, 0.0011)), cloth, math.Vec3.ZERO))
+    for side in ["left", "right"] {
+        for name in ["glove", "sleeve", "sleeve"] {
+            let e = w.spawn(w.load_mesh("wear/${name}-${side}.glb"), still, math.Vec3.ZERO)
+            w.set_shown(e, false)
+            w.set_pickable(e, false)
+            solid.push(e)
+        }
     }
-    for e in solid { w.set_shown(e, false); w.set_pickable(e, false) }
-    Hands { lengths: Pen.new(mut w, w.mesh(pipe()), bent, 76), ends: Pen.new(mut w, l.rod, round, 52), solid }
+    let fingers: Vec<Pen> = []
+    for (name, count) in [("bone", 30u64), ("joint", 30), ("tip", 10)] { fingers.push(Pen.new(mut w, w.load_mesh("wear/${name}.glb"), bent, count)) }
+    let h = Hands { fingers, solid, pictures: first }
+    h.bones.reserve(80)
+    h
 }
 
 /// One length of a finger from `p` along `d`, bending by `bend` towards `inner`. Returns where it ends.
-priv fn Hands.length(mut h: Hands, mut w: bxr.World, pose: bxr.input.Pose, p: math.Vec3, d: math.Vec3, inner: math.Vec3, r0: f32, r1: f32, long: f32, bend: f32, hue: u32) -> math.Vec3 {
-    h.lengths.put(mut w, pose.point(p), pose.rot.mul(frame(d, inner)), v3(r0, r1, long), tint(hue), bend)
-    if bend.abs() < 0.0001 { return p.add(d.scale(long)) }
+priv fn Hands.length(mut h: Hands, mut w: bxr.World, kind: u64, pose: bxr.input.Pose, p: math.Vec3, d: math.Vec3, inner: math.Vec3, r0: f32, r1: f32, long: f32, bend: f32) -> math.Vec3 {
+    h.fingers[kind].put(mut w, pose.point(p), pose.rot.mul(frame(d, inner)), v3(r0, r1, long), WHITE, bend)
+    if bend.abs() < 0.0001 {
+        let end = p.add(d.scale(long))
+        h.bones.push((pose.point(p), pose.point(end), r0))
+        return end
+    }
     let r = long / bend
     p.add(d.scale(std.f32.sin(bend) * r)).add(inner.scale((1.0 - std.f32.cos(bend)) * r))
 }
 
-priv fn Hands.ball(mut h: Hands, mut w: bxr.World, at: math.Vec3, r: f32, hue: u32) { h.ends.put(mut w, at, math.Quat.IDENTITY, math.Vec3.splat(r * 2.0), tint(hue), r * 0.99) }
+priv const WHITE: u32 = 0xffffffff
+
+/// Whether there is something to see yet.
+priv fn Hands.ready(mut h: Hands, w: bxr.World) -> bool {
+    if h.here { return true }
+    for k in 0..3u32 { if !w.texture_ready(h.pictures + k) { return false } }
+    h.here = true
+    true
+}
 
 /// Draws a hand at `pose`, easing its fingers towards `to`.
 pub fn Hands.draw(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose, to: Grasp, dt: f32) {
     let k = bxr.anim.damp_factor(26.0, dt)
     for n in 0..5u64 { h.grasp[i].curl[n] += (to.curl[n] - h.grasp[i].curl[n]) * k }
     h.at[i] = pose
+    if !h.ready(w) { return }
     let m: f32 = if i == 0 { -1.0 } else { 1.0 }
     for n in 0..5u64 {
         let c = h.grasp[i].curl[n]
@@ -202,34 +123,26 @@ pub fn Hands.draw(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose, 
             let d = v3(-std.f32.sin(bent) * m, rise, -std.f32.cos(bent)).normalize_or_zero()
             let inner = v3(-std.f32.cos(bent) * m, 0.0, std.f32.sin(bent))
             let inner = inner.sub(d.scale(inner.dot(d))).normalize_or_zero()
-            let hue = if j == 2 { LEATHER } else { KNIT }
             let r0 = THICK[long + j]
             let r1 = if j < 2 { THICK[long + j + 1] } else { r0 * 0.90 }
             // A joint takes a finger's width of its two bones and spreads the turn over that.
             let before = if j == 0 { 0.0 } else { r0 * 0.75 }
             let after = if j == 2 { 0.0 } else { r1 * 0.75 }
             let bone = LONG[long + j] - before - after
-            p = h.length(mut w, pose, p, d, inner, r0 * 0.985, r1 * 1.0, bone, 0.0, hue)
-            if j == 2 { h.ball(mut w, pose.point(p), r1, hue); break }
-            p = h.length(mut w, pose, p, d, inner, r1, r1, after * 2.0, turns[j + 1], hue)
+            if j == 2 { let _ = h.length(mut w, TIP, pose, p, d, inner, r0, r1, bone + r1, 0.0); break }
+            p = h.length(mut w, BONE, pose, p, d, inner, r0, r1, bone, 0.0)
+            p = h.length(mut w, JOINT, pose, p, d, inner, r1, r1, after * 2.0, turns[j + 1])
             bent += turns[j + 1]
         }
     }
-    // The ball of the thumb, from the wrist to where the thumb begins.
-    let heel = v3(0.0295 * m, -0.006, 0.078)
-    let root = v3(ROOT_X[0] * m, ROOT_Y[0], ROOT_Z[0])
-    let d = root.sub(heel)
-    let _ = h.length(mut w, pose, heel, d.normalize_or_zero(), v3(-m, 0.0, 0.0), 0.0180, 0.0142, d.length(), 0.0, KNIT)
-    h.ball(mut w, pose.point(heel), 0.0180, KNIT)
-    h.ball(mut w, pose.point(root), 0.0142, KNIT)
     h.dress(mut w, i, pose)
 }
 
 const UPPER: f32 = 0.29
 const FORE: f32 = 0.27
 
-/// Where the elbow must be for a wrist to be here: both bones have their length, and it hangs down and out.
-fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> math.Vec3 {
+/// Where the elbow must be for a wrist to be here, and the shoulder: both bones have their length, and it hangs down and out.
+fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> (math.Vec3, math.Vec3) {
     let ahead = head.rot.mul_vec3(math.Vec3.Z.neg())
     let ahead = v3(ahead.x, 0.0, ahead.z).normalize_or_zero()
     let right = v3(-ahead.z, 0.0, ahead.x)
@@ -241,7 +154,7 @@ fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> math.Vec3 {
     let d = reach.normalize_or_zero()
     let hang = v3(0.0, -1.0, 0.0).add(right.scale(0.55 * m))
     let hang = hang.sub(d.scale(hang.dot(d))).normalize_or_zero()
-    shoulder.add(d.scale(along)).add(hang.scale(aside))
+    (shoulder.add(d.scale(along)).add(hang.scale(aside)), shoulder)
 }
 
 /// The parts that don't bend, and the sleeve.
@@ -249,18 +162,25 @@ priv fn Hands.dress(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose
     h.seen[i] = true
     let m: f32 = if i == 0 { -1.0 } else { 1.0 }
     // The sleeve leaves the wrist towards the elbow, as far as a wrist bends.
-    let joint = v3(0.0318 * m, -0.0098, 0.116)
+    let joint = v3(0.0318 * m, -0.0098, 0.1205)
     let wrist = pose.point(joint)
     let back = pose.rot.mul_vec3(math.Vec3.Z)
-    let way = elbow(h.head, wrist, m).sub(wrist).normalize_or_zero()
+    let (bends, shoulder) = elbow(h.head, wrist, m)
+    let way = bends.sub(wrist).normalize_or_zero()
     let turn = std.f32.acos(std.f32.clamp(back.dot(way), -1.0, 1.0))
     let axis = back.cross(way)
     let rot = if axis.length_sq() < 0.000001 { pose.rot } else { math.Quat.from_axis_angle(axis.normalize_or_zero(), std.f32.min(turn, 0.95)).mul(pose.rot) }
     let arm = bxr.input.Pose { pos: wrist.sub(rot.mul_vec3(joint)), rot }
-    h.ball(mut w, wrist, 0.0265, CLOTH)
+    h.bones.push((wrist, wrist.add(rot.mul_vec3(v3(0.0, 0.0, 0.24))), 0.034))
+    h.bones.push((pose.point(v3(0.031 * m, 0.016, 0.0)), wrist, 0.020))
+    h.bones.push((pose.point(v3(0.031 * m, -0.022, 0.0)), wrist, 0.020))
+    // The same cloth again from where that ends up to the shoulder, turned so that its folds aren't the same.
+    let bends = wrist.add(rot.mul_vec3(math.Vec3.Z).scale(FORE - 0.012))
+    let up = frame(shoulder.sub(bends), rot.mul_vec3(math.Vec3.Y.neg()))
+    let above = bxr.input.Pose { pos: bends.sub(up.mul_vec3(joint)), rot: up }
     for k in 0..3u64 {
         let e = h.solid[i * 3 + k]
-        let at = if k == 2 { arm } else { pose }
+        let at = if k == 0 { pose } else if k == 1 { arm } else { above }
         w.set_pos(e, at.pos)
         w.set_rot(e, at.rot)
         if !w.shown(e) { w.set_shown(e, true) }
@@ -269,21 +189,36 @@ priv fn Hands.dress(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose
 
 /// Draws a hand of somebody whose fingers the headset sees, joint by joint.
 pub fn Hands.draw_bare(mut h: Hands, mut w: bxr.World, f: bxr.input.Frame, i: u64) {
+    if !h.ready(w) { return }
     let room = bxr.input.Pose.IDENTITY
     for n in 0..5u64 {
         // The thumb has four joints from 1, each finger five from 5, whose first bone is in the palm.
         let first: u64 = if n == 0 { 1 } else { 1 + n * 5 }
         let last: u64 = if n == 0 { 4 } else { 4 + n * 5 }
+        // How much of a bone the bend before it has taken.
+        let taken: f32 = 0.0
         for q in first..last {
             let a = f.joint_pos(i, q)
             let b = f.joint_pos(i, q + 1)
             let long = b.sub(a).length()
             if long < 0.004 { continue }
+            let d = b.sub(a).scale(1.0 / long)
             let j = q - first
             let r0 = THICK[n * 3 + std.num.min(j, 2)]
-            let r1 = if q + 1 == last { r0 * 0.88 } else { THICK[n * 3 + std.num.min(j + 1, 2)] }
-            let _ = h.length(mut w, room, a, b.sub(a).scale(1.0 / long), math.Vec3.Y, r0, r1, long, 0.0, if q + 1 == last { LEATHER } else { KNIT })
-            h.ball(mut w, b, r1, if q + 1 == last { LEATHER } else { KNIT })
+            let r1 = THICK[n * 3 + std.num.min(j + 1, 2)]
+            let from = a.add(d.scale(taken))
+            if q + 1 == last { let _ = h.length(mut w, TIP, room, from, d, math.Vec3.Y, r0, r0 * 0.9, long - taken + r0 * 0.4, 0.0); break }
+            // The two bones that meet here, and an arc from one into the other.
+            let next = f.joint_pos(i, q + 2).sub(b).normalize_or_zero()
+            let inner = next.sub(d.scale(next.dot(d)))
+            let turn = std.f32.atan2(inner.length(), next.dot(d))
+            let inner = if turn > 0.01 { inner.normalize_or_zero() } else { math.Vec3.Y.sub(d.scale(d.y)).normalize_or_zero() }
+            let arc = std.f32.min(r1 * 1.5, long)
+            let give = if turn > 0.01 { arc / turn * std.f32.tan(turn * 0.5) } else { arc * 0.5 }
+            let bone = std.f32.max(long - taken - give, 0.001)
+            let p = h.length(mut w, BONE, room, from, d, inner, r0, r1, bone, 0.0)
+            let _ = h.length(mut w, JOINT, room, p, d, inner, r1, r1, arc, turn)
+            taken = give
         }
     }
     let q = bare_palm(f, i)
@@ -292,8 +227,8 @@ pub fn Hands.draw_bare(mut h: Hands, mut w: bxr.World, f: bxr.input.Frame, i: u6
 }
 
 pub fn Hands.done(mut h: Hands, mut w: bxr.World) {
-    h.lengths.done(mut w)
-    h.ends.done(mut w)
+    for k in 0..h.fingers.len() { h.fingers[k].done(mut w) }
+    h.bones.clear()
     for i in 0..2u64 {
         if !h.seen[i] { for k in 0..3u64 { let e = h.solid[i * 3 + k]; if w.shown(e) { w.set_shown(e, false) } } }
         h.seen[i] = false

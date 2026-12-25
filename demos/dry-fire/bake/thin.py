@@ -1,7 +1,7 @@
 # Makes the light ones of each gun, for the bench and the wall: all of its parts as one mesh, without what can't be
 # seen. And of the rounds, for those nobody holds before their eyes.
 #
-#   blender -b --factory-startup --python thin.py -- <sources> <triangles> whole|far|light <id> ...
+#   blender -b --factory-startup --python thin.py -- <sources> <triangles> whole|far|light|part <id> ...
 #
 # Reads <sources>/<id>.whole.npy, which guns.py leaves there, and writes <id>.whole.thin.npy or what else was
 # asked for, which guns.py --thin turns into a mesh. A round's id is like rounds/9mm/round.
@@ -79,6 +79,17 @@ for name in names:
         n = np.clip(k, 0, 1) @ tri[i, :, 3:6]
         return n / max(np.linalg.norm(n), 1e-9)
 
+    # A corner that is still where it was keeps its own tangent, if its picture hasn't changed there either. Only
+    # for parts seen up close: the tangents of a strip a few pixels wide can't be found again from its uvs.
+    kept = {}
+    if kind == 'part':
+        for row in flat:
+            kept.setdefault(tuple(np.round(row[:3] * 2e4).astype(int)), []).append(row)
+
+    def own(co, uv, facing):
+        same = [r for r in kept.get(tuple(np.round(np.array(co) * 2e4).astype(int)), []) if abs(r[6] - uv[0]) + abs(r[7] - uv[1]) < 4e-4 and r[3:6] @ facing > 0.2]
+        return max(same, key=lambda r: r[3:6] @ facing) if same else None
+
     out = np.zeros((len(made.loop_triangles), 3, 12))
     for i, t in enumerate(made.loop_triangles):
         for k, l in enumerate(t.loops):
@@ -86,6 +97,9 @@ for name in names:
             out[i, k] = (*made.vertices[loop.vertex_index].co, *made.corner_normals[l].vector, *made.uv_layers['uv'].data[l].uv, *loop.tangent, loop.bitangent_sign)
         middle, facing = out[i, :, :3].mean(0), np.array(t.normal)
         for k in range(3):
+            was = own(out[i, k, :3], out[i, k, 6:8], facing)
+            if was is not None:
+                out[i, k, 8:12] = was[8:12]
             n = normal(out[i, k, :3], middle, facing)
             if n is not None:
                 along = out[i, k, 8:11] - n * (n @ out[i, k, 8:11])
