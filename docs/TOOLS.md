@@ -50,7 +50,8 @@ marks what is too far away or too quiet to be heard beside the rest.
 ## Playing it in a test
 
 `bxr.stage` has what every test of a whole game needs: a headset, a page or a phone made of numbers, and the buffers
-the host would read. Add it to `package.blood`. Only tests may use it, and then nothing of it is in the wasm.
+the host would read. Add it to `package.blood`. Only tests may use it: a published
+build leaves out the package and every file that mentions it.
 
 ```
 let f = bxr.stage.person(bxr.abi.MODE_VR)

@@ -41,17 +41,25 @@ export const withoutLive = (source) => without(source, ['live', 'agent']);
 /** What takes its place when somebody changes things by hand. */
 export const withoutAgent = (source) => without(source, ['agent']);
 
+// Only tests play with the stage, so it stays out: the package, whatever depends on it and the files that mention it.
+// Its folder alone, used by nobody, had the compiler inline otherwise, and cost Graveshift 3 KB.
+const STAGE = 'bxr.stage';
+/** What a package needs, without the stage. */
+export const withoutStage = (packages) => packages.split('\n').filter((line) => !line.includes(`name: "${STAGE}"`)).join('\n');
+
 /** `symbols` keeps function names, for looking into what the bytes are. */
 export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), { symbols = false, edit = false } = {}) {
   const work = mkdtempSync(join(tmpdir(), 'bxr-publish-'));
   try {
     const folder = folderOf(name);
-    for (const file of ['engine', 'package.lock', ...(name === MENU ? [] : [folder])]) cpSync(join(root, file), join(work, file), { recursive: true });
+    for (const file of ['engine', 'package.lock', ...(name === MENU ? [] : [folder])]) cpSync(join(root, file), join(work, file), { recursive: true, filter: (from) => from !== join(root, 'engine/stage') });
     writeFileSync(join(work, 'workspace.blood'), folder.startsWith(`${OWN}/`) ? workspaceWith(root, folder) : readFileSync(join(root, 'workspace.blood')));
     for (const [files, cut] of [[`${folder}/*.blood`, edit ? withoutAgent : withoutLive], ['engine/live/*.blood', withoutAgent]]) {
       for (const file of globSync(files, { cwd: work })) {
         const path = join(work, file);
         const source = readFileSync(path, 'utf8');
+        if (file.endsWith('/package.blood')) { writeFileSync(path, withoutStage(source)); continue; }
+        if (source.includes(`${STAGE}.`)) { rmSync(path); continue; }
         if (/\/\/\+(live|agent)/.test(source)) writeFileSync(path, cut(source));
       }
     }
