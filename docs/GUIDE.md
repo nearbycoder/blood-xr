@@ -333,6 +333,7 @@ allocate.
 - [CHANGING.md](CHANGING.md) is about the pencil: anyone can change your world for themselves.
 - [WORLDS.md](WORLDS.md) is about worlds that people make for themselves, starting from yours or from nothing.
 - [AGENTS-IN-WORLD.md](AGENTS-IN-WORLD.md) lets an AI agent change the world while you stand in it.
+- [TOOLS.md](TOOLS.md) measures what a world costs to draw, download and hear, and plays it in tests.
 - [ARCHITECTURE.md](ARCHITECTURE.md) has the interfaces and the rules for speed.
 - `blood map --sig 'bxr.interact.*'` lists what a package offers, and `blood guide` explains the
   language.
