@@ -14,6 +14,9 @@ pub enum Stage { Menu, Playing, Over }
 @derive(Copy)
 priv struct Wake { at: [math.Vec3; 12] = [math.Vec3.ZERO; 12], used: u64 = 0 }
 
+@derive(Copy)
+priv struct Strike { hand: u64, slot: u64, life: u32, hit: Contact }
+
 pub struct Game {
     pub stage: Stage
     pub round: Round
@@ -35,8 +38,10 @@ pub struct Game {
     hits: bxr.play.Impact
 
     tracker: bxr.input.Tracker
+    poses: [u32; 2] = [0; 2]
     hands: bxr.interact.Hands
     blades: [Blade; 2]
+    strikes: Vec<Strike>
     roll: [f32; 2]
     /// How bloody each blade is, 0 to 1.
     wet: [f32; 2]
@@ -209,7 +214,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let score = bxr.ui.Text.new(mut w, ui, "", here, style, 13)
     let line = bxr.ui.Text.new(mut w, ui, "", here, bxr.ui.TextStyle { color: BRASS, ..style }, 19)
     let big = bxr.ui.Text.new(mut w, ui, "", here, style, 4)
-    let pops = bxr.ui.Pops.new(mut w, ui.words(), 6)
+    let pops = bxr.ui.Pops.new(mut w, ui.words(), 6, "Double points +00000")
     let news = bxr.ui.Text.new(mut w, ui, "", here, style, 17)
     let times = bxr.ui.Text.new(mut w, ui, "", here, bxr.ui.TextStyle { color: BRASS, ..style }, 2)
     let called = w.spawn(looks.meshes[0], looks.flesh[0], zero)
@@ -229,6 +234,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     Game {
         stage: .Menu, round: Round.new(.Classic, 1), best: [0; 4], total: 0, before: 0, counted: true, set: Settings {}, pause: bxr.play.Pause.new(1.25), wish: .None, rounds: 0, ending: 0.0, hits: bxr.play.Impact.new(7.0, 7.0)
         tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
+        strikes: Vec.with_capacity<Strike>(2 * PIECES)
         mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
         field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), gore, looks, place, crowd, menu, idle: 0.4
         steels, wields: 0, knives, handles, guards, streaks, glows: bxr.play.Glows.new(mut w, 4, true)
@@ -243,8 +249,22 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
+    let sources = [g.tracker.hands[0].source, g.tracker.hands[1].source]
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
+    for i in 0..2u64 {
+        // A connected controller can report its buttons with neither pose. The tracker
+        // keeps the old pose then, but a cut or a click needs an unbroken observation.
+        let source = g.tracker.hands[i].source
+        let poses = f.hands[i].tracked
+        if source == .Controller && poses == 0 { actors[i].active = false }
+        // Switching from grip to aim also moves the origin by several centimetres.
+        if sources[i] != source || poses != g.poses[i] {
+            g.poses[i] = poses
+            g.blades[i].live = false
+            g.menu.aimed[i] = math.Vec3.ZERO
+        }
+    }
     settle(mut g, mut w, f, dt)
     if g.wish is .Some(mode) {
         g.wish = .None
@@ -254,7 +274,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let l = field_of(g, f)
     g.field = l
     hang_menu(mut g, mut w, f)
-    let act = g.menu.screens.step(mut w, rays(g, f, actors), f.head.pos, f.blend, !flat, dt)
+    let pointers = rays(mut g, f, actors, dt)
+    let act = g.menu.screens.step(mut w, pointers, f.head.pos, f.blend, !flat, dt)
     if act is .Some(a) { obey(mut g, mut w, f, a) }
     if g.pause.asked(g.tracker, f) is .Some(on) && g.ending == 0.0 { set_paused(mut g, mut w, on) }
     if g.pause.step(dt) is .Some(n) { count_down(mut g, mut w, n) }
@@ -652,16 +673,25 @@ priv fn sight(f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], i: u64) -> ma
     f.head.rot.mul_vec3(hit.scale(1.0 / PAGE_PLANE))
 }
 
-priv fn rays(g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) -> [bxr.play.Ray; 2] {
+priv fn rays(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) -> [bxr.play.Ray; 2] {
     let out = [bxr.play.Ray {}; 2]
     let flat = f.mode == bxr.abi.MODE_FLAT
     for i in 0..2u64 {
         let a = actors[i]
-        out[i] = if flat {
-            bxr.play.Ray { live: a.active, from: f.head.pos, dir: sight(f, actors, i).normalize_or_zero(), pressed: a.select.held }
-        } else {
-            bxr.play.Ray { live: a.active, from: a.aim.pos, dir: a.aim.forward(), pressed: a.select.held, speed: g.tracker.hands[i].velocity.length() }
+        if flat {
+            out[i] = bxr.play.Ray { live: a.active, from: f.head.pos, dir: sight(f, actors, i).normalize_or_zero(), pressed: a.select.held }
+            continue
         }
+        let was = g.menu.aimed[i]
+        if !a.active || (was == math.Vec3.ZERO && (a.select.held || a.select.up) && g.tracker.hands[i].source != .Pointer) {
+            g.menu.aimed[i] = math.Vec3.ZERO
+            continue
+        }
+        let dir = a.aim.forward()
+        g.menu.aimed[i] = dir
+        // A flick can travel the width of a button with the grip quite still.
+        let turn = if dt > 0.0 && was != math.Vec3.ZERO { 0.75 * dir.distance(was) / dt } else { 0.0 }
+        out[i] = bxr.play.Ray { live: true, from: a.aim.pos, dir, pressed: a.select.held, speed: larger(a.linear_vel.length(), turn) }
     }
     out
 }
@@ -756,7 +786,7 @@ priv fn move_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [
             b.reach = (PAGE_PLANE - PAGE_NEAR) / (PAGE_FAR - PAGE_NEAR)
             // The host reports no speed when the cursor or a finger landed somewhere new. That is not a
             // swing, whatever the distance.
-            if !alone && f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.05 { b.live = false }
+            if !alone && f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.001 { b.live = false }
             b.tip = edge.at(b.reach)
             // Held from below, off the page, as somebody standing here would.
             let side: f32 = if i == 0 { -1.0 } else { 1.0 }
@@ -784,6 +814,7 @@ priv fn at(p: math.Vec3) -> bxr.input.Pose { bxr.input.Pose { pos: p, rot: math.
 /// Cuts whatever the blades met on their way here.
 priv fn cut_all(mut g: Game, mut w: bxr.World, dt: f32) {
     let wide = steel_of(g.set.steel).wide
+    g.strikes.clear()
     for i in 0..2u64 {
         let b = g.blades[i]
         g.rests[i] = larger(g.rests[i] - dt, 0.0)
@@ -796,15 +827,33 @@ priv fn cut_all(mut g: Game, mut w: bxr.World, dt: f32) {
         for k in 0..PIECES {
             let p = g.flock.all[k]
             if !p.used || p.cuts > 1 || p.safe > 0.0 || p.lies > 0.0 || p.show { continue }
-            let near = p.size * trait_of(p.kind).reach * if p.cuts == 1 { 0.62 } else { 1.0 } + wide
             if p.big > 0.0 && g.rests[i] > 0.0 { continue }
-            let hit = sweep(b.before, b.edge, p.was, p.pos, near, 1.0) ?? continue
-            let motion = b.motion(hit.along)
-            if motion.length() < CUTS_AT { continue }
-            let edge = Edge { from: b.before.from.lerp(b.edge.from, hit.time), to: b.before.to.lerp(b.edge.to, hit.time) }
-            let n = plane_of(edge, motion) ?? continue
-            if p.big > 0.0 { hack(mut g, mut w, i, k, edge.at(hit.along), n, motion, edge) } else { cut(mut g, mut w, i, k, edge.at(hit.along), n, motion, edge) }
+            let hit = contact(b, p, wide) ?? continue
+            // Usually zero or one. Put a row, or two hands reaching the same thing, in time order.
+            let strike = Strike { hand: i, slot: k, life: p.life, hit }
+            let j = g.strikes.len()
+            g.strikes.push(strike)
+            while j > 0 && g.strikes[j - 1].hit.time > hit.time {
+                g.strikes[j] = g.strikes[j - 1]
+                j -= 1
+            }
+            g.strikes[j] = strike
         }
+    }
+    for j in 0..g.strikes.len() {
+        let s = g.strikes[j]
+        let p = g.flock.all[s.slot]
+        // An earlier strike may have split this piece, or reused its slot for a fragment.
+        if !p.used || p.life != s.life { continue }
+        let b = g.blades[s.hand]
+        let motion = b.motion(s.hit.along)
+        if motion.length() < CUTS_AT { continue }
+        let t = s.hit.time
+        let edge = Edge { from: b.before.from.lerp(b.edge.from, t), to: b.before.to.lerp(b.edge.to, t) }
+        let n = plane_of(edge, motion) ?? continue
+        // The piece has already flown to the end of the frame. Carry the cut there with it.
+        let at = edge.at(s.hit.along).add(p.pos.sub(p.was).scale(1.0 - t))
+        if p.big > 0.0 { hack(mut g, mut w, s.hand, s.slot, at, n, motion, edge) } else { cut(mut g, mut w, s.hand, s.slot, at, n, motion, edge) }
     }
 }
 
@@ -956,7 +1005,7 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
     if !whole {
         if steel.again > 0 {
             let more = g.round.extra(steel.again)
-            g.pops.count(mut w, place, "", more.to_i64(), bxr.ui.Pop { degrees: 1.7, color: BONE_WHITE })
+            g.pops.count(mut w, clear_of_sign(g, place, 3, 1.7), "+", more.to_i64(), bxr.ui.Pop { degrees: 1.7, color: BONE_WHITE })
         }
         return
     }
@@ -978,17 +1027,17 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
         g.gore.burst(place, turn.mul_vec3(motion.normalize_or_zero()), 3.4, 0.5, (16.0 * g.gore.amount).to_u64(), 0.008)
     }
     let (word, tone) = match was.kind {
-        9 => ("Double points ", 0xffc040u32)
-        10 => (if g.round.mode == .Timed { "Five seconds " } else { "Fresh blood " }, RED)
-        13 => ("Time slows ", 0x9fd8ffu32)
-        _ => if gain.critical { ("Dead centre ", BRASS) } else { ("", BONE_WHITE) }
+        9 => ("Double points +", 0xffc040u32)
+        10 => (if g.round.mode == .Timed { "Five seconds +" } else { "Fresh blood +" }, RED)
+        13 => ("Time slows +", 0x9fd8ffu32)
+        _ => if gain.critical { ("Dead centre +", BRASS) } else { ("+", BONE_WHITE) }
     }
     if !plain(was.kind) {
         w.sound(bxr.abi.SND_CHIME, place, 0.45 * volume(g), if was.kind == BEATING { 0.6 } else { 1.12 })
         g.glows.flash(place, was.size * 3.4, if was.kind == STONE { v3(1.0, 0.62, 0.12) } else { v3(1.0, 0.12, 0.10) }, 0.5, 0.4)
     }
     let tall: f32 = if gain.critical { 2.7 } else { 2.2 }
-    let over = clear_of_sign(g, place.add(v3(0.0, was.size * 1.7, 0.0)), word.len() + 2, tall)
+    let over = clear_of_sign(g, place.add(v3(0.0, was.size * 1.7, 0.0)), word.len() + if gain.points >= 100 { 3 } else { 2 }, tall)
     g.pops.count(mut w, over, word, gain.points.to_i64(), bxr.ui.Pop { degrees: tall, color: tone })
 }
 
@@ -1262,7 +1311,7 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
 
         let k = g.wakes[i]
         let tip = at_home(g, b.tip)
-        if k.used == 0 {
+        if !b.swept || k.used == 0 {
             k.at = [tip; 12]
             k.used = 1
         }
@@ -1278,8 +1327,9 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
         g.wakes[i] = k
         let fast = unit((b.speed - 1.2) / 3.5)
         if fast <= 0.01 { continue }
-        // Steel leaves white light behind it, and a bloody blade red.
-        let c = v3(0.95, 0.95, 1.0).lerp(v3(1.0, 0.10, 0.07), unit(g.wet[i] * 1.6))
+        // Brass and silver let a player follow each hand through a cross, even on a wet blade.
+        let steel = if i == 0 { v3(1.0, 0.74, 0.34) } else { v3(0.60, 0.88, 1.0) }
+        let c = steel.lerp(v3(1.0, 0.10, 0.07), g.wet[i])
         for j in 0..k.used - 1 {
             let a = k.at[j]
             let z = k.at[j + 1]

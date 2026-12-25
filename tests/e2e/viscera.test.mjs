@@ -243,6 +243,39 @@ test('two controllers hack a giant to pieces, which ends the act', { timeout: 60
   assert.deepEqual(errors, []);
 });
 
+test('a controller returning across a throw has to swing again to cut it', async (t) => {
+  const { page, errors } = await visit(t, { headset: true, saves: { blood: '0' } });
+  await aim(page, 'controllers.left', [-0.5, 0.9, -0.2], [-1, 0, -1]);
+  await aim(page, 'controllers.right', [-0.4, 1.34, -0.45], [-0.4, 1.34, -1.5]);
+  await enter(page);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'Playing (Calm');
+  const [inGap, back, swung] = await page.evaluate((abi) => new Promise((resolve) => {
+    const { x } = window.app;
+    const { frame } = x;
+    const tracked = abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_TRACKED;
+    const side = (x) => window.aim('controllers.right', [x, 1.34, -0.45], [x, 1.34, -1.5]);
+    let i = 0, blades, returned;
+    window.ask('throw', { what: 'brain' });
+    x.frame = function () {
+      // The source stays listed. WebXR loses both poses for four frames just before the apex.
+      this.input[abi.IN_DT] = 1 / 60;
+      if (++i >= 38 && i <= 41) this.input[tracked] = 0;
+      frame.call(this);
+      if (i === 40) { blades = window.count(abi.SHADE_STEEL); side(0.4); }
+      if (i === 44) { returned = window.said(); side(-0.4); }
+      if (i === 48) {
+        x.frame = frame;
+        resolve([blades, returned, window.said()]);
+      }
+    };
+  }), { ...abi });
+  assert.equal(inGap, 1);
+  assert.equal(cuts(back), 0, back);
+  assert.ok(cuts(swung) >= 1, swung);
+  assert.deepEqual(errors, []);
+});
+
 test('bare hands press with a pinch and cut with a blade in each', { timeout: 90_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
   const pinch = async () => {
