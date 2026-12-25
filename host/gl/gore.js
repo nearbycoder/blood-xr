@@ -351,10 +351,11 @@ vec4 outside(int kind, vec3 p, vec2 uv, inout vec3 n) {
   if (kind == 0) {
     // Fat gathers near the top and beside the vessels that run down over it.
     float muscle = 1.0 - uv.x;
-    float fat = smoothstep(0.30, 0.10, vein) * smoothstep(-0.75, 0.25, p.y) * muscle;
+    float fat = 0.75 * smoothstep(0.48, 0.20, vein + 0.10 * fine) * smoothstep(-0.85, 0.35, p.y) * muscle;
+    c *= 1.0 - 0.45 * smoothstep(-0.2, 1.0, broad) * muscle;
     c = mix(c, vec3(0.90, 0.56, 0.20), fat * 0.80);
-    c = mix(c, vec3(0.42, 0.004, 0.010), smoothstep(0.085, 0.045, vein) * muscle);
-    c = mix(c, vec3(0.13, 0.05, 0.20), smoothstep(0.07, 0.04, abs(vein - 0.17)) * 0.7 * muscle);
+    c = mix(c, vec3(0.42, 0.004, 0.010), smoothstep(0.150, 0.085, vein) * muscle);
+    c = mix(c, vec3(0.13, 0.05, 0.20), smoothstep(0.075, 0.035, abs(vein - 0.27)) * 0.7 * muscle);
     rise += gyr_rise(p * vec3(30.0, 9.0, 30.0)) * 0.05 * muscle;
   } else if (kind == 1) {
     float groove = folds(p);
@@ -416,9 +417,23 @@ vec4 outside(int kind, vec3 p, vec2 uv, inout vec3 n) {
       c = mix(vec3(0.16, 0.72, 0.02), vec3(0.72, 1.6, 0.10), smoothstep(0.30, 0.12, k.x));
     }
     wet = 1.4;
+  } else if (kind >= 14) {
+    // Skin: flushed where the bone is near, blue where a vein is, and pale between.
+    float bare = 1.0 - uv.x;
+    c = mix(c, c * vec3(1.0, 0.60, 0.56), smoothstep(0.2, 1.7, broad + 1.2 * smoothstep(0.35, 0.90, p.x)) * bare * 0.8);
+    c = mix(c, c * vec3(0.58, 0.74, 0.88), smoothstep(0.10, 0.02, vein) * bare * 0.42);
+    rise = gyr_rise(p * 7.0) * 0.03 + gyr_rise(p * 71.0) * 0.035;
+    wet = 0.75;
   } else {
     rise *= 0.5;
     wet = 0.7;
+  }
+  if (kind < 9 || kind >= 14) {
+    // Blood that has run over it, thick enough in places to lie smooth.
+    float film = smoothstep(0.50, 0.66, 0.62 * gyr(p * vec3(4.7, 2.3, 4.7) + 2.6) + 0.17 * fine + 0.14 * broad) * (kind == 6 ? 0.55 : 1.0);
+    c = mix(c, vec3(0.36, 0.004, 0.007), film * 0.86);
+    rise *= 1.0 - 0.6 * film;
+    wet = mix(wet, 1.5, film);
   }
   n = normalize(n - (rise - n * dot(rise, n)));
   // Hollows between things hold less light.
@@ -427,22 +442,24 @@ vec4 outside(int kind, vec3 p, vec2 uv, inout vec3 n) {
 }
 
 // Wet flesh: light goes in and comes out redder a little further on, and a film of blood over all of
-// it has a highlight of its own.
-vec3 wet_light(vec3 base, vec3 n, vec3 v, float wet) {
+// it mirrors the lamp: a dish of light with bright bulbs in it.
+vec3 wet_light(vec3 plain, vec3 n, vec3 v, float wet) {
+  // What goes in deep comes back redder, so dark parts are richer than they are pale.
+  vec3 base = plain * (0.26 + 0.74 * plain);
   vec3 l = e_sun.xyz;
-  float nl = dot(n, l), nv = clamp(dot(n, v), 0.0, 1.0);
+  float nl = dot(n, l); float nv = clamp(dot(n, v), 0.0, 1.0);
   vec3 soak = smoothstep(vec3(-0.55, -0.22, -0.18), vec3(1.0), vec3(nl));
-  vec3 c = base * 0.80 * (e_sun_color.rgb * soak + mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) * 1.25);
-  vec3 h = normalize(l + v);
-  float nh = max(dot(n, h), 0.0);
-  float broad = pow(nh, 42.0) * 0.55, tight = pow(nh, 420.0) * 5.5;
-  float skin = 0.035 + 0.75 * pow(1.0 - nv, 5.0);
-  c += e_sun_color.rgb * (broad + tight) * wet * 0.16 * smoothstep(0.0, 0.15, nl);
-  float up = 2.0 * dot(n, v) * n.y - v.y;
-  c += sky(up, 0.12) * skin * wet;
+  vec3 c = base * (e_sun_color.rgb * soak * 0.92 + mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) * 1.25);
+  vec3 r = 2.0 * dot(n, v) * n - v;
+  float to_lamp = max(dot(r, l), 0.0);
+  float edge = 0.035 + 0.75 * pow(1.0 - nv, 5.0);
+  float dish = smoothstep(0.78, 0.99, to_lamp) * 0.085 + pow(to_lamp, 700.0) * 0.95;
+  c += e_sun_color.rgb * dish * wet;
+  c += sky(r.y, 0.12) * edge * wet;
+  // The warm lamps round the wall, along the sides.
+  c += vec3(1.0, 0.50, 0.19) * smoothstep(0.42, 0.0, abs(r.y - 0.12)) * edge * wet * 0.65;
   // Light from behind along the edges keeps the outline readable against the dark.
-  float rim = pow(1.0 - nv, 3.2);
-  c += rim * (base * 0.8 + 0.05) * m_params.y;
+  c += pow(1.0 - nv, 3.2) * (base * 0.8 + 0.04) * m_params.y;
   return c;
 }
 
@@ -452,13 +469,18 @@ vec3 aloft(vec3 v) { return v + 2.0 * cross(v_turn.xyz, cross(v_turn.xyz, v) + v
 vec3 flesh(vec3 n, vec3 v, vec2 uv, bool front) {
   int kind = int(m_params.x + 0.5);
   float past = dot(v_at, v_one.xyz) - v_one.w;
-  if (dot(v_one.xyz, v_one.xyz) > 0.5 && past > 0.0) discard;
-  if (dot(v_two.xyz, v_two.xyz) > 0.5 && dot(v_at, v_two.xyz) - v_two.w > 0.0) discard;
+  bool opened = dot(v_one.xyz, v_one.xyz) > 0.5;
+  // Nobody sees the inside of a whole one. The return is there because a discarded pixel is otherwise worked
+  // out to the end.
+  if ((opened ? past > 0.0 : !front) || (dot(v_two.xyz, v_two.xyz) > 0.5 && dot(v_at, v_two.xyz) - v_two.w > 0.0)) {
+    discard;
+    return vec3(0.0);
+  }
   vec4 c;
   if (front) {
     c = outside(kind, v_at, uv, n);
     // Blood that ran over the skin beside the cut.
-    if (dot(v_one.xyz, v_one.xyz) > 0.5) {
+    if (opened) {
       float run = smoothstep(-0.20, -0.02, past + 0.07 * gyr(v_at * 11.0) + 0.04 * gyr(v_at * 29.0));
       c = mix(c, vec4(0.30, 0.003, 0.006, 1.5), run * 0.88);
     }
@@ -715,14 +737,18 @@ vec3 steel(vec3 n, vec3 v, vec2 uv) {
   float film = 0.5 + 0.22 * spot + 0.20 * lane + 0.32 * (along - 0.55);
   float cover = smoothstep(1.0 - amount * 1.1, 1.06 - amount * 1.1, film) * step(0.01, amount);
   float edge = cover * (1.0 - smoothstep(1.06 - amount * 1.1, 1.22 - amount * 1.1, film));
-  vec3 l = e_sun.xyz, h = normalize(l + v);
+  vec3 l = e_sun.xyz;
   vec3 m = normalize(n + 0.03 * brushed * vec3(1.0, 0.0, 1.0) * (1.0 - cover) + 0.25 * edge * n.zxy);
-  float nl = max(dot(m, l), 0.0), nh = max(dot(m, h), 0.0), nv = clamp(dot(m, v), 0.0, 1.0);
+  float nl = max(dot(m, l), 0.0), nv = clamp(dot(m, v), 0.0, 1.0);
   float up = 2.0 * dot(m, v) * m.y - v.y;
-  vec3 bare = c * (sky(up, 0.25) * 1.5 + 0.10 + e_sun_color.rgb * (0.10 * nl + 0.55 * pow(nh, 26.0) + 1.3 * pow(nh, 260.0)));
-  vec3 red = mix(vec3(0.36, 0.003, 0.005), vec3(0.13, 0.001, 0.002), smoothstep(1.06 - amount * 1.1, 1.5 - amount * 1.1, film));
-  vec3 wet = red * (e_sun_color.rgb * (0.25 + 0.75 * nl) + e_above.rgb) + sky(up, 0.1) * (0.05 + 0.7 * pow(1.0 - nv, 5.0));
-  wet += e_sun_color.rgb * 0.9 * pow(nh, 300.0);
+  // Polished, it mirrors the lamp as a broad pane and the warm lamps round the wall as bands along it.
+  vec3 r = 2.0 * dot(m, v) * m - v;
+  float to_lamp = max(dot(r, l), 0.0);
+  vec3 gas = vec3(1.0, 0.56, 0.24) * smoothstep(0.40, 0.0, abs(r.y - 0.14));
+  vec3 bare = c * (sky(up, 0.25) * 1.5 + 0.09 + gas * 1.1 + e_sun_color.rgb * (0.10 * nl + 0.46 * smoothstep(0.62, 0.98, to_lamp) + 1.8 * pow(to_lamp, 300.0)));
+  vec3 red = mix(vec3(0.30, 0.0022, 0.0040), vec3(0.070, 0.0005, 0.0012), smoothstep(1.04 - amount * 1.1, 1.36 - amount * 1.1, film));
+  vec3 wet = red * (e_sun_color.rgb * (0.25 + 0.75 * nl) + e_above.rgb) + (sky(up, 0.1) + gas * 0.8) * (0.05 + 0.7 * pow(1.0 - nv, 5.0));
+  wet += e_sun_color.rgb * (0.05 * smoothstep(0.80, 0.98, to_lamp) + 1.1 * pow(to_lamp, 700.0));
   return mix(bare, wet, cover);
 }
 #endif

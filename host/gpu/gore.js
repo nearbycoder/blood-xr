@@ -364,10 +364,11 @@ fn outside(kind: i32, p: vec3f, uv: vec2f, n: ptr<function, vec3f>) -> vec4f {
   if (kind == 0) {
     // Fat gathers near the top and beside the vessels that run down over it.
     let muscle = 1.0 - uv.x;
-    let fat = smoothstep(0.30, 0.10, vein) * smoothstep(-0.75, 0.25, p.y) * muscle;
+    let fat = 0.75 * smoothstep(0.48, 0.20, vein + 0.10 * fine) * smoothstep(-0.85, 0.35, p.y) * muscle;
+    c *= 1.0 - 0.45 * smoothstep(-0.2, 1.0, broad) * muscle;
     c = mix(c, vec3f(0.90, 0.56, 0.20), fat * 0.80);
-    c = mix(c, vec3f(0.42, 0.004, 0.010), smoothstep(0.085, 0.045, vein) * muscle);
-    c = mix(c, vec3f(0.13, 0.05, 0.20), smoothstep(0.07, 0.04, abs(vein - 0.17)) * 0.7 * muscle);
+    c = mix(c, vec3f(0.42, 0.004, 0.010), smoothstep(0.150, 0.085, vein) * muscle);
+    c = mix(c, vec3f(0.13, 0.05, 0.20), smoothstep(0.075, 0.035, abs(vein - 0.27)) * 0.7 * muscle);
     rise += gyr_rise(p * vec3f(30.0, 9.0, 30.0)) * 0.05 * muscle;
   } else if (kind == 1) {
     let groove = folds(p);
@@ -429,9 +430,23 @@ fn outside(kind: i32, p: vec3f, uv: vec2f, n: ptr<function, vec3f>) -> vec4f {
       c = mix(vec3f(0.16, 0.72, 0.02), vec3f(0.72, 1.6, 0.10), smoothstep(0.30, 0.12, k.x));
     }
     wet = 1.4;
+  } else if (kind >= 14) {
+    // Skin: flushed where the bone is near, blue where a vein is, and pale between.
+    let bare = 1.0 - uv.x;
+    c = mix(c, c * vec3f(1.0, 0.60, 0.56), smoothstep(0.2, 1.7, broad + 1.2 * smoothstep(0.35, 0.90, p.x)) * bare * 0.8);
+    c = mix(c, c * vec3f(0.58, 0.74, 0.88), smoothstep(0.10, 0.02, vein) * bare * 0.42);
+    rise = gyr_rise(p * 7.0) * 0.03 + gyr_rise(p * 71.0) * 0.035;
+    wet = 0.75;
   } else {
     rise *= 0.5;
     wet = 0.7;
+  }
+  if (kind < 9 || kind >= 14) {
+    // Blood that has run over it, thick enough in places to lie smooth.
+    let film = smoothstep(0.50, 0.66, 0.62 * gyr(p * vec3f(4.7, 2.3, 4.7) + 2.6) + 0.17 * fine + 0.14 * broad) * select(1.0, 0.55, kind == 6);
+    c = mix(c, vec3f(0.36, 0.004, 0.007), film * 0.86);
+    rise *= 1.0 - 0.6 * film;
+    wet = mix(wet, 1.5, film);
   }
   (*n) = normalize((*n) - (rise - (*n) * dot(rise, (*n))));
   // Hollows between things hold less light.
@@ -440,22 +455,24 @@ fn outside(kind: i32, p: vec3f, uv: vec2f, n: ptr<function, vec3f>) -> vec4f {
 }
 
 // Wet flesh: light goes in and comes out redder a little further on, and a film of blood over all of
-// it has a highlight of its own.
-fn wet_light(base: vec3f, n: vec3f, v: vec3f, wet: f32) -> vec3f {
+// it mirrors the lamp: a dish of light with bright bulbs in it.
+fn wet_light(plain: vec3f, n: vec3f, v: vec3f, wet: f32) -> vec3f {
+  // What goes in deep comes back redder, so dark parts are richer than they are pale.
+  let base = plain * (0.26 + 0.74 * plain);
   let l = view.to_sun;
   let nl = dot(n, l); let nv = clamp(dot(n, v), 0.0, 1.0);
   let soak = smoothstep(vec3f(-0.55, -0.22, -0.18), vec3f(1.0), vec3f(nl));
-  var c: vec3f = base * 0.80 * (view.sun_color * soak + mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5) * 1.25);
-  let h = normalize(l + v);
-  let nh = max(dot(n, h), 0.0);
-  let broad = pow(nh, 42.0) * 0.55; let tight = pow(nh, 420.0) * 5.5;
-  let skin = 0.035 + 0.75 * pow(1.0 - nv, 5.0);
-  c += view.sun_color * (broad + tight) * wet * 0.16 * smoothstep(0.0, 0.15, nl);
-  let up = 2.0 * dot(n, v) * n.y - v.y;
-  c += mirror(up, 0.12) * skin * wet;
+  var c: vec3f = base * (view.sun_color * soak * 0.92 + mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5) * 1.25);
+  let r = 2.0 * dot(n, v) * n - v;
+  let to_lamp = max(dot(r, l), 0.0);
+  let edge = 0.035 + 0.75 * pow(1.0 - nv, 5.0);
+  let dish = smoothstep(0.78, 0.99, to_lamp) * 0.085 + pow(to_lamp, 700.0) * 0.95;
+  c += view.sun_color * dish * wet;
+  c += mirror(r.y, 0.12) * edge * wet;
+  // The warm lamps round the wall, along the sides.
+  c += vec3f(1.0, 0.50, 0.19) * smoothstep(0.42, 0.0, abs(r.y - 0.12)) * edge * wet * 0.65;
   // Light from behind along the edges keeps the outline readable against the dark.
-  let rim = pow(1.0 - nv, 3.2);
-  c += rim * (base * 0.8 + 0.05) * material.params.y;
+  c += pow(1.0 - nv, 3.2) * (base * 0.8 + 0.04) * material.params.y;
   return c;
 }
 
@@ -466,13 +483,18 @@ fn flesh(normal: vec3f, v: vec3f, uv: vec2f, front: bool) -> vec3f {
   var n = normal;
   let kind = i32(material.params.x + 0.5);
   let past = dot(v_at, v_one.xyz) - v_one.w;
-  if (dot(v_one.xyz, v_one.xyz) > 0.5 && past > 0.0) { discard; }
-  if (dot(v_two.xyz, v_two.xyz) > 0.5 && dot(v_at, v_two.xyz) - v_two.w > 0.0) { discard; }
+  let opened = dot(v_one.xyz, v_one.xyz) > 0.5;
+  // Nobody sees the inside of a whole one. The return is there because a discarded pixel is otherwise worked
+  // out to the end.
+  if (select(!front, past > 0.0, opened) || (dot(v_two.xyz, v_two.xyz) > 0.5 && dot(v_at, v_two.xyz) - v_two.w > 0.0)) {
+    discard;
+    return vec3f(0.0);
+  }
   var c: vec4f;
   if (front) {
     c = outside(kind, v_at, uv, &n);
     // Blood that ran over the skin beside the cut.
-    if (dot(v_one.xyz, v_one.xyz) > 0.5) {
+    if (opened) {
       let run = smoothstep(-0.20, -0.02, past + 0.07 * gyr(v_at * 11.0) + 0.04 * gyr(v_at * 29.0));
       c = mix(c, vec4f(0.30, 0.003, 0.006, 1.5), run * 0.88);
     }
@@ -721,14 +743,18 @@ fn steel(n: vec3f, v: vec3f, uv: vec2f) -> vec3f {
   let film = 0.5 + 0.22 * spot + 0.20 * lane + 0.32 * (along - 0.55);
   let cover = smoothstep(1.0 - amount * 1.1, 1.06 - amount * 1.1, film) * step(0.01, amount);
   let edge = cover * (1.0 - smoothstep(1.06 - amount * 1.1, 1.22 - amount * 1.1, film));
-  let l = view.to_sun; let h = normalize(l + v);
+  let l = view.to_sun;
   let m = normalize(n + 0.03 * brushed * vec3f(1.0, 0.0, 1.0) * (1.0 - cover) + 0.25 * edge * n.zxy);
-  let nl = max(dot(m, l), 0.0); let nh = max(dot(m, h), 0.0); let nv = clamp(dot(m, v), 0.0, 1.0);
+  let nl = max(dot(m, l), 0.0); let nv = clamp(dot(m, v), 0.0, 1.0);
   let up = 2.0 * dot(m, v) * m.y - v.y;
-  let bare = c * (mirror(up, 0.25) * 1.5 + 0.10 + view.sun_color * (0.10 * nl + 0.55 * pow(nh, 26.0) + 1.3 * pow(nh, 260.0)));
-  let red = mix(vec3f(0.36, 0.003, 0.005), vec3f(0.13, 0.001, 0.002), smoothstep(1.06 - amount * 1.1, 1.5 - amount * 1.1, film));
-  var wet: vec3f = red * (view.sun_color * (0.25 + 0.75 * nl) + view.above.rgb) + mirror(up, 0.1) * (0.05 + 0.7 * pow(1.0 - nv, 5.0));
-  wet += view.sun_color * 0.9 * pow(nh, 300.0);
+  // Polished, it mirrors the lamp as a broad pane and the warm lamps round the wall as bands along it.
+  let r = 2.0 * dot(m, v) * m - v;
+  let to_lamp = max(dot(r, l), 0.0);
+  let gas = vec3f(1.0, 0.56, 0.24) * smoothstep(0.40, 0.0, abs(r.y - 0.14));
+  let bare = c * (mirror(up, 0.25) * 1.5 + 0.09 + gas * 1.1 + view.sun_color * (0.10 * nl + 0.46 * smoothstep(0.62, 0.98, to_lamp) + 1.8 * pow(to_lamp, 300.0)));
+  let red = mix(vec3f(0.30, 0.0022, 0.0040), vec3f(0.070, 0.0005, 0.0012), smoothstep(1.04 - amount * 1.1, 1.36 - amount * 1.1, film));
+  var wet: vec3f = red * (view.sun_color * (0.25 + 0.75 * nl) + view.above.rgb) + (mirror(up, 0.1) + gas * 0.8) * (0.05 + 0.7 * pow(1.0 - nv, 5.0));
+  wet += view.sun_color * (0.05 * smoothstep(0.80, 0.98, to_lamp) + 1.1 * pow(to_lamp, 700.0));
   return mix(bare, wet, cover);
 }
 
