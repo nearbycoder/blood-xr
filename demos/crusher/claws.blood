@@ -1,0 +1,134 @@
+/// The mill's two hands and the cursor that operates them on a page.
+namespace crusher
+
+/// Distance to the metal, including the end of a door that's swung away from its mount.
+priv fn gap(point: math.Vec3, mid: math.Vec3, turn: math.Quat, half: math.Vec3) -> f32 {
+    turn.conjugate().mul_vec3(point.sub(mid)).abs().sub(half).max(math.Vec3.ZERO).length()
+}
+
+/// A loose piece has extra reach so it can be picked up off the floor. Don't let that margin
+/// steal a grip from metal the claw actually touches. A second claw can take a piece by its rim.
+priv fn nearer(b: bxr.workshop.Game, w: bxr.World, i: u64) -> bxr.workshop.Grip {
+    let point = b.claw(i)
+    let size = b.wreck[0].make.size
+    if b.arms[1-i].grip is .Prize(k) {
+        let p = b.wreck[0].pieces[k]
+        let (mid, q) = b.phys.pose(p.body)
+        if gap(point, mid, q, p.half.mul(size)) < 0.10 { return .Prize(k) }
+    }
+    if b.wreck[0].loose_at(b.phys, point, bxr.workshop.REACH + 0.08) is .Some(k) {
+        let p = b.wreck[0].pieces[k]
+        let (mid, q) = b.phys.pose(p.body)
+        if gap(point, mid, q, p.half.mul(size)) <= 0.18 { return .Nothing }
+        let (car, turn) = b.stand()
+        let local = turn.conjugate().mul_vec3(point.sub(car))
+        if b.wreck[0].piece_at(local.add(bxr.workshop.center()), 0.16) is .Some(j) { return .Fixed(j) }
+        if bxr.workshop.way_out(local.div(size), 0.16).is_some() { return .Body }
+    }
+    for k in 0..4u64 {
+        let p = b.wreck[0].pieces[k]
+        if p.at != .On || p.angle < 0.15 { continue }
+        let e = b.wreck[0].flaps[k].entity
+        if gap(point, w.pos(e), w.rot(e), p.half.mul(size)) < 0.20 { return .Fixed(k) }
+    }
+    .Nothing
+}
+
+/// Both hands can point at one part. Change the lights only if our pick differs from the mill's.
+priv fn Game.highlight(mut g: Game, mut w: bxr.World) {
+    for i in 0..2u64 {
+        if g.bay.arms[i].grip != .Nothing || g.bay.arms[i].fist || !g.tracker.hands[i].tracked { continue }
+        g.choice[i] = nearer(g.bay, w, i)
+    }
+    if g.choice[0] == .Nothing && g.choice[1] == .Nothing { return }
+    let lit = g.choice
+    for i in 0..2u64 {
+        if lit[i] != .Nothing || g.bay.arms[i].grip != .Nothing { continue }
+        let (car, turn) = g.bay.stand()
+        let point = g.bay.claw(i)
+        let local = turn.conjugate().mul_vec3(point.sub(car))
+        lit[i] = g.bay.within(point, local, local.div(g.bay.wreck[0].make.size))
+    }
+    for k in 0..g.bay.wreck[0].pieces.len() {
+        let on = lit[0] == .Fixed(k) || lit[1] == .Fixed(k) || lit[0] == .Prize(k) || lit[1] == .Prize(k)
+        if on == g.bay.wreck[0].pieces[k].lit { continue }
+        g.bay.wreck[0].tint(mut w, k, on)
+        g.bay.wreck[0].pieces[k].lit = on
+    }
+}
+
+/// Let the workshop close the fingers as usual. When two targets overlap, take the nearer one
+/// just as the fingers meet. No correction in mid-swing or after a punch.
+priv fn Game.intercept(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.choice[0] == .Nothing && g.choice[1] == .Nothing { return }
+    let hands = bxr.interact.actors(g.tracker, f)
+    for i in 0..2u64 {
+        let on = g.choice[i]
+        if on == .Nothing { continue }
+        let h = hands[i]
+        if !h.active || !(h.grab.held || h.select.held) || g.bay.arms[i].fist || g.bay.arms[i].grip != .Nothing { continue }
+        if g.bay.arms[i].machine.wrist.velocity.length_sq() > 4.0 { continue }
+        let fingers = g.bay.arms[i].machine.grip
+        if fingers.step(1.0, f.dt) <= 0.39 { continue }
+        if on is .Fixed(k) { if !g.bay.wreck[0].reachable(k) { continue } }
+        g.bay.grasp(mut w, i, on, g.bay.claw(i))
+    }
+}
+
+/// On a page a pull can stop halfway. Aim at the visible sheet, even at its outer edge.
+priv fn swung(mut b: bxr.workshop.Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3) {
+    let far = if b.mouse.on == .Nothing { 99.0f32 } else { eye.distance(b.mouse.at) }
+    let hit = b.mouse.on
+    for k in 0..4u64 {
+        let p = b.wreck[0].pieces[k]
+        if p.at != .On || p.angle < 0.15 { continue }
+        let e = b.wreck[0].flaps[k].entity
+        let back = w.rot(e).conjugate()
+        let half = p.half.mul(w.scale(e)).add(math.Vec3.splat(0.02))
+        if bxr.workshop.ray_box(back.mul_vec3(eye.sub(w.pos(e))), back.mul_vec3(way), math.Vec3.ZERO, half) is .Some(t) {
+            if t < far { far = t; hit = .Fixed(k) }
+        }
+    }
+    if hit == b.mouse.on { return }
+    match b.mouse.on {
+        .Fixed(k) | .Prize(k) => { b.wreck[0].tint(mut w, k, false); b.wreck[0].pieces[k].lit = false }
+        _ => {}
+    }
+    if hit is .Fixed(k) { b.wreck[0].tint(mut w, k, true); b.wreck[0].pieces[k].lit = true }
+    let (at, q) = b.stand()
+    b.mouse.on = hit
+    b.mouse.at = eye.add(way.scale(far))
+    b.mouse.local = q.conjugate().mul_vec3(b.mouse.at.sub(at))
+}
+
+fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.tracker.update(f)
+    let page = f.mode == bxr.abi.MODE_FLAT
+    let down = g.bay.mouse.down
+    let striking = g.bay.mouse.lunge >= 0.0
+    let free = [false; 2]
+    if !page && g.bay.standing() && !g.bay.reset {
+        for i in 0..2u64 { free[i] = g.bay.arms[i].grip == .Nothing && !g.bay.arms[i].fist }
+        g.intercept(mut w, f)
+    }
+    g.choice = [bxr.workshop.Grip.Nothing; 2]
+    bxr.workshop.update(mut g.bay, mut w, f)
+    if !g.bay.standing() { return }
+    if page {
+        // A second press can arrive while the first punch is still travelling. Keep its ray
+        // until the first lands, then start the hold on the new target.
+        if !down && g.bay.mouse.down { g.press = f.through(f.desktop.cursor) }
+        if g.bay.mouse.lunge >= 0.0 || (down && !striking) { return }
+        let way = if g.bay.mouse.down { g.press } else { f.through(f.desktop.cursor) }
+        if striking { g.bay.look(f.head.pos, way) }
+        swung(mut g.bay, mut w, f.head.pos, way)
+        if g.bay.mouse.down { g.bay.mouse.arm = if g.bay.mouse.at.x < g.bay.car_at().x * 0.5 { 0 } else { 1 } }
+        return
+    }
+    // A fast approach through the outer grab radius can set "fist" before any metal
+    // was struck. Only a real contact, or giving something up, needs an open hand first.
+    for i in 0..2u64 {
+        if free[i] && g.bay.arms[i].ready && g.bay.arms[i].grip == .Nothing { g.bay.arms[i].fist = false }
+    }
+    g.highlight(mut w)
+}
