@@ -1,7 +1,6 @@
 // Makes the yard's own sounds from arithmetic and writes them beside it: node demos/brickyard/sounds.mjs (needs ffmpeg)
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { finish, highpass, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
+import { modes, noise, RATE, thump } from '../../host/audio/dsp.js';
+import { bakeFiles } from '../../tools/sounds.mjs';
 
 const TAU = Math.PI * 2;
 
@@ -78,52 +77,4 @@ const SOUNDS = {
   star: [0.9, -20, (o) => modes(o, [[1046, 1, 0.22], [2092, 0.5, 0.16], [3140, 0.25, 0.1], [5230, 0.14, 0.05]])],
 };
 
-/** Half the samples, with what they can't hold taken out first. */
-function halve(x) {
-  const reach = 16;
-  const taps = Array.from({ length: reach * 2 + 1 }, (_, i) => { const d = i - reach; return (d ? Math.sin(Math.PI * d * 0.46) / (Math.PI * d) : 0.46) * (0.5 + 0.5 * Math.cos((Math.PI * d) / (reach + 1))); });
-  return Float32Array.from({ length: x.length >> 1 }, (_, i) => { let sum = 0; for (let k = -reach; k <= reach; k++) sum += (x[i * 2 + k] ?? 0) * taps[k + reach]; return sum; });
-}
-
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length * 2);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length * 2, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length * 2, 40);
-  x.forEach((v, i) => b.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), 44 + i * 2));
-  return b;
-}
-
-const here = new URL('./sounds/', import.meta.url);
-mkdirSync(here, { recursive: true });
-const names = Object.keys(SOUNDS);
-let total = 0;
-names.forEach((name, i) => {
-  const [length, level, make] = SOUNDS[name];
-  const out = seconds(length);
-  make(out, seeded(6151 * (i + 1)));
-  highpass(out, 32);
-  // Bit for bit the same each time, so that only a sound that was changed shows up as changed.
-  const file = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '56k', '-fflags', '+bitexact', '-flags:a', '+bitexact', '-map_metadata', '-1', '-f', 'ogg', 'pipe:1'], { input: wav(halve(finish(out, level)), RATE / 2) });
-  total += file.length;
-  writeFileSync(new URL(`yard-${name}.ogg`, here), file);
-});
-writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
-namespace brickyard
-
-@derive(Copy)
-pub struct Sounds {
-${names.map((n) => `    pub ${n}: u32`).join('\n')}
-}
-
-@inline(never)
-priv fn one(mut w: bxr.World, file: str) -> u32 { w.load_sound(file) }
-
-pub fn Sounds.load(mut w: bxr.World) -> Sounds {
-    Sounds {
-${names.map((n) => `        ${n}: one(mut w, "sounds/yard-${n}.ogg")`).join('\n')}
-    }
-}
-`);
-console.log(`${names.length} sounds, ${(total / 1024).toFixed(0)} KB`);
+bakeFiles(import.meta.url, 'brickyard', SOUNDS, { prefix: 'yard-', seed: 6151, bits: '56k' });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { ask, onPage, until as wait, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -17,35 +17,10 @@ const SOAP = [0.24, 1.27, -0.97];
 const HOURGLASS = [-0.665, 0.998, -0.835];
 const OVER_POT = [0, 1.36, -0.62];
 
-async function visit(options) {
-  const it = await open('/demos/apothecary/', options);
-  const app = () => Object.defineProperty(window, 'app', { get: () => document.querySelector('blood-xr')?.app, configurable: true });
-  await it.page.addInitScript(app);
-  await it.page.evaluate(app);
-  return it;
-}
-
-const onPage = (page, at) => page.evaluate(([p, views]) => {
-  const { input } = window.app.x;
-  const through = (at, v) => [0, 1, 2, 3].map((r) => [0, 1, 2, 3].reduce((n, c) => n + input[at + c * 4 + r] * v[c], 0));
-  const clip = through(views + 16, through(views, [...p, 1]));
-  return { x: (clip[0] / clip[3] * 0.5 + 0.5) * innerWidth, y: (0.5 - clip[1] / clip[3] * 0.5) * innerHeight };
-}, [at, abi.IN_VIEWS]);
-
-/** Uses one of the experience's own verbs. */
-const verb = (page, name, args = {}) => page.evaluate((c) => JSON.parse(window.app.x.command(c)).result, JSON.stringify({ op: 'tool', name, args }));
-
 /** How many things have been found. */
-const found = async (page) => { const said = await verb(page, 'found'); return said.startsWith('All') ? 38 : Number.parseInt(said, 10); };
+const found = async (page) => { const said = await ask(page, 'found'); return said.startsWith('All') ? 38 : Number.parseInt(said, 10); };
 
-async function until(page, is, what, ms = 25_000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (await is()) return;
-    await page.waitForTimeout(150);
-  }
-  assert.fail(`never: ${what}`);
-}
+const until = (page, is, what, ms) => wait(is, what, ms);
 
 const small = (page) => page.evaluate(() => { const { out } = window.app.x; return { draws: out[0], triangles: out[10] }; });
 
@@ -55,7 +30,7 @@ function light({ draws, triangles }) {
 }
 
 test('with the mouse: things clicked into the pot, one carried there, the book, the menu and the bell', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit();
+  const { page, errors, close } = await visit('apothecary');
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   await page.waitForTimeout(500);
@@ -117,13 +92,13 @@ test('with the mouse: things clicked into the pot, one carried there, the book, 
 });
 
 test('somebody who has found a few things turns the hourglass over, and makes what is ordered', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit();
+  const { page, errors, close } = await visit('apothecary');
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   const press = async () => { const p = await onPage(page, HOURGLASS); await page.mouse.move(p.x, p.y); await page.waitForTimeout(80); await page.mouse.click(p.x, p.y); await page.waitForTimeout(900); };
   // To begin with there is nobody to sell to.
   await press();
-  assert.match(await verb(page, 'shop'), /^Nobody orders/);
+  assert.match(await ask(page, 'shop'), /^Nobody orders/);
   // Six pairs that an earlier visit found: snow, feather, blood, shell, honey and moss, each twice.
   await page.evaluate(() => localStorage.setItem(`bxr:${new URL(window.app.url).pathname}:apothecary.found`, '126'));
   await page.reload();
@@ -132,20 +107,20 @@ test('somebody who has found a few things turns the hourglass over, and makes wh
   await press();
   // Asking turns it over too, so it has to have run by then.
   await page.waitForTimeout(2500);
-  const said = await verb(page, 'shop');
+  const said = await ask(page, 'shop');
   const seconds = Number(/(\d+) seconds left, 0 served/.exec(said)?.[1]);
   assert.ok(seconds > 40 && seconds < 59, `the sand runs: ${said}`);
   await page.screenshot({ path: 'dist/shots/apothecary-orders.png' });
   const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
-  await verb(page, 'mix', { ingredients: `${one}, ${other}` });
-  await until(page, async () => / 1 served/.test(await verb(page, 'shop')), 'the order is served');
+  await ask(page, 'mix', { ingredients: `${one}, ${other}` });
+  await until(page, async () => / 1 served/.test(await ask(page, 'shop')), 'the order is served');
   await page.screenshot({ path: 'dist/shots/apothecary-served.png' });
   light(await small(page));
   assert.deepEqual(errors, []);
 });
 
 test('on a phone the whole bench is in view, and a finger tosses things in', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
+  const { page, errors, close } = await visit('apothecary', { viewport: { width: 390, height: 780 } });
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   await page.waitForTimeout(500);
@@ -178,7 +153,7 @@ async function comeBack(page) {
 
 /** Which thing is ordered, twice. Asking turns the hourglass over, so it has to be running. */
 async function ordered(page) {
-  const said = await verb(page, 'shop');
+  const said = await ask(page, 'shop');
   const seconds = Number(/(\d+) seconds left, 0 served/.exec(said)?.[1]);
   assert.ok(seconds < 59, `the sand runs already: ${said}`);
   const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
@@ -186,10 +161,10 @@ async function ordered(page) {
   return AT[one];
 }
 
-const served = (page) => until(page, async () => / 1 served/.test(await verb(page, 'shop')), 'the order is served');
+const served = (page) => until(page, async () => / 1 served/.test(await ask(page, 'shop')), 'the order is served');
 
 test('with a finger: the hourglass turned over, and what is ordered made', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
+  const { page, errors, close } = await visit('apothecary', { viewport: { width: 390, height: 780 } });
   t.after(close);
   await comeBack(page);
   const cdp = await page.context().newCDPSession(page);
@@ -233,7 +208,7 @@ async function fingers(page, to, closed, ms = 600) {
 }
 
 test('with bare hands: the hourglass turned over, what is ordered made, and a walk the size of a mouse', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit({ headset: true });
+  const { page, errors, close } = await visit('apothecary', { headset: true });
   t.after(close);
   await comeBack(page);
   await page.evaluate(() => {
@@ -262,9 +237,9 @@ test('with bare hands: the hourglass turned over, what is ordered made, and a wa
   await served(page);
 
   // Small, and along the bench by pulling at the air.
-  await verb(page, 'tidy');
+  await ask(page, 'tidy');
   await page.waitForTimeout(1200);
-  await verb(page, 'wonder', { number: 13 });
+  await ask(page, 'wonder', { number: 13 });
   await page.waitForTimeout(2500);
   const stands = () => page.evaluate((at) => [0, 2].map((i) => window.app.x.input[at + i]), abi.IN_HEAD);
   const reach = (z, closed) => page.evaluate(async ([z, closed]) => {
@@ -327,7 +302,7 @@ async function toss(page, from) {
 }
 
 test('in VR a controller drops two frogs in, and a bottle that is thrown breaks', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit({ headset: true });
+  const { page, errors, close } = await visit('apothecary', { headset: true });
   t.after(close);
   await page.evaluate(() => window.headset.quaternion.set(-0.2, 0, 0, 0.98));
   await page.getByRole('button', { name: 'Enter VR' }).click();
@@ -338,7 +313,7 @@ test('in VR a controller drops two frogs in, and a bottle that is thrown breaks'
   await until(page, async () => await found(page) >= 1, 'the frogs do something');
   await page.screenshot({ path: 'dist/shots/apothecary-vr-hop.png' });
   // Everything stands still again, and where it belongs.
-  await verb(page, 'tidy');
+  await ask(page, 'tidy');
   await page.waitForTimeout(1200);
 
   await reach(page, await handAt(page, [SOAP[0], SOAP[1], SOAP[2] + 0.12]), false, 400);
@@ -348,27 +323,27 @@ test('in VR a controller drops two frogs in, and a bottle that is thrown breaks'
   await reach(page, await handAt(page, [0.7, 1.6, 0.2]), true, 120);
   await reach(page, await handAt(page, [0.9, 1.6, 0.4]), false, 100);
   await page.waitForTimeout(1500);
-  assert.match(await verb(page, 'broken'), /^[1-9]/);
+  assert.match(await ask(page, 'broken'), /^[1-9]/);
 
   // As small as a mouse, and back.
-  await verb(page, 'wonder', { number: 13 });
+  await ask(page, 'wonder', { number: 13 });
   await page.waitForTimeout(2500);
   await page.screenshot({ path: 'dist/shots/apothecary-vr-mouse.png' });
-  await verb(page, 'tidy');
+  await ask(page, 'tidy');
   await page.waitForTimeout(1500);
   light(await small(page));
   assert.deepEqual(errors, []);
 });
 
 test('in a real room the bench stands on its own floor', { timeout: 110_000 }, async (t) => {
-  const { page, errors, close } = await visit({ headset: true });
+  const { page, errors, close } = await visit('apothecary', { headset: true });
   t.after(close);
   await page.evaluate(() => window.headset.quaternion.set(-0.2, 0, 0, 0.98));
   await page.getByRole('button', { name: 'Enter AR' }).click();
   await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
   await page.waitForTimeout(500);
   await page.screenshot({ path: 'dist/shots/apothecary-ar.png' });
-  await verb(page, 'mix', { ingredients: 'soap, soap' });
+  await ask(page, 'mix', { ingredients: 'soap, soap' });
   await until(page, async () => await found(page) >= 1, 'the soap does something');
   await page.waitForTimeout(2500);
   await page.screenshot({ path: 'dist/shots/apothecary-ar-bubbles.png' });

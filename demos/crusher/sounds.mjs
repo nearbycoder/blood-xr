@@ -1,40 +1,11 @@
 // Makes every sound of the mill from arithmetic and writes them beside it: node demos/crusher/sounds.mjs (needs ffmpeg)
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { finish, highpass, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
+import { modes, noise, thump } from '../../host/audio/dsp.js';
+import { bakeFiles, hall as room, swell, tone } from '../../tools/sounds.mjs';
 
 const TAU = Math.PI * 2;
-const swell = (length, up, down) => (t) => Math.min(t / up, 1) * Math.min(Math.max((length - t) / down, 0), 1);
 
-/** A tone built from overtones, `shape(t)` loud, with its pitch following `hz(t)`. */
-function tone(out, { at = 0, length, hz, overtones, shape, gain = 1 }) {
-  const start = Math.round(at * RATE);
-  const n = Math.min(out.length - start, Math.floor(length * RATE));
-  let phase = 0;
-  for (let i = 0; i < n; i++) {
-    const t = i / RATE;
-    phase += (TAU * (typeof hz === 'function' ? hz(t) : hz)) / RATE;
-    let v = 0;
-    for (let k = 0; k < overtones.length; k++) v += overtones[k] * Math.sin(phase * (k + 1));
-    out[start + i] += v * shape(t) * gain;
-  }
-}
-
-/** The mill's bare walls: a few echoes that go round and get darker. */
-function hall(out, wet, size = 1.6) {
-  const dry = out.slice();
-  for (const [ms, back] of [[29.7, 0.74], [37.1, 0.72], [41.1, 0.70], [43.7, 0.69]]) {
-    const d = Math.round((ms * size * RATE) / 1000);
-    const line = new Float32Array(d);
-    let low = 0;
-    for (let i = 0, k = 0; i < out.length; i++, k = (k + 1) % d) {
-      const v = line[k];
-      low += (v - low) * 0.38;
-      line[k] = dry[i] + low * back;
-      out[i] += v * wet * 0.35;
-    }
-  }
-}
+/** The mill's bare walls. */
+const hall = (out, wet, size = 1.6) => room(out, wet, size, { back: [0.74, 0.72, 0.70, 0.69], bright: 0.38 });
 
 /** Metal that slips and catches: many small knocks, close together, that ring at a wandering pitch. */
 function creak(out, r, { at = 0, length, from, to, gap, ring = 0.02, gain = 1 }) {
@@ -78,59 +49,4 @@ const SOUNDS = {
   tick: [0.12, -22, (o, r) => { modes(o, [[1180, 1, 0.012], [2480, 0.6, 0.007], [410, 0.5, 0.012]]); noise(o, r, { gain: 0.3, decay: 0.003, from: 4200 }); }],
 };
 
-/** Half the samples, with what they can't hold taken out first. */
-function halve(x) {
-  const reach = 16;
-  const taps = Array.from({ length: reach * 2 + 1 }, (_, i) => {
-    const d = i - reach;
-    return (d ? Math.sin(Math.PI * d * 0.46) / (Math.PI * d) : 0.46) * (0.5 + 0.5 * Math.cos((Math.PI * d) / (reach + 1)));
-  });
-  return Float32Array.from({ length: x.length >> 1 }, (_, i) => {
-    let sum = 0;
-    for (let k = -reach; k <= reach; k++) sum += (x[i * 2 + k] ?? 0) * taps[k + reach];
-    return sum;
-  });
-}
-
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length * 2);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length * 2, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length * 2, 40);
-  x.forEach((v, i) => b.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), 44 + i * 2));
-  return b;
-}
-
-const here = new URL('./sounds/', import.meta.url);
-mkdirSync(here, { recursive: true });
-const names = Object.keys(SOUNDS);
-let total = 0;
-names.forEach((name, i) => {
-  const [length, level, make] = SOUNDS[name];
-  const out = seconds(length);
-  make(out, seeded(7919 * (i + 1)));
-  highpass(out, 32);
-  // Bit for bit the same each time, so that only a sound that was changed shows up as changed.
-  const file = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '64k', '-fflags', '+bitexact', '-flags:a', '+bitexact', '-map_metadata', '-1', '-f', 'ogg', 'pipe:1'], { input: wav(halve(finish(out, level)), RATE / 2) });
-  total += file.length;
-  writeFileSync(new URL(`mill-${name}.ogg`, here), file);
-});
-writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
-namespace crusher
-
-@derive(Copy)
-pub struct Sounds {
-${names.map((n) => `    pub ${n}: u32`).join('\n')}
-}
-
-@inline(never)
-priv fn one(mut w: bxr.World, file: str) -> u32 { w.load_sound(file) }
-
-pub fn Sounds.load(mut w: bxr.World) -> Sounds {
-    Sounds {
-${names.map((n) => `        ${n}: one(mut w, "sounds/mill-${n}.ogg")`).join('\n')}
-    }
-}
-`);
-console.log(`${names.length} sounds, ${(total / 1024).toFixed(0)} KB`);
+bakeFiles(import.meta.url, 'crusher', SOUNDS, { prefix: 'mill-' });

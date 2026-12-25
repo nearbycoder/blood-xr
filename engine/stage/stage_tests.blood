@@ -1,0 +1,105 @@
+namespace bxr.stage
+
+/// A world with one box, that rings when the trigger is pulled.
+struct Box { w: bxr.World, f: bxr.input.Frame, s: Stage, box: bxr.Entity }
+
+fn world(mode: u32, at: math.Vec3) -> Box {
+    let w = bxr.World.new()
+    let mesh = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.2)))
+    let look = w.material(bxr.Material {})
+    let box = w.spawn(mesh, look, at)
+    Box { w, box, f: person(mode), s: Stage.new() }
+}
+
+fn tick(mut b: Box) -> bxr.input.Frame {
+    let f = b.s.begin(mut b.w, mut b.f)
+    for h in f.hands { if h.trigger > 0.5 { b.w.sound(bxr.abi.SND_CHIME, h.aim.pos, 1.0, 1.0) } }
+    b.s.finish(mut b.w, f)
+    f
+}
+
+test "somebody new sees what is in front of them, and not what is behind" {
+    let b = world(bxr.abi.MODE_VR, math.Vec3.new(0.0, 1.6, -3.0))
+    let _ = tick(mut b)
+    assert b.s.out[bxr.abi.OUT_DRAWS] == 1 && b.s.most_draws == 1 && b.s.most_triangles == 12
+    // Turned round, it is gone.
+    look(mut b.f, bxr.input.Pose { pos: b.f.head.pos, rot: math.Quat.from_rotation_y(std.f32.PI) })
+    let _ = tick(mut b)
+    assert b.s.out[bxr.abi.OUT_DRAWS] == 0 && b.s.most_draws == 1
+    // And from behind it, looking back, it is there again.
+    look(mut b.f, bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, -6.0), rot: math.Quat.from_rotation_y(std.f32.PI) })
+    let _ = tick(mut b)
+    assert b.s.out[bxr.abi.OUT_DRAWS] == 1
+}
+
+test "time goes on by one frame at a time, at the rate that was asked for" {
+    let b = world(bxr.abi.MODE_VR, math.Vec3.ZERO)
+    b.f = person(bxr.abi.MODE_VR, 1.6, 72.0)
+    for _ in 0..72u64 { let _ = tick(mut b) }
+    assert (b.f.time - 1.0).abs() < 0.001 && b.f.refresh_hz == 72.0
+}
+
+test "the world gets the player where its rig stands, and the room stays as it was" {
+    let b = world(bxr.abi.MODE_VR, math.Vec3.ZERO)
+    b.w.rig.pos = math.Vec3.new(5.0, 0.0, 2.0)
+    point(mut b.f, 1, math.Vec3.new(0.2, 1.2, -0.3), math.Vec3.new(0.2, 1.2, -3.0))
+    let f = tick(mut b)
+    assert f.head.pos.distance(math.Vec3.new(5.0, 1.6, 2.0)) < 0.0001
+    assert f.hands[1].aim.pos.distance(math.Vec3.new(5.2, 1.2, 1.7)) < 0.0001
+    assert b.f.head.pos == math.Vec3.new(0.0, 1.6, 0.0)
+}
+
+test "a cursor lies over the place it was put on, wherever the player stands and looks" {
+    for wide in [1.7778f32, 0.46] {
+        let f = person(bxr.abi.MODE_FLAT, 1.6, 90.0, wide)
+        let rig = bxr.input.Rig {}
+        rig.pos = math.Vec3.new(3.0, 0.0, -1.0)
+        look(mut f, bxr.input.Pose { pos: math.Vec3.new(0.1, 1.5, 0.3), rot: math.Quat.from_rotation_x(-0.46) })
+        let at = math.Vec3.new(3.2, 0.9, -2.0)
+        cursor(mut f, rig, at)
+        let there = f
+        rig.apply(mut there)
+        let clip = there.views[0].proj.mul(there.views[0].view).mul_vec4(math.Vec4.new(at.x, at.y, at.z, 1.0))
+        assert (clip.x / clip.w - f.desktop.cursor.x).abs() < 0.001 && (clip.y / clip.w - f.desktop.cursor.y).abs() < 0.001
+    }
+}
+
+test "hands point, press and let go, and have the speed they moved with" {
+    let f = person(bxr.abi.MODE_VR, 1.6, 100.0)
+    point(mut f, 0, math.Vec3.new(-0.2, 1.0, 0.0), math.Vec3.new(-0.2, 2.0, -1.0))
+    assert f.hands[0].aim.forward().distance(math.Vec3.new(0.0, 0.70711, -0.70711)) < 0.001
+    assert f.hands[0].linear_vel == math.Vec3.ZERO
+    hold(mut f, 0, bxr.input.Pose { pos: math.Vec3.new(-0.2, 1.0, -0.02), rot: math.Quat.IDENTITY })
+    assert f.hands[0].linear_vel.distance(math.Vec3.new(0.0, 0.0, -2.0)) < 0.001
+    trigger(mut f, 1, true)
+    squeeze(mut f, 1, true)
+    press(mut f, 1, bxr.abi.BTN_SECONDARY, true)
+    trigger(mut f, 1, false)
+    assert f.hands[1].trigger == 0.0 && f.hands[1].squeeze == 1.0
+    assert f.hands[1].buttons == bxr.abi.BTN_SQUEEZE | bxr.abi.BTN_SECONDARY && f.hands[0].buttons == 0
+    bare(mut f)
+    assert f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND && f.hands[1].kind == bxr.abi.HAND_TRACKED_HAND
+}
+
+test "what a frame asked for can be counted, and is gone in the next" {
+    let b = world(bxr.abi.MODE_VR, math.Vec3.ZERO)
+    trigger(mut b.f, 0, true)
+    trigger(mut b.f, 1, true)
+    let _ = tick(mut b)
+    assert b.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_CHIME) == 2 && b.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_CLICK) == 0
+    trigger(mut b.f, 0, false)
+    trigger(mut b.f, 1, false)
+    let _ = tick(mut b)
+    assert b.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_CHIME) == 0
+}
+
+test "a warm frame allocates nothing" {
+    let b = world(bxr.abi.MODE_VR, math.Vec3.new(0.0, 1.6, -3.0))
+    for _ in 0..10u64 { let _ = tick(mut b) }
+    let before = std.perf.heap_allocs()
+    for i in 0..50u64 {
+        point(mut b.f, 1, math.Vec3.new(0.2, 1.2, -0.3), math.Vec3.new(0.1 * i.to_f32(), 1.0, -2.0))
+        let _ = tick(mut b)
+    }
+    assert std.perf.heap_allocs() == before
+}

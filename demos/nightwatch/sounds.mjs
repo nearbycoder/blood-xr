@@ -1,26 +1,10 @@
 // Makes the sounds the engine doesn't have (a bow, wings, voices, a bell, something wet) and writes them into
 // sounds.blood as data URLs, so the module needs no files beside it: node demos/nightwatch/sounds.mjs
-import { writeFileSync } from 'node:fs';
-import { finish, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
-import { thin } from '../../tools/thin.mjs';
+import { modes, noise, RATE, thump } from '../../host/audio/dsp.js';
+import { bakeText, voice } from '../../tools/sounds.mjs';
 
 // A module hands the host at most 4 KB of text at a time, so each sound is 8-bit and keeps only the
 // samples a second it needs. Sharp attacks come from the engine's own sounds, played with these.
-const LIMIT = 4096;
-
-/** A voice whose pitch follows `hz(t)`, with overtones, for `length` seconds. */
-function voice(out, { at = 0, length, hz, gain, overtones, rough = 0 }) {
-  let phase = 0;
-  for (let i = 0; i < length * RATE; i++) {
-    const t = i / RATE;
-    phase += (2 * Math.PI * hz(t)) / RATE;
-    const shape = Math.min(t / 0.018, 1) * Math.sin(Math.PI * Math.min(t / length, 1)) ** 0.7;
-    const buzz = 1 - rough * (0.5 + 0.5 * Math.sin(2 * Math.PI * 83 * t));
-    let v = 0;
-    overtones.forEach((level, k) => { v += level * Math.sin(phase * (k + 1)); });
-    out[Math.round(at * RATE) + i] += v * shape * buzz * gain;
-  }
-}
 
 const SOUNDS = {
   CREAK: {
@@ -144,33 +128,8 @@ const SOUNDS = {
   },
 };
 
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length, 40);
-  // Eight bits are few. Carrying each error into the next sample moves the hiss up, where it is masked.
-  let error = 0;
-  x.forEach((v, i) => {
-    const want = 128 + v * 127 - error;
-    const byte = Math.max(0, Math.min(255, Math.round(want)));
-    error = (byte - want) * 0.7;
-    b.writeUInt8(byte, 44 + i);
-  });
-  return b;
-}
-
-const names = Object.keys(SOUNDS);
-let text = '/// Written by sounds.mjs.\nnamespace nightwatch\n';
-for (const [name, { says, rate, length, level, make }] of Object.entries(SOUNDS)) {
-  const out = seconds(length);
-  make(out, seeded(name.length * 7919 + name.charCodeAt(0)));
-  const url = `data:audio/wav;base64,${wav(thin(finish(out, level), RATE / rate), rate).toString('base64')}`;
-  if (url.length > LIMIT) throw new Error(`${name} is ${url.length} bytes of text, over ${LIMIT}`);
-  text += `\n/// ${says}\nconst ${name}: str = "${url}"\n`;
-}
-text += `\n/// The sounds this game brings with it. The engine's own are in \`bxr.abi\`.\n@derive(Copy)\npub struct Sounds {\n${names.map((n) => `    pub ${n.toLowerCase()}: u32`).join('\n')}\n}\n`;
-text += `\npub fn Sounds.new(mut w: bxr.World) -> Sounds {\n    Sounds {\n${names.map((n) => `        ${n.toLowerCase()}: w.load_sound(${n})`).join('\n')}\n    }\n}\n`;
-writeFileSync(new URL('./sounds.blood', import.meta.url), text);
-console.log(names.length, 'sounds', text.length, 'bytes');
+bakeText(import.meta.url, 'nightwatch', SOUNDS, {
+  carry: true,
+  after: (names) => `\n/// The sounds this game brings with it. The engine's own are in \`bxr.abi\`.\n@derive(Copy)\npub struct Sounds {\n${names.map((n) => `    pub ${n.toLowerCase()}: u32`).join('\n')}\n}\n`
+    + `\npub fn Sounds.new(mut w: bxr.World) -> Sounds {\n    Sounds {\n${names.map((n) => `        ${n.toLowerCase()}: w.load_sound(${n})`).join('\n')}\n    }\n}\n`,
+});

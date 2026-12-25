@@ -1,26 +1,13 @@
 // Makes the sounds the engine doesn't have (a club on glass, a ball in a cup, a rib that rings, a giant's
 // laugh) and writes them into sounds.blood as data URLs, so the module needs no files beside it:
 // node demos/nine-pints/sounds.mjs
-import { writeFileSync } from 'node:fs';
-import { finish, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
+import { modes, noise, thump } from '../../host/audio/dsp.js';
+import { bakeText, voice as buzzing } from '../../tools/sounds.mjs';
 
 // A module hands the host at most 4 KB of text at a time, so each sound is 8-bit and keeps only the
 // samples a second it needs.
-const LIMIT = 4096;
 
-/** A voice whose pitch follows `hz(t)`, with overtones, for `length` seconds. */
-function voice(out, { at = 0, length, hz, gain, overtones, rough = 0 }) {
-  let phase = 0;
-  for (let i = 0; i < length * RATE; i++) {
-    const t = i / RATE;
-    phase += (2 * Math.PI * hz(t)) / RATE;
-    const shape = Math.min(t / 0.012, 1) * Math.sin(Math.PI * Math.min(t / length, 1)) ** 0.7;
-    const buzz = 1 - rough * (0.5 + 0.5 * Math.sin(2 * Math.PI * 61 * t));
-    let v = 0;
-    overtones.forEach((level, k) => { v += level * Math.sin(phase * (k + 1)); });
-    out[Math.round(at * RATE) + i] += v * shape * buzz * gain;
-  }
-}
+const voice = (out, o) => buzzing(out, { rise: 0.012, buzz: 61, ...o });
 
 const bubble = (out, random, at, low, high, gain) => {
   const from = low + random() * (high - low);
@@ -169,39 +156,4 @@ const SOUNDS = {
   },
 };
 
-/** Keeps one sample in every `by`, after taking out what the lower rate can't hold. `by` may be a fraction. */
-function thin(x, by) {
-  const half = Math.ceil(by * 12);
-  return Float32Array.from({ length: Math.floor(x.length / by) }, (_, i) => {
-    const mid = i * by;
-    const first = Math.ceil(mid - half);
-    let sum = 0;
-    for (let k = first; k <= mid + half; k++) {
-      const d = k - mid;
-      const sinc = Math.abs(d) > 1e-6 ? Math.sin((Math.PI * d * 0.92) / by) / (Math.PI * d) : 0.92 / by;
-      sum += (x[k] ?? 0) * sinc * (0.5 + 0.5 * Math.cos((Math.PI * d) / (half + 1)));
-    }
-    return sum;
-  });
-}
-
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length, 40);
-  x.forEach((v, i) => b.writeUInt8(Math.max(0, Math.min(255, Math.round(128 + v * 127))), 44 + i));
-  return b;
-}
-
-let text = '/// Written by sounds.mjs.\nnamespace nine_pints\n';
-for (const [name, { says, rate, length, level, make }] of Object.entries(SOUNDS)) {
-  const out = seconds(length);
-  make(out, seeded(name.length * 7919 + name.charCodeAt(0)));
-  const url = `data:audio/wav;base64,${wav(thin(finish(out, level), RATE / rate), rate).toString('base64')}`;
-  if (url.length > LIMIT) throw new Error(`${name} is ${url.length} bytes of text, over ${LIMIT}`);
-  text += `\n/// ${says}\nconst ${name}: str = "${url}"\n`;
-  console.log(name, url.length);
-}
-writeFileSync(new URL('./sounds.blood', import.meta.url), text);
+bakeText(import.meta.url, 'nine_pints', SOUNDS);

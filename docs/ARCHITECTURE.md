@@ -36,7 +36,7 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 4. **Render straight to the headset's buffer.** An intermediate target loses MSAA and foveation.
 5. **Shade forward, with few lights.** No screen-space effects.
 6. **Measure on the device.** Numbers from a laptop only compare one build with another, and are
-   never published as headset numbers.
+   never published as headset numbers. [`tools/measure.mjs`](TOOLS.md#what-it-costs-to-draw) does that.
 
 ### Fewer draws and triangles
 
@@ -104,6 +104,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world, and runs the [rules](WORLDS.md#things-that-do-something) that things were given |
 | `engine/solid` | `bxr.solid` | Bodies in an experience's own physics for what edits added: [Things with weight](AGENTS-IN-WORLD.md#things-with-weight) |
 | `engine/sculpt` | `bxr.sculpt` | Makes a thing for a headset of a block of numbers that says how solid each place is. The live server runs it, see [Whole things](AGENTS-IN-WORLD.md#whole-things) |
+| `engine/stage` | `bxr.stage` | A player and a headset made of numbers, [for tests only](TOOLS.md#playing-it-in-a-test) |
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
@@ -371,7 +372,7 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   list. It also tells the hall which worlds there are, as the saved value `bxr.worlds`, before its first
   frame. A world the list lacks has no door there. A new world needs a line in `demos/atrium/worlds.blood`
   with its group, a link in `demos/atrium/index.html`, an entry in `site/worlds.json` and a poster, of which
-  `node tools/site.mjs --small` makes the small one. `tests/unit/atrium-worlds.test.mjs` says what is missing.
+  `node tools/site.mjs --small` makes the small one. [Tools for making a world](TOOLS.md) has the rest. `tests/unit/atrium-worlds.test.mjs` says what is missing.
 - **The real world.** "Real world" is `app.see(true)`: the person's own room through the cameras, with only
   the menu in it, while the world waits undrawn and unrun (`host/room.js`). "Back into the world" is
   `app.see(false)`. The cameras need an `immersive-ar` session and a page can have only one session, so

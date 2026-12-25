@@ -1,38 +1,21 @@
 // Breaker 09 played as people play it: with a mouse, a finger, controllers and bare hands, and to the end of a shift.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { ask, fingers, frames, haste, onPage, visit as play } from './play-kit.mjs';
 
 async function visit(options) {
-  const game = await open('/demos/crusher/', options);
+  const game = await play('crusher', options);
   const { page } = game;
-  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 15 && !app.renderer.stats.compiling);
+  await page.waitForFunction(() => !app.renderer.stats.compiling);
   if (options?.headset) {
     if (options.hands) await page.evaluate(() => { headset.primaryInputMode = 'hand'; });
     await page.evaluate(() => app.enter('immersive-vr'));
-    const start = await page.evaluate(() => app.frames);
-    await page.waitForFunction((n) => app.frames > n + 12, start);
+    await frames(page, 12);
   }
-  await page.evaluate((abi) => {
-    const { x } = app;
-    window.haste = 1;
-    const frame = x.frame.bind(x);
-    x.frame = (...a) => { x.input[abi.IN_DT] *= window.haste; return frame(...a); };
-    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
-    window.now = () => JSON.parse(window.ask('shift'));
-    // Where a place in the bay is on the page.
-    window.at = (p) => {
-      const view = x.input.subarray(abi.IN_VIEWS, abi.IN_VIEWS + 16);
-      const proj = x.input.subarray(abi.IN_VIEWS + 16, abi.IN_VIEWS + 32);
-      const times = (m, q) => [0, 1, 2, 3].map((r) => m[r] * q[0] + m[4 + r] * q[1] + m[8 + r] * q[2] + m[12 + r] * q[3]);
-      const c = times(proj, times(view, [...p, 1]));
-      return { x: (c[0] / c[3] * 0.5 + 0.5) * innerWidth, y: (0.5 - c[1] / c[3] * 0.5) * innerHeight };
-    };
-  }, { ...abi });
+  await page.evaluate(() => { window.now = () => JSON.parse(window.ask('shift')); });
   game.now = () => page.evaluate(() => window.now());
-  game.at = (p) => page.evaluate((p) => window.at(p), p);
-  game.frames = (n) => page.evaluate((n) => new Promise((done) => { const end = app.frames + n; const look = () => (app.frames >= end ? done() : requestAnimationFrame(look)); look(); }), n);
+  game.at = (p) => onPage(page, p);
+  game.frames = (n) => frames(page, n);
   game.until = (what, timeout = 15000) => page.waitForFunction((what) => new Function('s', `return ${what}`)(window.now()), what, { timeout });
   return game;
 }
@@ -80,9 +63,8 @@ test('Breaker 09 is played with a mouse alone', async (t) => {
 test('Breaker 09 is played with one finger, on a phone held upright', async (t) => {
   const game = await visit({ viewport: { width: 430, height: 860 } });
   t.after(game.close);
-  const cdp = await game.page.context().newCDPSession(game.page);
-  const touch = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [p] : [] });
-  await playPage(game, (p) => touch('touchStart', p), (p) => touch('touchMove', p), () => touch('touchEnd'));
+  const touch = await fingers(game.page);
+  await playPage(game, (p) => touch('touchStart', [p]), (p) => touch('touchMove', [p]), () => touch('touchEnd'));
 });
 
 /** Hands that watch the claws and go on until those are where they should be, as people do. */
@@ -176,9 +158,9 @@ test('A shift of Breaker 09 runs out, keeps the best, and the next blow starts a
   };
   await hit();
   await game.until('s.stage === "on"');
-  await page.evaluate(() => { window.haste = 5; });
+  await haste(page, 5);
   await game.until('s.stage === "over"', 40000);
-  await page.evaluate(() => { window.haste = 1; });
+  await haste(page, 1);
   const end = await game.now();
   assert.ok(end.points > 0 && end.best === end.points, `${end.points} points, best ${end.best}`);
   // The next shift's first car comes down by itself.
@@ -188,8 +170,7 @@ test('A shift of Breaker 09 runs out, keeps the best, and the next blow starts a
   await game.until('s.stage === "on" && s.clock > 50');
   assert.equal((await game.now()).best, end.best);
   await page.reload();
-  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 15);
-  const best = await page.evaluate(() => JSON.parse(JSON.parse(app.x.command(JSON.stringify({ op: 'tool', name: 'shift', args: {} }))).result).best);
-  assert.equal(best, end.best);
+  await page.waitForFunction(() => window.app?.frames > 15);
+  assert.equal(JSON.parse(await ask(page, 'shift')).best, end.best);
   assert.deepEqual(game.errors, []);
 });

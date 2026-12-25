@@ -2,6 +2,7 @@
 // supports OVR_multiview2, so that path can be tested off-headset. With BXR_GPU=software in the
 // environment everything runs on that software GPU, which is how a machine without a GPU does it.
 import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { serve } from '../../tools/serve.mjs';
 
@@ -23,8 +24,12 @@ const COARSE = everywhere ? { deviceScaleFactor: 0.25 } : {};
 /** Waits until a new page has been drawn. Chrome drops keys that arrive before that. */
 export const drawn = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 
-export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, hint = false, viewport = { width: 1280, height: 720 } } = {}) {
-  const { server, port } = await serve();
+/**
+ * Opens a page of the repository, or of another checkout at `root`. `before(page)` can add scripts that run before
+ * the page's own.
+ */
+export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, hint = false, viewport = { width: 1280, height: 720 }, root = null, before = null } = {}) {
+  const { server, port } = await (root ? (await import(pathToFileURL(`${root}/tools/serve.mjs`).href)).serve : serve)();
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport, ...COARSE });
   const errors = [];
@@ -44,6 +49,7 @@ export async function open(path, { headset = false, device = 'metaQuest3', multi
     // The menu's hint for a first visit would be in every picture.
     if (!hint) await page.addInitScript(() => { try { localStorage.setItem('bxr.menu', 'seen'); } catch { /* about:blank */ } });
   }
+  await before?.(page);
   await page.goto(`http://localhost:${port}${path}`);
   return { page, errors, close: async () => { await browser.close(); server.close(); } };
 }

@@ -329,3 +329,201 @@ test "words over a far target hang in front of the frames, and in line with it" 
     assert card.distance(eye) < 6.5 && card.distance(eye) > 5.5
     assert card.sub(eye).normalize_or_zero().dot(at.sub(eye).normalize_or_zero()) > 0.999
 }
+
+test "a bullet lands on the slope of a bank and throws up earth where it is seen" {
+    let p = player(bxr.abi.MODE_VR)
+    for (at, way) in [(v3(0.0, 1.5, -10.0), v3(0.0, 0.0, -1.0)), (v3(0.2, 1.4, -3.5), v3(0.42, -0.02, -1.0)), (v3(0.0, 1.4, -20.0), v3(-1.0, 0.0, -0.8))] {
+        let from = v3(at.x, at.y, at.z)
+        let d = way.normalize_or_zero()
+        let found = false
+        for _ in 0..30u64 {
+            if into_bank(from, d, 4.0) is .Some((t, n)) {
+                let hit = from.add(d.scale(t))
+                assert (hit.y - earth(hit.x, hit.z)).abs() < 0.03
+                // Its slope looks back at whoever shot, and up.
+                assert n.dot(d) < -0.1 && n.y > 0.3
+                found = true
+                break
+            }
+            from = from.add(d.scale(4.0))
+        }
+        assert found
+    }
+    // Between the banks the ground is flat, and nothing is in a bullet's way over it.
+    assert earth(0.0, -30.0) == GROUND && into_bank(v3(0.0, 0.1, -10.0), v3(0.0, 0.0, -1.0), 30.0) is .None
+    let r = p.g.guns[0].arm.round
+    r.spread = 0.0
+    let rng = p.g.rng
+    p.g.flight.fire(r, v3(0.0, 1.5, -40.0), v3(0.0, 0.0, -1.0), math.Vec3.ZERO, 1.0, mut rng)
+    p.run(5)
+    assert p.g.show.fire.now(.Earth) == 1
+    p.run(120)
+    assert p.g.show.fire.now(.Earth) == 0
+}
+
+test "fire and dust come from memory that is already there, and a burnt patch stays" {
+    let p = player(bxr.abi.MODE_VR)
+    let f = Flashes.new(mut p.w, 0)
+    f.step(mut p.w, v3(0.0, 1.6, 0.0), true, 0.0139)
+    assert !f.shown
+    let before = std.perf.heap_allocs()
+    for i in 0..90u32 {
+        f.burst(if i % 9 == 0 { .Barrel } else if i % 2 == 0 { .Earth } else { .Muzzle }, v3(1.0, 0.2, -1.0 - (i % 7).to_f32()), math.Vec3.Z, 1.0, i)
+        f.step(mut p.w, v3(0.0, 1.6, 0.0), true, 0.0139)
+        assert f.bursts.len() <= BURSTS && f.cards.len() <= CARDS && f.shown
+        // Far ones first.
+        for k in 1..f.bursts.len() { assert f.bursts[k - 1].at.z <= f.bursts[k].at.z }
+    }
+    assert std.perf.heap_allocs() == before
+    for _ in 0..160u64 { f.step(mut p.w, v3(0.0, 1.6, 0.0), true, 0.0139) }
+    assert f.bursts.len() == 0 && f.burnt.len() == 4 && f.cards.len() == 4
+}
+
+fn Player.deaf(mut p: Player) { for i in 0..p.events.len() { p.events[i] = 0 } }
+
+/// How many of the sounds that left with the last frame were this one.
+fn Player.heard(p: Player, id: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.events.len() / bxr.abi.EVENT_STRIDE {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if p.events[at] == bxr.abi.EVENT_SOUND && p.events[at + 1] == id { n += 1 }
+    }
+    n
+}
+
+test "each gun has a report of its own, and a burst fills the hall once" {
+    let p = player(bxr.abi.MODE_VR)
+    let ear = p.g.noise.ear
+    for k in 0..GUNS {
+        for q in 0..k { assert ear.shots[k] != ear.shots[q] }
+        p.run(12)
+        p.deaf()
+        p.w.begin()
+        let r = p.g.guns[k].arm.round
+        for _ in 0..3u64 { p.g.noise.report(mut p.w, k, r, v3(0.2, 1.4, -0.6), 1.0) }
+        let f = p.f
+        p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+        assert p.heard(ear.shots[k]) == 3
+        let tails = p.heard(ear.range) + p.heard(ear.range_big) + p.heard(ear.range_deep)
+        assert tails == 1 && p.heard(ear.hall) + p.heard(ear.hall_big) == 1
+        // Shotguns and black powder roll, rifles crack all the way to the bank.
+        assert p.heard(ear.range_deep) == (if r.deep >= 0.8 { 1u64 } else { 0u64 })
+        assert p.heard(ear.range_big) == (if r.speed > 500.0 { 1u64 } else { 0u64 })
+    }
+}
+
+test "a case rings on concrete, knocks on boards and is swallowed by cloth and earth" {
+    assert under(v3(0.0, BENCH_TOP, -0.66)) == .Cloth
+    assert under(v3(-1.2, BENCH_TOP, -0.8)) == .Boards
+    assert under(v3(0.0, 0.0, 1.0)) == .Stone
+    assert under(v3(0.0, BENCH_TOP, 1.0)) == .Stone
+    assert under(v3(0.0, GROUND, -20.0)) == .Ground
+    let p = player(bxr.abi.MODE_VR)
+    let ear = p.g.noise.ear
+    let r = p.g.guns[0].arm.round
+    let shell = p.g.guns[2].arm.round
+    assert shell.shot > 1
+    for (what, on, id) in [(r, Under.Boards, ear.brass_wood), (r, .Cloth, ear.tap), (r, .Ground, ear.tap), (shell, .Boards, ear.hull_wood), (shell, .Stone, ear.hull)] {
+        p.run(1)
+        p.deaf()
+        p.w.begin()
+        p.g.noise.fallen(mut p.w, what, v3(0.0, 1.0, -0.4), 0.5, on, false)
+        let f = p.f
+        p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+        assert p.heard(id) == 1
+    }
+    p.w.begin()
+    p.g.noise.fallen(mut p.w, r, v3(0.0, 0.0, 0.4), 0.5, .Stone, false)
+    p.g.noise.fallen(mut p.w, r, v3(0.0, 0.0, 0.4), 0.5, .Stone, true)
+    let f = p.f
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+    assert p.heard(ear.brass_1) + p.heard(ear.brass_2) + p.heard(ear.brass_3) == 1 && p.heard(ear.brass_roll) == 1
+}
+
+test "the evening goes on without a gap, and birds keep quiet after a shot" {
+    let p = player(bxr.abi.MODE_VR)
+    let ear = p.g.noise.ear
+    let r = p.g.guns[0].arm.round
+    let last: f32 = -1.0
+    let birds: u64 = 0
+    for i in 0..72 * 60u64 {
+        p.w.begin()
+        p.g.noise.step(mut p.w, v3(0.0, 1.6, 0.0), DT)
+        // Somebody shoots now and then in the first half minute.
+        if i < 72 * 30 && i % 300 == 0 { p.g.noise.report(mut p.w, 0, r, v3(0.0, 1.4, -0.5), 1.0) }
+        p.deaf()
+        let f = p.f
+        p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+        let now = i.to_f32() * DT
+        if p.heard(ear.evening) > 0 {
+            assert last < 0.0 || (now - last > 10.0 && now - last < 12.5)
+            last = now
+        }
+        if p.heard(ear.bird) > 0 { birds += 1; assert now > 30.0 }
+    }
+    assert last > 45.0 && birds >= 1
+}
+
+test "what lies on the bench shades it away from the sun, cut off at its edge, and is written only when it moves" {
+    let p = player(bxr.abi.MODE_VR)
+    let s = Sunshade.new(mut p.w, p.g.look)
+    // A rod half a metre up over the middle: its shade lies down the sun's way.
+    s.rod(BENCH.add(v3(-0.1, 0.2, 0.0)), BENCH.add(v3(0.1, 0.2, 0.0)), 0.02)
+    assert s.counts.len() == 1 && s.counts[0] >= 4
+    let mid = v3(0.0, 0.0, 0.0)
+    for q in s.spots { mid = mid.add(v3(q.x, 0.0, q.z).scale(1.0 / s.spots.len().to_f32())) }
+    assert (mid.x - ALONG_X * 0.2).abs() < 0.02 && (mid.z - ALONG_Z * 0.2).abs() < 0.02
+    // Longer than the bench: nothing hangs over the side.
+    s.rod(BENCH.add(v3(-4.0, 0.0, 0.0)), BENCH.add(v3(4.0, 0.0, 0.0)), 0.02)
+    for q in s.spots { assert q.x.abs() < BENCH_HALF.x + 0.0001 && q.z.abs() < BENCH_HALF.y + 0.0001 }
+    // Nowhere near it.
+    let n = s.counts.len()
+    s.rod(v3(0.0, 0.2, 3.0), v3(0.0, 0.2, 3.2), 0.02)
+    s.rod(v3(0.0, 1.0, -30.0), v3(0.2, 1.0, -30.0), 0.02)
+    assert s.counts.len() == n
+    s.done(mut p.w)
+
+    let gun: view [f32] = p.g.guns[0].arm.shade.view_of()
+    assert gun.len >= 8 && gun.len % 8 == 0
+    let lay = p.g.guns[0].pose
+    let written: u32 = 0
+    let allocs: u64 = 0
+    for i in 0..40u64 {
+        // It is moved in the first half, and left alone after.
+        let at = bxr.input.Pose { pos: BENCH.add(v3(std.num.min(i, 20).to_f32() * 0.01, 0.03, 0.0)), rot: lay.rot }
+        if i == 25 { written = p.w.stream_rev; allocs = std.perf.heap_allocs() }
+        s.gun(at, math.Vec3.ZERO, gun)
+        assert s.counts.len() > 0
+        s.hall()
+        s.done(mut p.w)
+        if i == 5 { written = p.w.stream_rev }
+        if i == 6 { assert p.w.stream_rev != written }
+    }
+    assert p.w.stream_rev == written && std.perf.heap_allocs() == allocs
+}
+
+test "the pump is felt sliding, harder the further it goes, and not while it is still" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 2)
+    p.go(0, still(p.g.guns[2].pose.point(p.g.guns[2].hold_of(WORK))), 24)
+    p.f.hands[0].squeeze = 1.0
+    p.run(4)
+    p.shoot(1)
+    let from = p.f.hands[0].grip.pos
+    let felt: Vec<f32> = []
+    for i in 0..70u64 {
+        p.deaf()
+        p.f.hands[0].grip = still(from.add(v3(0.0, 0.0, std.num.min(i, 40).to_f32() * 0.003)))
+        p.f.hands[0].aim = p.f.hands[0].grip
+        p.frame()
+        for e in 0..p.events.len() / bxr.abi.EVENT_STRIDE {
+            let at = e * bxr.abi.EVENT_STRIDE
+            if p.events[at] != bxr.abi.EVENT_HAPTIC || p.events[at + 1] != 0 || std.f32.from_bits(p.events[at + 3]) != 6.0 { continue }
+            assert i < 60
+            felt.push(std.f32.from_bits(p.events[at + 2]))
+        }
+    }
+    assert felt.len() >= 6 && felt.len() <= 10
+    for i in 1..felt.len() { assert felt[i] > felt[i - 1] }
+    assert felt[0] < 0.14 && felt[felt.len() - 1] > 0.2 && felt[felt.len() - 1] < 0.3
+}

@@ -1,26 +1,10 @@
 // Makes the sounds the engine doesn't have (wet cuts, bone, a well, a heart) and writes them into
 // sounds.blood as data URLs, so the module needs no files beside it: node demos/viscera/sounds.mjs
-import { writeFileSync } from 'node:fs';
-import { finish, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
-import { thin } from '../../tools/thin.mjs';
+import { modes, noise, thump } from '../../host/audio/dsp.js';
+import { bakeText, voice } from '../../tools/sounds.mjs';
 
 // A module hands the host at most 4 KB of text at a time, so each sound is 8-bit and keeps only the
 // samples a second it needs. Sharp attacks come from the engine's own sounds, played with these.
-const LIMIT = 4096;
-
-/** A voice whose pitch follows `hz(t)`, with overtones, for `length` seconds. */
-function voice(out, { at = 0, length, hz, gain, overtones, rough = 0 }) {
-  let phase = 0;
-  for (let i = 0; i < length * RATE; i++) {
-    const t = i / RATE;
-    phase += (2 * Math.PI * hz(t)) / RATE;
-    const shape = Math.min(t / 0.018, 1) * Math.sin(Math.PI * Math.min(t / length, 1)) ** 0.7;
-    const buzz = 1 - rough * (0.5 + 0.5 * Math.sin(2 * Math.PI * 83 * t));
-    let v = 0;
-    overtones.forEach((level, k) => { v += level * Math.sin(phase * (k + 1)); });
-    out[Math.round(at * RATE) + i] += v * shape * buzz * gain;
-  }
-}
 
 /** Something soft and full of liquid gives way: a slap, a low squelch, and small bubbles that close. */
 function squish(out, random, { slap, squelch, bubbles, length }) {
@@ -133,23 +117,4 @@ const SOUNDS = {
   },
 };
 
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length, 40);
-  x.forEach((v, i) => b.writeUInt8(Math.max(0, Math.min(255, Math.round(128 + v * 127))), 44 + i));
-  return b;
-}
-
-let text = '/// Written by sounds.mjs.\nnamespace viscera\n';
-for (const [name, { says, rate, length, level, make }] of Object.entries(SOUNDS)) {
-  const out = seconds(length);
-  make(out, seeded(name.length * 7919 + name.charCodeAt(0)));
-  const url = `data:audio/wav;base64,${wav(thin(finish(out, level), RATE / rate), rate).toString('base64')}`;
-  if (url.length > LIMIT) throw new Error(`${name} is ${url.length} bytes of text, over ${LIMIT}`);
-  text += `\n/// ${says}\nconst ${name}: str = "${url}"\n`;
-  console.log(name, url.length);
-}
-writeFileSync(new URL('./sounds.blood', import.meta.url), text);
+bakeText(import.meta.url, 'viscera', SOUNDS);
