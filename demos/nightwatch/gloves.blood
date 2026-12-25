@@ -10,6 +10,8 @@ pub struct Gloves {
     priv curl: [bxr.interact.Curl; 2] = [bxr.interact.Curl {}; 2]
     /// The fingers that the glove was last put on.
     priv worn: [bxr.interact.Curl; 2] = [bxr.interact.Curl { index: -1.0 }; 2]
+    /// And how the wrist was bent then.
+    priv bent: [math.Quat; 2] = [math.Quat.IDENTITY; 2]
     /// Which way each forearm runs, from the wrist.
     priv arm: [math.Vec3; 2] = [math.Vec3.Z; 2]
     /// How far the string hand is on the string, 0 to 1.
@@ -77,33 +79,9 @@ pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, t: bxr.input.Tracker, f: bxr
         }
         if !show { continue }
         let side = bxr.input.side(i)
-        let wrist = bxr.input.Pose.IDENTITY
-        let size: f32 = 1.0
-        if bare {
-            // In the hand's own space, so that a rounding far from the middle can't shake the fingers.
-            let at = bxr.input.Pose { pos: f.joint_pos(i, 0), rot: math.Quat.IDENTITY }
-            let b = bxr.interact.tracked(f, i)
-            for j in 0..25u64 { b.at[j].pos = b.at[j].pos.sub(at.pos) }
-            if i == 0 { g.skins.0.wear(mut w, b, at, COVER); size = g.skins.0.size } else { g.skins.1.wear(mut w, b, at, COVER); size = g.skins.1.size }
-            wrist = f.joint(i, 0)
-            g.worn[i].index = -1.0
-        } else {
-            let has_bow = i == bow.hand && bow.hold != .Page || bow.hold == .One
-            let palm = g.hand_at(s, bow, i, side, has_bow)
-            let to = if has_bow { ROUND } else { fingers(s, points) }
-            if !has_bow { to = mix(to, HOOK, g.hooked) }
-            g.curl[i] = mix(g.curl[i], to, 1.0 - std.f32.exp(-30.0 * std.f32.min(f.dt, 0.1)))
-            let skin = if i == 0 { g.skins.0.entity } else { g.skins.1.entity }
-            // A hand that is only carried about needs no new skin.
-            if apart(g.curl[i], g.worn[i]) > 0.004 {
-                g.worn[i] = g.curl[i]
-                let b = bxr.interact.made_up(bxr.input.Pose.IDENTITY, side, g.curl[i])
-                if i == 0 { g.skins.0.wear(mut w, b, palm, COVER) } else { g.skins.1.wear(mut w, b, palm, COVER) }
-            }
-            w.set_pos(skin, palm.pos)
-            w.set_rot(skin, palm.rot)
-            wrist = palm.compose(bxr.input.Pose { pos: math.Vec3.new(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY })
-        }
+        let has_bow = i == bow.hand && two || bow.hold == .One
+        let palm = if bare { bxr.input.Pose { pos: f.joint_pos(i, 0), rot: math.Quat.IDENTITY } } else { g.hand_at(s, bow, side, has_bow) }
+        let wrist = if bare { f.joint(i, 0) } else { palm.compose(bxr.input.Pose { pos: math.Vec3.new(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY }) }
         // The arm comes from a shoulder. Whoever draws lifts that elbow.
         let turn = turn_y(bxr.input.heading(f.head))
         let shoulder = f.head.pos.add(turn.mul_vec3(math.Vec3.new(side * 0.18, -0.24, 0.05)))
@@ -112,21 +90,44 @@ pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, t: bxr.input.Tracker, f: bxr
         let own = wrist.rot.mul_vec3(math.Vec3.Z)
         let way = elbow(shoulder, wrist.pos, out).sub(wrist.pos).normalize_or_zero()
         // No wrist bends further than this.
-        let least: f32 = 0.86
+        let least: f32 = 0.66
         let is = way.dot(own)
-        if is < least {
-            let across = way.sub(own.scale(is)).normalize_or_zero()
-            way = own.scale(least).add(across.scale(std.f32.sqrt(1.0 - least * least)))
-        }
+        if is < least { way = own.scale(least).add(way.sub(own.scale(is)).normalize_or_zero().scale(std.f32.sqrt(1.0 - least * least))) }
         g.arm[i] = bxr.anim.damp_vec3(g.arm[i], way, 24.0, f.dt)
-        w.set_pos(g.sleeves[i], wrist.point(math.Vec3.new(0.0, 0.0, 0.004 * size)))
-        w.set_rot(g.sleeves[i], bxr.anim.look_rotation(g.arm[i].neg(), wrist.rot.mul_vec3(math.Vec3.Y)))
+        let arm = bxr.anim.look_rotation(g.arm[i].neg(), wrist.rot.mul_vec3(math.Vec3.Y))
+        // The end of the skin goes with the arm, so that it bends at the wrist inside the guard.
+        let bend = palm.rot.conjugate().mul(arm)
+        let size: f32 = 1.0
+        if bare {
+            // In the hand's own space, so that a rounding far from the middle can't shake the fingers.
+            let b = bxr.interact.tracked(f, i)
+            for j in 0..25u64 { b.at[j].pos = b.at[j].pos.sub(palm.pos) }
+            b.at[0].rot = bend
+            if i == 0 { g.skins.0.wear(mut w, b, palm, COVER); size = g.skins.0.size } else { g.skins.1.wear(mut w, b, palm, COVER); size = g.skins.1.size }
+            g.worn[i].index = -1.0
+        } else {
+            let to = if has_bow { ROUND } else { mix(fingers(s, points), HOOK, g.hooked) }
+            g.curl[i] = mix(g.curl[i], to, 1.0 - std.f32.exp(-30.0 * std.f32.min(f.dt, 0.1)))
+            let skin = if i == 0 { g.skins.0.entity } else { g.skins.1.entity }
+            // A hand that is only carried about needs no new skin.
+            if apart(g.curl[i], g.worn[i]) > 0.004 || g.bent[i].dot(bend).abs() < 0.99995 {
+                g.worn[i] = g.curl[i]
+                g.bent[i] = bend
+                let b = bxr.interact.made_up(bxr.input.Pose.IDENTITY, side, g.curl[i])
+                b.at[0].rot = bend
+                if i == 0 { g.skins.0.wear(mut w, b, palm, COVER) } else { g.skins.1.wear(mut w, b, palm, COVER) }
+            }
+            w.set_pos(skin, palm.pos)
+            w.set_rot(skin, palm.rot)
+        }
+        w.set_pos(g.sleeves[i], wrist.point(math.Vec3.new(0.0, 0.0, 0.008 * size)))
+        w.set_rot(g.sleeves[i], arm)
         w.set_scale(g.sleeves[i], math.Vec3.splat(size))
     }
 }
 
 /// The palm of a hand that holds a controller.
-priv fn Gloves.hand_at(g: Gloves, s: bxr.input.HandState, bow: Bow, i: u64, side: f32, has_bow: bool) -> bxr.input.Pose {
+priv fn Gloves.hand_at(g: Gloves, s: bxr.input.HandState, bow: Bow, side: f32, has_bow: bool) -> bxr.input.Pose {
     if has_bow {
         let rot = bow.rot.mul(upright(side))
         return bxr.input.Pose { pos: bow.base().sub(rot.mul_vec3(IN_FIST)), rot }
