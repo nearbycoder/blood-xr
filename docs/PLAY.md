@@ -48,7 +48,7 @@ Pools with a size you choose, one draw call each. A pool that is full takes back
 
 | | For | Costs |
 |---|---|---|
-| `Sparks` | Bright lines that fall: metal, embers, tracers | Almost nothing, they are thin |
+| `Sparks` | Bright lines that fall: metal, embers, tracers. Set `wide` for those that fly some metres away | Almost nothing, they are thin |
 | `Chips` | Solid bits that bounce and lie: stone, wood, brass, or a mesh of your own with `Chips.of` | Their triangles |
 | `Glows` | Soft light and smoke that turn to the eye | Whatever they cover, for both eyes. Keep them few and small near the face |
 
