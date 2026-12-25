@@ -14,6 +14,8 @@ node tools/new.mjs my-game             # a new experience in demos/, from a temp
 node tools/dev.mjs my-game             # open it, and update it as files are saved
 node tools/build.mjs hello             # demos/hello -> dist/hello.wasm (needs clang and wasm-ld)
 node tools/build.mjs hello --publish   # as visitors get it: small, without live editing
+node tools/measure.mjs crusher         # draws, triangles, GPU time; --against DIR, --parts, --cost
+node tools/loudness.mjs graveshift     # how loud each sound is where the player stands
 npm test                               # JavaScript unit tests
 npm run e2e                            # Chrome with an emulated headset
 node tools/serve.mjs                   # http://localhost:8080
@@ -54,13 +56,33 @@ prints a package's signatures.
 - `std.f32.max` and `min` branch for NaN. In a hot loop write `if a > b { a } else { b }`.
 - `sort_unstable` on `u64` adds about 30 KB of wasm, and `str.split` 13 KB.
 - What is called in many places is copied into each of them. `@inline(never)` on such a function, and a table in
-  place of thirty calls, took 110 KB off the atrium. Look for the largest with `node tools/live/publish.mjs <id> --symbols`.
+  place of thirty calls, took 110 KB off the atrium. Look for the largest with
+  `node tools/live/publish.mjs <id> --symbols`.
 - A package that doesn't compile can fail the build of others in the workspace. `--publish` builds apart.
 - `World.song` plays a file and `Frame.beat` follows it. `tools/songs/chart.mjs` finds the beat of one.
 - `Vec.pop` and `swap_remove` can fail; `truncate` can't.
 - You can't write through a call's result: `let p = w.positions(b)`, then `p[i] = v`.
 - `///` inside a function body is a syntax error. Use `//`.
 - There is no `panic`. Diverge with `assert false`.
+- What games share is in `bxr.play` and `bxr.ui.Pops`: `docs/PLAY.md`. Look there before writing a pause, a hit,
+  sparks or a menu. A game's tests use `bxr.stage` and `tests/e2e/play-kit.mjs`: `docs/TOOLS.md`.
+- Still things in many materials: `World.join`. It halves draws, but a pixel costs a little more, so join many, not
+  two. With `true` it drops patterns and varnish, which is for far shapes only.
+- `World.set_far` swaps in a plainer shape by distance. Make it with `Mesh.coarse`, and look at the moment it changes.
+- A soft light is `bxr.halo` on `bxr.geo.soft_disc(0.5)`. `MATF_BLEND` alone writes depth and hides what is drawn
+  behind it later: use `Material.see_through()`.
+- Many alike in one draw: `bxr.play.Pool` with a `Stamp` for each. `w.put` sets one of a batch; use the slices for
+  hundreds.
+- A sound's last argument is how many metres it carries at full strength. Without it, 20 m away is near silent.
+- Hidden things, their children and things of zero size cost almost nothing, and nothing needs a rehearsal: make
+  pools in `setup` with `w.spawn_hidden`, and give a `Text` its `room`.
+- `f.device == bxr.abi.DEVICE_PHONE` says a finger was used, so hints can speak of tapping.
+- Don't call `tool` from code that visitors reach: it puts 84 to 121 KB of agent tools in the download.
+- Compare sizes after every change with `publish.mjs <id> --against old.wasm`. A function that gets smaller may start
+  being copied, a small one with `sin_cos` in it can add 20 KB, and a loop over a constant count is unrolled. Put
+  `@inline(never)` on that function, not on its callers.
+- A helper that returns `Option<A>` of a generic type out of a borrowed struct counts as borrowing it. Return an index.
+- Text is put together with `"${x}"`; `{x}` stays as it is, without an error. `dbg` prints nothing with `--release`.
 - Material colours are linear light before tone mapping, so 1.0 shows as mid-grey. Use
   `bxr.ui.light(hex, exposure)` for an exact screen colour.
 - `World.finish` is what empties the event queue, so a test loop without it grows.
