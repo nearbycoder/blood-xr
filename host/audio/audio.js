@@ -1,6 +1,7 @@
 // Sound for an experience: built-in and loaded sounds at places in the world, heard from the head.
 import * as abi from '../abi.js';
 import { RATE } from './dsp.js';
+import { Ear } from './ear.js';
 import { LIMITER_DELAY, Mixer, toBuffer } from './mixer.js';
 import { renderSounds } from './render.js';
 import { SOUNDS, VARIATIONS, synthesize } from './sounds.js';
@@ -14,8 +15,7 @@ class AudioEngine {
   #last = new Map();
   #loads = new Map();
   #volume = 1;
-  #offset = NaN;
-  #tickAt = 0;
+  #ear = new Ear();
 
   /** Extra output delay in seconds, for headphones that don't report theirs. A page can calibrate it. */
   latencyOffset = 0;
@@ -93,25 +93,16 @@ class AudioEngine {
     return this.#ctx?.currentTime ?? 0;
   }
 
-  /**
-   * The same clock at the listener's ear: what is being heard now. The browser's own clock moves in
-   * steps of up to 20 ms, so this one runs on the page's timer and leans towards it.
-   */
+  /** The same clock at the listener's ear: what is being heard now. It moves evenly, see ear.js. */
   heard() {
     const ctx = this.#ctx;
     if (!ctx) return 0;
     const latency = (ctx.outputLatency || ctx.baseLatency || 0) + LIMITER_DELAY + this.latencyOffset;
     if (ctx.state !== 'running') {
-      this.#offset = NaN;
+      this.#ear.forget();
       return ctx.currentTime - latency;
     }
-    const tick = performance.now() / 1000;
-    const offset = ctx.currentTime - tick;
-    const error = offset - this.#offset;
-    if (Math.abs(error) < 0.08) this.#offset += error * (1 - Math.exp((this.#tickAt - tick) / 0.5));
-    else this.#offset = offset;
-    this.#tickAt = tick;
-    return tick + this.#offset - latency;
+    return this.#ear.heard(ctx.currentTime, latency, performance.now() / 1000);
   }
 
   /** Where music connects: past the voices, before the limiter. Null before `resume`. */
