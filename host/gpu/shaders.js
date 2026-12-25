@@ -480,7 +480,7 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
     } else if (SHADE == BEAM) {
       c *= real(beam(in.uv, in.world, in.param, away));
     } else if (SHADE == THIN) {
-      c = real3(thin(in.color.rgb, in.local, in.world, in.param, nf, vf));
+      c = real3(thin(in.color.rgb, in.uv, in.local, in.world, in.param, nf, vf));
     } else if (SHADE == INLAY) {
       let metal = inlay(in.color.rgb, in.uv, in.world, nf, vf);
       c = real3(metal.rgb);

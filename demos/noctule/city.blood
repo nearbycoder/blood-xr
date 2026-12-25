@@ -4,8 +4,12 @@ namespace noctule
 
 /// Metres from the eye within which a house has its sills, dormers and turrets.
 const CLOSE: f32 = 80.0
-/// Houses looked at again each frame, so that all of them are every quarter of a second or so.
-const LOOKED: u64 = 48
+/// Houses looked at again each frame, so that all of them are within a second.
+const LOOKED: u64 = 28
+/// Metres within which the posts of street lamps are drawn.
+const POST_SEEN: f32 = 90.0
+/// Half as wide as what the picture of the town shows, in metres.
+pub const MAP: f32 = 340.0
 
 pub struct City {
     houses: Vec<bxr.Entity>
@@ -16,7 +20,17 @@ pub struct City {
     next: u64
     hands: Vec<bxr.Entity>
     train: Vec<bxr.Entity>
-    steam: bxr.Entity
+    /// Every fir, the two ways one can look, and the posts of the street lamps.
+    firs: Vec<bxr.Entity>
+    fir: [bxr.MeshId; 2]
+    trees: bxr.MaterialId
+    posts: Vec<bxr.Entity>
+    /// Their flames, and those over the stalls.
+    lamps: Vec<bxr.Entity>
+    flames: [bxr.MeshId; 2]
+    flame: bxr.MaterialId
+    turn: u64
+    pub folk: Folk
     /// Metres along the viaduct.
     pub rolled: f32
 }
@@ -25,22 +39,31 @@ pub struct City {
 const CASTLE: u64 = 10
 const WINDOWS: math.Vec3 = math.Vec3 { x: 2.3, y: 1.12, z: 0.34 }
 
-priv fn town_look(walls: math.Vec3, roofs: math.Vec3) -> bxr.Material {
+fn town_look(plan: u32, walls: math.Vec3, roofs: math.Vec3) -> bxr.Material {
     bxr.Material {
-        shade: bxr.abi.SHADE_TOWN, color: walls, params: math.Vec4.new(roofs.x, roofs.y, roofs.z, 0.011)
+        shade: bxr.abi.SHADE_TOWN, texture: plan, color: walls, params: math.Vec4.new(roofs.x, roofs.y, roofs.z, 0.0092)
         emissive: WINDOWS, roughness: 13.0, metallic: 5.5
     }
 }
 
 pub fn City.new(mut w: bxr.World, p: Plan) -> City {
-    let house = w.material(town_look(v3(0.155, 0.135, 0.125), v3(0.050, 0.064, 0.098)))
-    let stone = w.material(town_look(v3(0.165, 0.160, 0.168), v3(0.042, 0.058, 0.086)))
-    let ground = w.material(town_look(v3(0.105, 0.092, 0.086), v3(0.018, 0.026, 0.030)))
-    let water = w.material(town_look(v3(0.010, 0.022, 0.034), math.Vec3.ZERO))
-    let trees = w.material(town_look(v3(0.016, 0.030, 0.028), v3(0.016, 0.030, 0.028)))
-    for e in [w.spawn(w.mesh(p.land.mesh()), ground, math.Vec3.ZERO), w.spawn(w.mesh(water_mesh()), water, math.Vec3.ZERO)] { w.set_pickable(e, false) }
+    // Where lamplight, moonlight and paving are, seen from above: bake.mjs paints it.
+    let plan = w.load_texture("../../demos/noctule/town.webp")
+    w.env.rooms[0] = bxr.Room { center: math.Vec3.ZERO, half: v3(MAP, 1.0, MAP) }
+    let house = w.material(town_look(plan, v3(0.155, 0.135, 0.125), v3(0.050, 0.064, 0.098)))
+    let stone = w.material(town_look(plan, v3(0.165, 0.160, 0.168), v3(0.042, 0.058, 0.086)))
+    let ground = w.material(town_look(plan, v3(0.105, 0.092, 0.086), v3(0.018, 0.026, 0.030)))
+    let water = w.material(town_look(plan, v3(0.010, 0.022, 0.034), math.Vec3.ZERO))
+    let trees = w.material(town_look(plan, v3(0.016, 0.030, 0.028), v3(0.016, 0.030, 0.028)))
+    let heights = w.material(town_look(plan, v3(0.105, 0.092, 0.086), v3(0.016, 0.028, 0.030)))
+    let wide: Vec<bxr.Entity> = [
+        w.spawn(w.mesh(p.land.mesh(false)), ground, math.Vec3.ZERO), w.spawn(w.mesh(p.land.mesh(true)), heights, math.Vec3.ZERO)
+        w.spawn(w.mesh(water_mesh()), water, math.Vec3.ZERO)
+    ]
+    for i in 0..6u64 { wide.push(w.spawn(w.mesh(alps_mesh(p.land, i, 6)), heights, math.Vec3.ZERO)) }
+    for e in wide { w.set_pickable(e, false) }
     // Nobody lights a ruin.
-    let ruin = w.material(bxr.Material { metallic: 0.0, ..town_look(v3(0.13, 0.135, 0.15), v3(0.04, 0.05, 0.07)) })
+    let ruin = w.material(bxr.Material { metallic: 0.0, ..town_look(plan, v3(0.13, 0.135, 0.15), v3(0.04, 0.05, 0.07)) })
     for i in 0..p.works.len() {
         let x = p.works[i]
         let e = w.spawn(w.mesh(x.mesh.clone()), if i == CASTLE { ruin } else { stone }, x.at)
@@ -67,31 +90,45 @@ pub fn City.new(mut w: bxr.World, p: Plan) -> City {
     }
     let arch = w.mesh(viaduct_mesh())
     for a in p.arches { w.set_pickable(w.spawn(arch, stone, a), false) }
-    let fir = w.mesh(fir_mesh())
-    let firs = w.spawn_batch(fir, trees, p.firs.len())
-    let at = w.positions(firs)
-    for i in 0..p.firs.len() { at[i] = v3(p.firs[i].x, p.firs[i].y, p.firs[i].z) }
-    let turned = w.rotations(firs)
-    for i in 0..p.firs.len() { turned[i] = math.Quat.from_rotation_y(i.to_f32()) }
-    let size = w.scales(firs)
-    for i in 0..p.firs.len() { size[i] = v3(1.0, 1.0 + 0.12 * std.f32.sin(i.to_f32() * 2.4), 1.0).scale(p.firs[i].w) }
-    let tint = w.colors(firs)
-    for i in 0..p.firs.len() { tint[i] = bxr.rgba(0.6 + 0.4 * std.f32.fract(i.to_f32() * 0.37), 0.75, 0.8, 1.0) }
+    let fir = [w.mesh(fir_mesh(true)), w.mesh(fir_mesh(false))]
+    let firs: Vec<bxr.Entity> = []
+    for i in 0..p.firs.len() {
+        let t = p.firs[i]
+        let k = i.to_f32()
+        let e = w.spawn(fir[0], trees, v3(t.x, t.y, t.z))
+        w.set_rot(e, math.Quat.from_rotation_y(k))
+        w.set_scale(e, v3(1.0, 1.0 + 0.12 * std.f32.sin(k * 2.4), 1.0).scale(t.w))
+        w.set_color(e, bxr.rgba(0.6 + 0.4 * std.f32.fract(k * 0.37), 0.75, 0.8, 1.0))
+        w.set_pickable(e, false)
+        firs.push(e)
+    }
     // A flame in every street lamp, small enough to be a point from above.
     let flame = w.material(bxr.Material {
         shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
         emissive: v3(7.5, 3.1, 0.75), params: math.Vec4.new(0.0, 1.0, 4.5, 0.0)
     })
-    let lamps = w.spawn_batch(w.mesh(bxr.geo.icosphere(1.0, 1)), flame, p.lamps.len())
-    let lit = w.positions(lamps)
-    for i in 0..p.lamps.len() { lit[i] = p.lamps[i] }
-    let wide = w.scales(lamps)
-    for i in 0..p.lamps.len() { wide[i] = math.Vec3.splat(0.46) }
+    // From far off a flame is so small that nobody can count its sides.
+    let ball = w.mesh(bxr.geo.sphere(1.0, 9, 6))
+    let spark = w.mesh(bxr.geo.sphere(1.0, 5, 3))
+    let (street, all) = (p.lamps.len(), p.lamps.len() + p.glows.len())
+    let lamps: Vec<bxr.Entity> = []
+    for i in 0..all {
+        let e = w.spawn(spark, flame, if i < street { p.lamps[i] } else { p.glows[i - street] })
+        w.set_scale(e, math.Vec3.splat(if i < street { 0.46 } else { 0.30 }))
+        w.set_pickable(e, false)
+        lamps.push(e)
+    }
+    let folk = Folk.new(mut w, p, plan, flame, ball)
     // And what it hangs in, for those who fly low.
     let iron = w.material(bxr.Material { color: v3(0.020, 0.019, 0.022), roughness: 0.6, metallic: 0.4 })
-    let posts = w.spawn_batch(w.mesh(lamp_post()), iron, p.lamps.len())
-    let stood = w.positions(posts)
-    for i in 0..p.lamps.len() { stood[i] = p.lamps[i] }
+    let pole = w.mesh(lamp_post())
+    let posts: Vec<bxr.Entity> = []
+    for at in p.lamps {
+        let e = w.spawn(pole, iron, at)
+        w.set_pickable(e, false)
+        w.set_shown(e, false)
+        posts.push(e)
+    }
     // The clocks.
     let dial = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: v3(2.2, 1.35, 0.55), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
     let ink = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: v3(0.010, 0.006, 0.005) })
@@ -114,29 +151,6 @@ pub fn City.new(mut w: bxr.World, p: Plan) -> City {
             hands.push(h)
         }
     }
-    // Smoke is moonlight in the air: one ribbon a chimney, that turns to whoever looks.
-    let ribbon = w.mesh(ribbon_mesh())
-    let haze = w.material(bxr.Material {
-        shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
-        color: v3(0.040, 0.050, 0.078), params: math.Vec4.new(0.22, 0.85, 1.0, 2.5)
-    })
-    let stacks: [math.Vec3] = p.stacks
-    let smoke = w.spawn_batch(ribbon, haze, stacks.len())
-    let rise = w.positions(smoke)
-    for i in 0..stacks.len() { rise[i] = stacks[i] }
-    let bent = w.rotations(smoke)
-    for i in 0..stacks.len() { bent[i] = math.Quat.from_rotation_arc(math.Vec3.Y, v3(DRIFT.x, 1.0, DRIFT.z + 0.1 * std.f32.sin(i.to_f32())).normalize_or_zero()) }
-    let grown = w.scales(smoke)
-    for i in 0..stacks.len() { grown[i] = v3(0.7, 15.0 + 8.0 * std.f32.fract(i.to_f32() * 0.61), 5.0) }
-    let seeds = w.params(smoke)
-    for i in 0..stacks.len() { seeds[i] = i.to_f32() * 0.7 }
-    let steam = w.spawn(ribbon, w.material(bxr.Material {
-        shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
-        color: v3(0.16, 0.18, 0.25), params: math.Vec4.new(0.02, 0.9, 0.9, 2.0)
-    }), v3(0.0, -50.0, 0.0))
-    w.set_pickable(steam, false)
-    w.set_scale(steam, v3(0.9, 58.0, 9.0))
-    w.set_rot(steam, math.Quat.from_rotation_arc(math.Vec3.Y, v3(-1.0, 0.13, -0.10).normalize_or_zero()))
     let (engine, car) = (w.mesh(engine_mesh()), w.mesh(car_mesh()))
     let train: Vec<bxr.Entity> = []
     for i in 0..7u64 {
@@ -147,22 +161,7 @@ pub fn City.new(mut w: bxr.World, p: Plan) -> City {
         train.push(e)
     }
     let close: Vec<bool> = Vec.filled(houses.len(), false)
-    City { houses, near, plain, close, house, next: 0, hands, train, steam, rolled: -260.0 }
-}
-
-/// A flat metre that `SHADE_BEAM` turns to the eye.
-priv fn ribbon_mesh() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    for i in 0..=6u64 {
-        let y = i.to_f32() / 6.0
-        for x in [0.0f32, 1.0] { let _ = m.vertex(v3(x - 0.5, y, 0.0), math.Vec3.Z, x, y) }
-        if i > 0 {
-            let k = (i * 2).to_u32()
-            m.triangle(k - 2, k - 1, k + 1)
-            m.triangle(k - 2, k + 1, k)
-        }
-    }
-    m
+    City { houses, near, plain, close, house, next: 0, firs, fir, trees, posts, lamps, flames: [spark, ball], flame, turn: 0, hands, train, folk, rolled: -260.0 }
 }
 
 /// Twelve strokes and a rim.
@@ -230,6 +229,23 @@ pub fn City.step(mut c: City, mut w: bxr.World, p: Plan, eye: math.Vec3, time: f
         c.close[i] = close
         w.set_look(c.houses[i], if close { c.near[p.houses[i].style] } else { c.plain[p.houses[i].style] }, c.house)
     }
+    for _ in 0..LOOKED {
+        c.turn += 1
+        let i = c.turn % c.firs.len()
+        let d = v3(p.firs[i].x, p.firs[i].y, p.firs[i].z).sub(eye)
+        let look = c.fir[if d.dot(d) < line * line { 1 } else { 0 }]
+        if w.mesh_of(c.firs[i]) != look { w.set_look(c.firs[i], look, c.trees) }
+    }
+    // There are far fewer lamps.
+    for i in 0..LOOKED / 3 {
+        // From farther off a post is thinner than a dot.
+        let k = (c.turn / LOOKED * (LOOKED / 3) + i) % c.lamps.len()
+        let q = w.pos(c.lamps[k]).sub(eye)
+        let seen = q.dot(q) < POST_SEEN * POST_SEEN
+        let form = c.flames[if seen { 1 } else { 0 }]
+        if w.mesh_of(c.lamps[k]) != form { w.set_look(c.lamps[k], form, c.flame) }
+        if k < c.posts.len() && w.shown(c.posts[k]) != seen { w.set_shown(c.posts[k], seen) }
+    }
     // Nearly midnight, whenever that is.
     let minute = 0.88 + time / 3600.0
     for i in 0..p.clocks.len() {
@@ -253,8 +269,4 @@ priv fn City.roll(mut c: City, mut w: bxr.World, dt: f32) {
         if w.shown(c.train[i]) != out { w.set_shown(c.train[i], out) }
         w.set_pos(c.train[i], v3(x, VIADUCT_DECK, VIADUCT_Z))
     }
-    let from = c.funnel()
-    let out = from.x.abs() < 345.0
-    if w.shown(c.steam) != out { w.set_shown(c.steam, out) }
-    w.set_pos(c.steam, from)
 }
