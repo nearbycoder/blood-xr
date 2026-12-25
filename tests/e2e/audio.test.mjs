@@ -296,7 +296,7 @@ test('music: the heard clock is smooth, latency-compensated and in step', async 
   let worst = 0;
   for (let i = 1; i < rows.length; i++) {
     const beats = rows[i][1] - rows[i - 1][1];
-    assert.ok(beats > 0, 'never goes back');
+    assert.ok(beats > 0, `never goes back: ${JSON.stringify(rows.slice(Math.max(0, i - 3), i + 3).map((r) => r.map((n) => +n.toFixed(4))))} at ${i}`);
     worst = Math.max(worst, Math.abs(beats / 2 - (rows[i][0] - rows[i - 1][0])));
   }
   const lag = rows.slice(50).reduce((sum, r) => sum + r[2] - r[3], 0) / (rows.length - 50);

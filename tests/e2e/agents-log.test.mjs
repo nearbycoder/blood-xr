@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
+import { wait } from './browser.mjs';
 import { visit } from './agents-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -16,7 +17,7 @@ const parts = (page) => {
   };
 };
 
-test('what an agent did is on the page step by step, and opens', { timeout: 90_000 }, async (t) => {
+test('what an agent did is on the page step by step, and opens', { timeout: wait(90_000) }, async (t) => {
   const { page, say, errors, asked } = await visit(t, ['--agent', 'codex']);
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');
   const c = parts(page);
@@ -62,7 +63,7 @@ test('what an agent did is on the page step by step, and opens', { timeout: 90_0
   assert.deepEqual(errors, []);
 });
 
-test('it stays where it was scrolled to, and all of it is there after a reload and on another page', { timeout: 90_000 }, async (t) => {
+test('it stays where it was scrolled to, and all of it is there after a reload and on another page', { timeout: wait(90_000) }, async (t) => {
   const { page, say, address, errors } = await visit(t, ['--agent', 'codex']);
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');
   const c = parts(page);

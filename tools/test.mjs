@@ -3,6 +3,9 @@
 //   --software-gpu  for machines without a GPU: Chrome draws on the processor, and the tests that
 //                   can't run that way are listed as skipped
 //   --build         only build what the browser tests need
+//   --built         don't: it is in dist/ already, from another machine perhaps
+//   --part 2/6      only the second of six parts, which together are all there is
+// A name can also be `blood`, for every test written in Blood, or `browser`, for every one that needs Chrome.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, loadavg } from 'node:os';
@@ -10,13 +13,16 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { toolEnv } from './build.mjs';
+import { partOf } from './parts.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 // A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more,
 // and the crowd in engine/anim takes a minute and a half on a fast one that is busy.
-const env = { BLOOD_TEST_TIMEOUT_MS: '300000', ...toolEnv(), BXR_RUN: String(process.pid) };
+// The browser tests wait longer on it too, for what has to come: building a world anew takes 20 s there, and 3 on a fast one.
+const small = availableParallelism() <= 4;
+const env = { BLOOD_TEST_TIMEOUT_MS: '300000', ...toolEnv(), BXR_RUN: String(process.pid), ...(small && { BXR_PATIENCE: '4' }) };
 const logs = join(root, 'dist/test-logs');
-const LONGEST = 900_000; // milliseconds for one suite
+const LONGEST = small ? 1_800_000 : 900_000; // milliseconds for one suite
 
 /** What a processor drawing the picture can't do, by browser test file. */
 const NEEDS_GPU = {
@@ -81,6 +87,7 @@ const PARTS = {
   published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],
+  'agents-jobs': ['someone who speaks|two jobs and a hand|hears of its end'],
   'agents-log': ['step by step'],
   'agents-panel': ['with controllers'],
   site: ['what is written can be read'],
@@ -118,7 +125,7 @@ function suites(software) {
     const filters = [...parts.map((p) => `--test-name-pattern=${p}`), parts.length ? `--test-skip-pattern=${parts.join('|')}` : null];
     filters.forEach((filter, i) => list.push({
       name: rule?.tests ? `${name}, in part` : i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
-      runs: [nodeTest(`--test-timeout=${software ? 180_000 : 60_000}`, ...(filter ? [filter] : []), file)],
+      runs: [nodeTest(`--test-timeout=${software || small ? 240_000 : 60_000}`, ...(filter ? [filter] : []), file)],
     }));
   }
   return list;
@@ -129,9 +136,12 @@ function lastTimes() {
   try {
     return JSON.parse(readFileSync(join(logs, 'times.json'), 'utf8'));
   } catch {
-    return {};
+    return usualTimes();
   }
 }
+
+/** Seconds each takes on a machine of GitHub's. Only how evenly the parts are dealt hangs on it. */
+const usualTimes = () => JSON.parse(readFileSync(join(root, 'tests/times.json'), 'utf8'));
 
 let stopping = false;
 const running = new Set();
@@ -184,7 +194,7 @@ function reason(text) {
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { jobs: { type: 'string' }, 'software-gpu': { type: 'boolean' }, build: { type: 'boolean' } },
+    options: { jobs: { type: 'string' }, 'software-gpu': { type: 'boolean' }, build: { type: 'boolean' }, built: { type: 'boolean' }, part: { type: 'string' } },
   });
   const software = values['software-gpu'] ?? process.env.BXR_GPU === 'software';
   // Each browser keeps two or three cores busy, and some tests watch the clock.
@@ -192,14 +202,22 @@ async function main() {
   const began = performance.now();
 
   const all = suites(software);
-  const unknown = positionals.filter((name) => !all.some((s) => s.name === name || s.file === name));
+  const called = (s, name) => s.name === name || s.file === name || (name === 'browser' && s.browser);
+  const unknown = positionals.filter((name) => !all.some((s) => called(s, name)));
   if (unknown.length) {
     console.error(`No suite named ${unknown.join(', ')}. There are: ${all.map((s) => s.name).join(', ')}.`);
     process.exit(2);
   }
-  const chosen = positionals.length ? all.filter((s) => positionals.includes(s.name) || positionals.includes(s.file)) : all;
+  const named = positionals.length ? all.filter((s) => positionals.some((name) => called(s, name))) : all;
+  const chosen = values.part ? partOf(named, values.part, usualTimes()) : named;
 
-  if (values.build || chosen.some((s) => s.browser)) {
+  if (values.built) {
+    const missing = packages().filter(([, out]) => !existsSync(join(root, out)));
+    if (missing.length) {
+      console.error(`Not built: ${missing.map(([, out]) => out).join(', ')}.`);
+      process.exit(1);
+    }
+  } else if (values.build || chosen.some((s) => s.browser)) {
     const failed = buildAll();
     const seconds = ((performance.now() - began) / 1000).toFixed(1);
     console.log(`${failed.length ? '✖' : '✔'} build              ${String(packages().length).padStart(4)} built${' '.repeat(15)}${seconds.padStart(6)} s`);
@@ -259,7 +277,7 @@ async function main() {
         ok = false;
         text += '\nno test ran\n';
       }
-      const retry = !ok && (software || loadavg()[0] > availableParallelism()) && suite.browser && !second;
+      const retry = !ok && (software || small || loadavg()[0] > availableParallelism()) && suite.browser && !second;
       if (!retry) for (const key of Object.keys(total)) total[key] += n[key];
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);

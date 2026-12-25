@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { wait } from './browser.mjs';
 import { visit } from './agents-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -20,14 +21,14 @@ async function open(t) {
     async until(is) { for (let i = 0; i < 800; i++) { if (is()) return; await new Promise((done) => { setTimeout(done, 50); }); } throw new Error(`Never: ${is}`); },
     code: () => readFileSync(file, 'utf8'), go: () => writeFileSync(join(v.fakes.folder, 'go'), ''),
     speak: (words) => v.page.evaluate((w) => { app.live.say(w); }, words),
-    job: (id, state) => v.page.waitForFunction(([i, s]) => window.jobs.find((j) => j.id === i)?.state === s, [id, state], { timeout: 40_000 }),
-    heard: (words) => v.page.waitForFunction((w) => window.lines.some((l) => l.includes(w)), words, { timeout: 40_000 }),
+    job: (id, state) => v.page.waitForFunction(([i, s]) => window.jobs.find((j) => j.id === i)?.state === s, [id, state], { timeout: wait(40_000) }),
+    heard: (words) => v.page.waitForFunction((w) => window.lines.some((l) => l.includes(w)), words, { timeout: wait(40_000) }),
     /** How fast the ring turns, which only its code knows, and how far it has: neither survives a new start of the world. */
     spin: () => v.page.evaluate(() => /\d+\.\d+/.exec(JSON.parse(app.x.command('{"op":"tool","name":"spin","args":{}}')).result.split('turns at')[1])[0]),
   };
 }
 
-test('someone who speaks during a long turn is answered, and its change arrives in the world as it is then', { timeout: 110_000 }, async (t) => {
+test('someone who speaks during a long turn is answered, and its change arrives in the world as it is then', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t);
   await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
   await v.speak(COLOR);
@@ -48,7 +49,7 @@ test('someone who speaks during a long turn is answered, and its change arrives 
   assert.deepEqual(v.errors, []);
 });
 
-test('what a job has so far is shown, and it goes on', { timeout: 110_000 }, async (t) => {
+test('what a job has so far is shown, and it goes on', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t);
   await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
   const material = () => v.page.evaluate(() => JSON.parse(app.x.command('{"op":"get","entity":"1:2"}')).entities[0].material), was = await material();
@@ -79,7 +80,7 @@ test('what a job has so far is shown, and it goes on', { timeout: 110_000 }, asy
   assert.deepEqual(v.errors, []);
 });
 
-test('two jobs and a hand in the same file, and one that is stopped', { timeout: 110_000 }, async (t) => {
+test('two jobs and a hand in the same file, and one that is stopped', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t);
   assert.equal(await v.say(`hand Blue: ${COLOR}`), 'I am on it.');
   assert.equal(await v.say(`hand Turning: ${TURN}`), 'I am on it.');
@@ -98,7 +99,7 @@ test('two jobs and a hand in the same file, and one that is stopped', { timeout:
 
 const ONCE = 'g.turned += f.dt * g.spin';
 
-test('the page lists what goes on, shows its steps, and stops it', { timeout: 110_000 }, async (t) => {
+test('the page lists what goes on, shows its steps, and stops it', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t), { page } = v;
   await v.say(`hand Blue: ${COLOR}`);
   await v.job('job1', 'working');
@@ -118,7 +119,7 @@ test('the page lists what goes on, shows its steps, and stops it', { timeout: 11
   assert.deepEqual(v.errors, []);
 });
 
-test('a line that was changed by hand meanwhile is kept, and the job makes its own fit', { timeout: 110_000 }, async (t) => {
+test('a line that was changed by hand meanwhile is kept, and the job makes its own fit', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t);
   await v.say(`hand Faster: long game.blood ${ONCE} => ${ONCE} * 2.0`);
   await v.page.waitForFunction(() => window.jobs[0]?.state === 'working');
@@ -139,7 +140,7 @@ test('a line that was changed by hand meanwhile is kept, and the job makes its o
   assert.deepEqual(v.errors, []);
 });
 
-test('work goes on after the server was started again, and the page that stayed hears of its end', { timeout: 110_000 }, async (t) => {
+test('work goes on after the server was started again, and the page that stayed hears of its end', { timeout: wait(110_000) }, async (t) => {
   const v = await open(t);
   await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
   await v.say(`hand Blue: ${COLOR}`);

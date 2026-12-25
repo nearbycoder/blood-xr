@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { makeInstallable } from '../../host/pwa/build.mjs';
-import { chromeArgs } from './browser.mjs';
+import { chromeArgs, headless } from './browser.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const TYPES = {
@@ -41,7 +41,7 @@ async function publish(t) {
   // A made-up name, because on localhost nothing is kept.
   const origin = `http://blood-xr.test:${port}`;
   const browser = await chromium.launch({
-    channel: 'chrome', headless: true,
+    channel: 'chrome', headless,
     args: [...chromeArgs(), '--host-resolver-rules=MAP blood-xr.test 127.0.0.1', `--unsafely-treat-insecure-origin-as-secure=${origin}`],
   });
   const context = await browser.newContext();

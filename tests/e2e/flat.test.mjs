@@ -13,8 +13,8 @@ const EMBEDDED = `<div style="height:300px"></div>
   <canvas style="display:block;width:100%;height:400px;background:#345"></canvas>
   <input id="field" style="margin-top:20px"><div style="height:3000px"></div>`;
 
-async function stage(t, body, { options = {}, viewport, touch = false } = {}) {
-  const s = await open('/assets/icon.svg', { viewport });
+async function stage(t, body, { options = {}, viewport, touch = false, ...how } = {}) {
+  const s = await open('/assets/icon.svg', { viewport, ...how });
   t.after(s.close);
   const { page } = s;
   const url = new URL('/flat-stage.html', page.url()).href;
@@ -314,7 +314,8 @@ test('flat: the wheel reaches out, onto the line of sight', async (t) => {
 });
 
 test('flat: pointer lock looks around from the centre', async (t) => {
-  const { page, input } = await stage(t, FULL);
+  // Only the window in front may have the pointer, and what else is on the screen is not up to a test.
+  const { page, input } = await stage(t, FULL, { headless: true });
   await page.evaluate(() => window.stage.canvas.addEventListener('click', () => window.stage.controls.lock(), { once: true }));
   await page.mouse.click(300, 200);
   await page.waitForFunction(() => window.stage.controls.locked);

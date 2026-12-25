@@ -9,7 +9,7 @@ import { person } from './live-panel-kit.mjs';
 export async function serve(t, fakes, args, again) {
   const repo = again?.repo ?? copyRepo();
   if (!again) t.after(repo.remove);
-  const child = spawn(process.execPath, [join(repo.dir, 'tools/live/serve.mjs'), '--port', again ? new URL(again.address).port : '0', ...args], { cwd: repo.dir, env: { ...process.env, BXR_LIVE_HOME: join(repo.dir, 'home') }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, [join(repo.dir, 'tools/live/serve.mjs'), '--port', again ? new URL(again.address).port : '0', ...args], { cwd: repo.dir, env: { ...process.env, BXR_LIVE_HOME: join(repo.dir, 'home'), BXR_LIVE_VOICE: 'off' }, stdio: ['pipe', 'pipe', 'inherit'] });
   const ended = new Promise((done) => { child.on('exit', done); });
   const end = async () => { child.kill('SIGTERM'); await ended; };
   fakes.ends.push(end);
@@ -33,7 +33,7 @@ export async function visit(t, args, { headset = false } = {}) {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(address);
-  await page.waitForFunction(() => window.app?.live?.state.connected && window.app.live.state.agents.length >= 7, null, { timeout: 30_000 });
+  await page.waitForFunction(() => window.app?.live?.state.connected && window.app.live.state.agents.length >= 7);
   await page.evaluate(async () => {
     const { agent } = await import('/host/live/agent.js');
     window.heard = [];
@@ -55,7 +55,7 @@ export async function visit(t, args, { headset = false } = {}) {
     await server.end();
     await page.waitForFunction(() => !app.live.state.connected);
     const next = await serve(t, fakes, args, server);
-    await page.waitForFunction(() => app.live.state.connected, null, { timeout: 30_000 });
+    await page.waitForFunction(() => app.live.state.connected);
     return next;
   };
   return { restart, address, dir, fakes, terminal, page, errors, choose, say, asked, told, tab: browser.tab };

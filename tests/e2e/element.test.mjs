@@ -458,8 +458,9 @@ test('hiding the tab silences it, and showing it goes on without a jump', async 
 
 test('filling the screen and going back, with or without the browser\'s help', async (t) => {
   for (const allowed of [true, false]) {
+    // A window's own full screen is as large as the computer's, which a test's page isn't.
     const { page, ready } = await show(t, `<div style="height: 200px"></div><blood-xr src="${HELLO}"></blood-xr><div style="height: 2000px"></div>`, {
-      before: allowed ? undefined : () => { Element.prototype.requestFullscreen = async () => { throw new TypeError('no'); }; },
+      headless: true, before: allowed ? undefined : () => { Element.prototype.requestFullscreen = async () => { throw new TypeError('no'); }; },
     });
     await ready();
     const size = () => page.evaluate(() => { const b = el.getBoundingClientRect(); return [b.x, b.y, b.width, b.height]; });

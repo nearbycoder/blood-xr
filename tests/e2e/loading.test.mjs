@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
 import { travelling } from './loading-kit.mjs';
 import { inside } from './menu-kit.mjs';
 
@@ -43,9 +43,10 @@ const gate = () => {
   return { held, open };
 };
 
-test('from world to world there is always a frame, however slow the page is', { timeout: 120_000 }, async (t) => {
+test('from world to world there is always a frame, however slow the page is', { timeout: wait(120_000) }, async (t) => {
   const it = await travelling('/demos/atrium/', { slow: 6 });
   t.after(it.close);
+  t.diagnostic(it.pace);
   for (const world of ['heart', 'basin', 'crusher', 'playground']) {
     const seen = await it.go(`/demos/${world}/`);
     t.diagnostic(`${world}: ${JSON.stringify(seen)}`);

@@ -30,8 +30,8 @@ async function once(make) {
 before(async () => {
   mkdirSync('dist/shots', { recursive: true });
   await once(assemble);
-  // Twenty builds take longer than a test may on a busy computer.
-}, { timeout: 240_000 });
+  // Forty builds take longer than a test may, and seven minutes on a computer with three cores.
+}, { timeout: 720_000 });
 
 test('every link, picture and script on the site leads somewhere', () => {
   const missing = [];
@@ -230,6 +230,7 @@ test('somebody\'s own worlds: begun on the page, and there with a picture when t
   const [chooser] = await Promise.all([p.waitForEvent('filechooser'), p.locator('#yours').getByRole('button', { name: 'Bring one from a file' }).click()]);
   await chooser.setFiles({ name: file.name, mimeType: 'application/json', buffer: Buffer.from(file.text) });
   await p.locator('#yours [data-said]', { hasText: 'is here now.' }).waitFor();
+  await card.nth(1).waitFor();
   assert.equal(await card.count(), 2);
   await p.locator('#yours .act').evaluate((e) => e.scrollIntoView({ block: 'center' }));
   await p.waitForTimeout(800);
@@ -282,7 +283,10 @@ test('worlds wake as they are reached, never more than two at once', async (t) =
       await p.mouse.move(2, 360);
       await world.locator('.about [data-open]').focus();
     }
-    await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i);
+    await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i).catch(async (e) => {
+      const all = await p.evaluate(() => [...document.querySelectorAll('.world')].map((w) => [w.id, w.querySelector('blood-xr').state, w.dataset.live, Math.round(w.querySelector('.chamber').getBoundingClientRect().top), w.matches(':hover'), w.matches(':focus-within')].join(' ')));
+      throw new Error(`World ${i} never woke: ${JSON.stringify({ all, seen: await p.evaluate(() => [document.visibilityState, document.hasFocus()]), errors })}`, { cause: e });
+    });
     assert.ok(await running() <= 2);
   }
   // Out of sight, they sleep.

@@ -6,14 +6,26 @@ import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { serve } from '../../tools/serve.mjs';
 
+// How many times longer to wait for something that has to come than on a fast computer. tools/test.mjs sets it.
+const patience = Number(process.env.BXR_PATIENCE ?? 1);
+export const wait = (ms) => ms * patience;
+
 const iwer = readFileSync(new URL('../../node_modules/iwer/build/iwer.min.js', import.meta.url), 'utf8');
 
 const everywhere = process.env.BXR_GPU === 'software';
 const SOFTWARE = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
 
+// Chrome shows a window with BXR_WINDOW=1. On a virtual Mac, such as GitHub's, it draws 15 to 40 frames a second
+// without one and 60 with it, and these tests move hands and count frames.
+const windowed = process.env.BXR_WINDOW === '1';
+export const headless = !windowed;
+
 /** Chrome's arguments for this machine. */
 export const chromeArgs = ({ multiview = false } = {}) => [
   '--enable-unsafe-webgpu',
+  // A window behind another one would stop drawing. Such a Mac has no sound card either: what stands in for one stalls
+  // for a tenth of a second at a time, and Chrome's own silent output doesn't.
+  ...(windowed ? ['--disable-audio-output', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] : []),
   ...(multiview || everywhere ? SOFTWARE : []),
 ];
 
@@ -28,10 +40,11 @@ export const drawn = (page) => page.evaluate(() => new Promise((done) => request
  * Opens a page of the repository, or of another checkout at `root`. `before(page)` can add scripts that run before
  * the page's own.
  */
-export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, hint = false, viewport = { width: 1280, height: 720 }, root = null, before = null } = {}) {
+export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, hint = false, viewport = { width: 1280, height: 720 }, root = null, before = null, headless: hidden = headless } = {}) {
   const { server, port } = await (root ? (await import(pathToFileURL(`${root}/tools/serve.mjs`).href)).serve : serve)();
-  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
+  const browser = await chromium.launch({ channel: 'chrome', headless: hidden, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport, ...COARSE });
+  page.setDefaultTimeout(wait(30_000));
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   // Chrome asks for an icon by itself where a page names none, and as late as it likes.

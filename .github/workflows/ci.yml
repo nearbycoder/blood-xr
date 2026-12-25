@@ -12,41 +12,109 @@ concurrency:
   # Pages are published from finished runs on main, so those are never cut short.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Every suite of tools/test.mjs runs in one of these: `check` and `blood` in the first job, `unit` in `linux`, and
+# `browser`, which is all the others, on Macs. Those have a GPU, so nothing is skipped for want of one.
 jobs:
-  test:
+  code:
+    name: Blood ${{ matrix.part }} of 2
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          # The only thing worth caching. Blood downloads in seconds, compiles everything in a few
-          # more, and its standard library is kept by file times that a cache would round.
-          cache: npm
-      - name: Install Blood and the WebAssembly linker
-        run: |
-          .github/install-blood.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" pkg fetch
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19
-          # Blood writes LLVM 19 instructions, and the clang that comes with Ubuntu 24.04 is 18.
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
-          /usr/lib/llvm-19/bin/wasm-ld --version
-          google-chrome --version
-      - run: npm ci
-      # A runner has no GPU. Chrome draws on the processor instead, which covers WebGL2; the WebGPU
-      # suites are listed as skipped, with the reason, and have to be run on a computer with a GPU.
-      - name: Every suite
-        run: node tools/test.mjs --software-gpu
+      - uses: ./.github/actions/set-up
+      - run: node tools/test.mjs check blood --part ${{ matrix.part }}/2
       - name: Keep the logs and pictures of a failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs
+          name: logs-blood-${{ matrix.part }}
+          path: |
+            dist/test-logs
+            dist/shots
+          retention-days: 7
+
+  worlds:
+    name: Build every world
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/set-up
+      # Twenty-six of them take ten minutes on a runner, so it is done once for all that follow.
+      - run: node tools/test.mjs --build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worlds
+          path: |
+            dist/*.wasm
+            dist/fixtures/*.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    name: Unit tests, and Chrome on Linux
+    needs: worlds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/set-up
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: worlds
+          path: dist
+      - run: node tools/test.mjs unit --built
+      # The Macs run these too. Here they see that the live server finds its compiler, and that WebGL2 on a processor draws.
+      - run: node tools/test.mjs agents-log demos gl-multiview hello --built --software-gpu
+        if: success() || failure()
+      - name: Keep the logs and pictures of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-linux
+          path: |
+            dist/test-logs
+            dist/shots
+          retention-days: 7
+
+  browser:
+    name: Browser ${{ matrix.part }} of 5
+    needs: worlds
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Five is how many Macs a free account may have at once.
+        part: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/set-up
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: worlds
+          path: dist
+      # One at a time: there are three cores, and many of these play in real time.
+      - run: node tools/test.mjs browser --built --jobs 1 --part ${{ matrix.part }}/5
+        env:
+          BXR_WINDOW: 1
+      - name: Keep the logs and pictures of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-browser-${{ matrix.part }}
           path: |
             dist/test-logs
             dist/shots
@@ -62,18 +130,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - name: Install Blood and the WebAssembly linker
-        run: |
-          .github/install-blood.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" pkg fetch
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19
-          # Blood writes LLVM 19 instructions, and the clang that comes with Ubuntu 24.04 is 18.
-          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/set-up
       - name: Compare with the branch this will join
         shell: bash # for pipefail
         env:

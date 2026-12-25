@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { wait } from './browser.mjs';
 import { install } from '../fakes/kit.mjs';
 import { serve, visit } from './agents-kit.mjs';
 import { openBrowser, pixels } from './live-kit.mjs';
@@ -9,7 +10,7 @@ import { ASKED, item, SPOTS } from './live-panel-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-test('choose an app on the page, ask it for a change, allow one request and stop it', { timeout: 60_000 }, async (t) => {
+test('choose an app on the page, ask it for a change, allow one request and stop it', { timeout: wait(60_000) }, async (t) => {
   const { fakes, terminal, page, errors, choose, say, asked, told } = await visit(t, ['--agent', 'ask']);
   await page.screenshot({ path: 'dist/shots/agent-choose.png' });
   assert.equal(fakes.log.some((l) => l.got), false, 'nothing runs until one is chosen');
@@ -55,7 +56,7 @@ test('choose an app on the page, ask it for a change, allow one request and stop
   assert.deepEqual(errors, []);
 });
 
-test('a model shows while Claude Code still writes it, and one that never comes goes away', { timeout: 60_000 }, async (t) => {
+test('a model shows while Claude Code still writes it, and one that never comes goes away', { timeout: wait(60_000) }, async (t) => {
   const { terminal, page, errors, choose, say } = await visit(t, ['--agent', 'ask']);
   await choose('claude');
   await terminal.until(/Claude Code is ready/);
@@ -82,7 +83,7 @@ test('a model shows while Claude Code still writes it, and one that never comes 
   assert.deepEqual(errors, []);
 });
 
-test('in a headset: allow and refuse on the panel, and closing it or going away is a refusal', { timeout: 90_000 }, async (t) => {
+test('in a headset: allow and refuse on the panel, and closing it or going away is a refusal', { timeout: wait(90_000) }, async (t) => {
   const { terminal, page, errors, say, asked, told } = await visit(t, ['--agent', 'codex'], { headset: true });
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');
   await page.getByRole('button', { name: 'Enter VR' }).click();
@@ -142,7 +143,7 @@ test('in a headset: allow and refuse on the panel, and closing it or going away 
   await terminal.until(/Refused/);
 });
 
-test('the model: shown and changed on the page, and in a headset on the panel', { timeout: 90_000 }, async (t) => {
+test('the model: shown and changed on the page, and in a headset on the panel', { timeout: wait(90_000) }, async (t) => {
   const { page, errors, say, fakes, terminal } = await visit(t, ['--agent', 'claude'], { headset: true });
   await page.waitForFunction(() => app.live.state.agent.model === 'Opus 9' && app.live.state.models.list.length === 3);
   await terminal.until(/Claude Code uses Opus 9/);
@@ -181,7 +182,7 @@ test('the model: shown and changed on the page, and in a headset on the panel', 
   assert.deepEqual(errors, []);
 });
 
-test('in a headset: "approve everything" is asked about once after reading the web, and then holds', { timeout: 90_000 }, async (t) => {
+test('in a headset: "approve everything" is asked about once after reading the web, and then holds', { timeout: wait(90_000) }, async (t) => {
   const { terminal, page, errors, say, asked } = await visit(t, ['--agent', 'agy', '--allow-all'], { headset: true });
   await page.waitForFunction(() => app.live.state.agent.id === 'agy');
   const box = page.getByLabel('Also after reading the web');
@@ -212,7 +213,7 @@ test('in a headset: "approve everything" is asked about once after reading the w
   assert.deepEqual(errors, []);
 });
 
-test('a page that goes away while it is asked has refused', { timeout: 60_000 }, async (t) => {
+test('a page that goes away while it is asked has refused', { timeout: wait(60_000) }, async (t) => {
   const { page, say, asked, told, terminal } = await visit(t, ['--agent', 'codex']);
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');
   say('shell').catch(() => {});
@@ -223,7 +224,7 @@ test('a page that goes away while it is asked has refused', { timeout: 60_000 },
   assert.deepEqual(told(), ['decline']);
 });
 
-test('without --agent the page offers none of it', { timeout: 60_000 }, async (t) => {
+test('without --agent the page offers none of it', { timeout: wait(60_000) }, async (t) => {
   const fakes = install(t);
   const { address } = await serve(t, fakes, []);
   const browser = await openBrowser();

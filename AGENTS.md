@@ -78,6 +78,9 @@ prints a package's signatures.
   pools in `setup` with `w.spawn_hidden`, and give a `Text` its `room`.
 - `f.device == bxr.abi.DEVICE_PHONE` says a finger was used, so hints can speak of tapping.
 - Don't call `tool` from code that visitors reach: it puts 84 to 121 KB of agent tools in the download.
+- CI is five Macs for `node tools/test.mjs browser` and Linux for the rest, dealt out by `--part`. Those Macs have three
+  cores, and draw evenly only with a window (`BXR_WINDOW=1`). Wait in tests with `wait(ms)`
+  from `tests/e2e/browser.mjs`, which is longer there. A new suite needs no line in `ci.yml`.
 - Compare sizes after every change with `publish.mjs <id> --against old.wasm`. A function that gets smaller may start
   being copied, a small one with `sin_cos` in it can add 20 KB, and a loop over a constant count is unrolled. Put
   `@inline(never)` on that function, not on its callers.

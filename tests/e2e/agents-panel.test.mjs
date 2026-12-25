@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
+import { wait } from './browser.mjs';
 import { visit as open } from './agents-kit.mjs';
 import { INSIDE, SPOTS, item, picture } from './live-panel-kit.mjs';
 
@@ -59,7 +60,7 @@ async function visit(t, { hands = false } = {}) {
   return { ...v, enter, press, shot, face, pick };
 }
 
-test('with controllers: scrolled, a tool call opened, and shown in more or less detail', { timeout: 110_000 }, async (t) => {
+test('with controllers: scrolled, a tool call opened, and shown in more or less detail', { timeout: wait(110_000) }, async (t) => {
   const { page, say, errors, press, shot, face, pick, enter } = await visit(t);
   await enter();
   await say('tour');
@@ -148,7 +149,7 @@ test('with controllers: scrolled, a tool call opened, and shown in more or less 
   assert.deepEqual(errors, []);
 });
 
-test('with bare hands: a pinch pulls it, and so does a finger, and older lines come as they are needed', { timeout: 110_000 }, async (t) => {
+test('with bare hands: a pinch pulls it, and so does a finger, and older lines come as they are needed', { timeout: wait(110_000) }, async (t) => {
   const { page, say, errors, shot, face, enter } = await visit(t, { hands: true });
   for (let i = 0; i < 25; i++) await say('paint this blue');
   await page.reload();
@@ -191,7 +192,7 @@ test('with bare hands: a pinch pulls it, and so does a finger, and older lines c
   assert.deepEqual(errors, []);
 });
 
-test('what goes on in the background: its button, the list, its steps, and stopping it', { timeout: 110_000 }, async (t) => {
+test('what goes on in the background: its button, the list, its steps, and stopping it', { timeout: wait(110_000) }, async (t) => {
   const { page, say, errors, press, pick, enter, choose } = await visit(t);
   await choose('claude');
   await enter();
