@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { drag, fingers, onPage as placeOnPage, press, visit } from './play-kit.mjs';
+import { drag, fingers, frames, onPage as placeOnPage, press, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -92,6 +92,36 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await page.waitForTimeout(3800);
   await page.screenshot({ path: 'dist/shots/brickyard-rewound.png' });
   assert.match(await saved(page, 'build'), PUT, 'a demolition changes nothing that was built');
+  assert.deepEqual(errors, []);
+});
+
+test('a quarter turn beside a wall and on two floors saves just the bricks set down', async (t) => {
+  let build = 'board 5,1,0,10,0,8 5,2,0,14,0,8';
+  const { page, errors, close } = await visit('brickyard', { saves: { build } });
+  t.after(close);
+  await settled(page);
+  const tray = await onPage(page, HEART_TRAY);
+  for (const [x, y] of [[18, 0], [12, 3], [12, 6]]) {
+    // The centre of the 2 by 3 footprint on its supporting surface.
+    const at = await onPage(page, [(x + 1 - 16) * 0.024, y * 0.008, -0.012]);
+    await page.mouse.move(tray.x, tray.y);
+    await frames(page, 3);
+    await page.mouse.down();
+    await frames(page, 3);
+    await page.mouse.move(at.x, at.y, { steps: 8 });
+    await page.keyboard.down('r');
+    await frames(page, 5);
+    await page.keyboard.up('r');
+    await frames(page, 12);
+    await page.mouse.up();
+    build += ` 4,0,1,${x},${y},8`;
+    await until(page, 'build', new RegExp(`^${build}$`));
+  }
+  await press(page, tray);
+  await frames(page, 8);
+  await page.reload();
+  await settled(page);
+  assert.equal(await saved(page, 'build'), build);
   assert.deepEqual(errors, []);
 });
 

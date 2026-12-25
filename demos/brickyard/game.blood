@@ -16,6 +16,7 @@ pub struct Game {
     works: Works
     bench: Bench
     gloves: Gloves
+    marks: [Mark; 2]
     motes: Motes
     pub smash: Smash
     pub model: Model
@@ -114,7 +115,9 @@ pub fn setup(mut w: bxr.World) -> Game {
     let ink = bxr.ui.TextStyle { size: 0.0135, color: 0x6d0716, align: .Center, anchor: .Baseline }
     let plaque = bxr.ui.Text.new(mut w, kit, "Bring it down", bxr.input.Pose.IDENTITY, ink)
 
-    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, works, bench, gloves, motes, smash, model, folk, battle: Battle {}, sign, sounds, base, cap, plaque, stand: FIRST.pose() }
+    let ink = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.splat(2.0) })
+    let marks = [Mark.new(mut w, t, ink), Mark.new(mut w, t, ink)]
+    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, works, bench, gloves, marks, motes, smash, model, folk, battle: Battle {}, sign, sounds, base, cap, plaque, stand: FIRST.pose() }
     g.t.place(mut w, g.stand)
     w.saves_late()
     g
@@ -159,8 +162,21 @@ priv fn teach(mut g: Game, mut w: bxr.World) {
     let two = heart()
     g.t.wanted.clear()
     g.t.wanted_on = 0
-    for q in two { if g.t.b.free_for(0, q) { g.t.wanted.push(q) } }
+    let blocked = false
+    let supported = true
+    for q in two {
+        if there(g.t, 0, q, false) != NOWHERE { continue }
+        if !g.t.b.free_for(0, q) { blocked = true; continue }
+        let under = false
+        for k in 0..g.t.b.bricks.len() {
+            if g.t.b.part[k] == 0 && bxr.bricks.studs_between(g.t.b.bricks[k], q) > 0 { under = true; break }
+        }
+        if under { g.t.wanted.push(q) } else { supported = false }
+    }
+    if !supported { g.sign.say(mut w, "The heart needs support", "Put its base back or use Undo"); return }
+    if blocked { g.sign.say(mut w, "Something is in the way", "Move it or use Undo, then take a 3 x 2 brick"); return }
     if g.t.wanted.len() == 1 { g.sign.say(mut w, "One more!", "Right beside it") }
+    if g.t.wanted.len() == 2 { g.sign.say(mut w, "The heart lacks two bricks", if g.mode == bxr.abi.MODE_FLAT { "Drag the two 3 x 2 bricks to the glow" } else { "Take two 3 x 2 bricks and let go where it glows" }) }
     if g.t.wanted.len() > 0 { return }
     g.lesson = 0
     crown(mut g)
@@ -224,7 +240,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.slow = std.f32.max(g.slow - f.dt, 0.0)
     g.t.pace = if g.slow > 0.35 { 0.20 } else if g.slow > 0.0 { 1.0 - 0.80 * g.slow / 0.35 } else { 1.0 }
     let was = g.t.colour
-    let news = g.t.step(mut w, g.tracker, f)
+    let news = build_step(mut g, mut w, f)
     if news.colour && g.t.colour != was { w.sound(bxr.abi.SND_CLICK, g.t.out(v3(0.0, 0.0, 0.3)), 0.35, 1.3) }
     if news.snapped > 0 { g.folk.notice(news.at) }
     if news.changed { changed(mut g, mut w) }
@@ -320,7 +336,6 @@ priv fn live(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.lesson == 1 && g.t.dressed() {
         g.lesson = 2
         teach(mut g, mut w)
-        g.sign.say(mut w, "The heart lacks two bricks", if f.mode == bxr.abi.MODE_FLAT { "Drag them from the trays to where it glows" } else { "Take them from the trays, and let go where it glows" })
     }
     if quiet && !g.battle.on() && g.lesson != 1 && g.t.dressed() {
         if g.neighbours != 0 && many > g.neighbours { g.sign.say(mut w, "Somebody new moved in!", "", 4.0) }
@@ -449,7 +464,11 @@ priv fn fight(mut g: Game, mut w: bxr.World, dt: f32, shots: u32) {
 priv fn shots_so_far(g: Game) -> u32 { g.smash.shots }
 
 /// What somebody built, wherever it is now.
-pub fn mine(g: Game) -> str { if g.guest { g.own.clone() } else { g.t.text() } }
+pub fn mine(g: Game) -> str {
+    if g.guest { return g.own.clone() }
+    for i in 0..2u64 { if g.t.hold[i].part != bxr.bricks.NONE { return g.t.hold[i].before.clone() } }
+    g.t.text()
+}
 
 priv fn changed(mut g: Game, mut w: bxr.World) {
     if g.t.stage != .Building || g.smash.on { return }
@@ -517,7 +536,13 @@ pub fn act(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, d: Do) {
         .Undo => { if g.t.undo() { w.sound(bxr.abi.SND_WHOOSH, at, 0.25, 1.5) } }
         .Redo => { if g.t.redo() { w.sound(bxr.abi.SND_WHOOSH, at, 0.25, 1.7) } }
         .Sweep => { if g.t.sweep() > 0 { w.sound(bxr.abi.SND_WHOOSH, at, 0.5, 1.0) } }
-        .Clear => { g.t.clear(); w.sound(bxr.abi.SND_WHOOSH, at, 0.6, 0.8) }
+        .Clear => {
+            g.lesson = 0
+            g.t.wanted.clear()
+            g.sign.hush()
+            g.t.clear()
+            w.sound(bxr.abi.SND_WHOOSH, at, 0.6, 0.8)
+        }
         .Life => { skip_lesson(mut g); if !g.turning { g.turning = true; g.t.let_go(); w.sound(bxr.abi.SND_WHOOSH, f.head.pos, 0.5, if g.life { 1.3 } else { 0.7 }) } }
         .Higher => raise(mut g, 0.05)
         .Lower => raise(mut g, -0.05)
