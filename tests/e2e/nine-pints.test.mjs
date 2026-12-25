@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { ask, enter, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -12,15 +12,9 @@ const HEIGHT = 720;
 const shot = (page, name) => page.screenshot({ path: `dist/shots/nine-pints-${name}.png` });
 
 async function visit(t, options = {}) {
-  const { page, errors, close } = await open('/demos/nine-pints/', { viewport: { width: WIDTH, height: HEIGHT }, ...options });
+  const { page, errors, close } = await play('nine-pints', options);
   t.after(close);
-  await page.waitForFunction(() => {
-    window.app = document.querySelector('blood-xr').app;
-    return window.app?.frames > 20;
-  });
   await page.evaluate(() => {
-    const { x } = window.app;
-    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
     window.said = () => window.ask('round', { action: 'score' });
     window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
   });
@@ -28,7 +22,6 @@ async function visit(t, options = {}) {
 }
 
 const said = (page) => page.evaluate(() => window.said());
-const ask = (page, name, args) => page.evaluate(([name, args]) => window.ask(name, args), [name, args]);
 const until = (page, words, timeout = 12_000) => page.waitForFunction((words) => window.said().includes(words), words, { timeout });
 
 async function click(page, x, y) {
@@ -37,12 +30,6 @@ async function click(page, x, y) {
   await page.mouse.down();
   await page.waitForTimeout(80);
   await page.mouse.up();
-}
-
-async function enter(page, mode) {
-  await page.locator(`blood-xr button[data-mode="${mode}"]`).click();
-  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
-  await page.waitForTimeout(700);
 }
 
 /** Gives the page a player whose right hand can hold a shaft anywhere. `kind` is `controllers` or `hands`. */
@@ -253,17 +240,7 @@ test('on a page the mouse pulls back and lets go', { timeout: 60_000 }, async (t
 });
 
 test('after a full round there is one after midnight, with a card of its own', { timeout: 60_000 }, async (t) => {
-  const { page, errors } = await visit(t);
-  await page.evaluate(() => {
-    for (const [k, v] of Object.entries({ card: '2 2 2 0 0 0 0 0 0', 'best round': '21', buttons: '5' })) localStorage.setItem(`bxr:/dist/nine-pints.wasm:${k}`, v);
-  });
-  await page.reload();
-  await page.waitForFunction(() => { window.app = document.querySelector('blood-xr').app; return window.app?.frames > 40; });
-  await page.evaluate(() => {
-    const { x } = window.app;
-    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
-    window.said = () => window.ask('round', { action: 'score' });
-  });
+  const { page, errors } = await visit(t, { frames: 40, saves: { card: '2 2 2 0 0 0 0 0 0', 'best round': '21', buttons: '5' } });
   assert.match(await said(page), /3 of 9 holes in 6 strokes.*Best round 21.*Buttons found: 2 of 9/);
   await page.waitForTimeout(500);
   await click(page, 0.27, 0.48);
@@ -273,7 +250,7 @@ test('after a full round there is one after midnight, with a card of its own', {
   await page.waitForTimeout(1500);
   await shot(page, 'midnight');
   // The round by day waits where it was left.
-  assert.equal(await page.evaluate(() => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(':card'))[1]), '2 2 2 0 0 0 0 0 0');
+  assert.equal(await page.evaluate(() => window.saved('card')), '2 2 2 0 0 0 0 0 0');
   assert.deepEqual(errors, []);
 });
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { aim, enter, fingers, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -13,12 +13,8 @@ const shot = (page, name) => page.screenshot({ path: `dist/shots/graveshift-${na
 
 /** Opens the page. `heads()` lists the dead in sight: where from the player's own floor, and where on the page. */
 async function visit(t, options = {}) {
-  const { page, errors, close } = await open('/demos/graveshift/', { viewport: { width: 1280, height: 720 }, ...options });
+  const { page, errors, close } = await play('graveshift', { frames: 30, ...options });
   t.after(close);
-  await page.waitForFunction(() => {
-    window.app = document.querySelector('blood-xr').app;
-    return window.app?.frames > 30;
-  });
   await page.evaluate((abi) => {
     const { x } = window.app;
     window.heads = () => {
@@ -39,7 +35,6 @@ async function visit(t, options = {}) {
       }
       return seen.filter((o) => o.p[1] > 0.9 && o.p[2] < -0.3 && o.x > 0.02 && o.x < 0.98).sort((a, b) => a.far - b.far);
     };
-    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
     window.said = () => window.ask('night', { action: 'score' });
     window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
   }, { ...abi });
@@ -60,17 +55,6 @@ async function shootUntil(page, n, at, pull, limit = 45_000) {
   }
   assert.fail(`${n} should be down by now: ${await said(page)}`);
 }
-
-/** Points something held at a place, all in the player's space. */
-const aim = (page, device, from, to) => page.evaluate(([device, from, to]) => {
-  const [kind, side] = device.split('.');
-  const held = window.headset[kind][side];
-  held.position.set(...from);
-  const d = to.map((v, i) => v - from[i]);
-  const long = Math.hypot(...d);
-  const [yaw, pitch] = [Math.atan2(-d[0], -d[2]) / 2, Math.asin(d[1] / long) / 2];
-  held.quaternion.set(Math.cos(yaw) * Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(yaw) * Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
-}, [device, from, to]);
 
 /** Turns a bare hand until the barrel of its gun, which goes by the finger, points at `to`. */
 async function aimBarrel(page, side, from, to) {
@@ -93,12 +77,6 @@ async function aimBarrel(page, side, from, to) {
       hand.quaternion.set(d * q.x + a * q.w + b * q.z - c * q.y, d * q.y - a * q.z + b * q.w + c * q.x, d * q.z + a * q.y - b * q.x + c * q.w, d * q.w - a * q.x - b * q.y - c * q.z);
     }, [side, to]);
   }
-}
-
-async function enter(page, mode) {
-  await page.locator(`blood-xr button[data-mode="${mode}"]`).click();
-  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
-  await page.waitForTimeout(700);
 }
 
 /** Sets a value to 1 for a moment, as a finger does. */
@@ -170,17 +148,16 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 
 test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { viewport: { width: 390, height: 780 } });
-  const finger = await page.context().newCDPSession(page);
-  const touch = (type, points) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  const touch = await fingers(page);
   await shot(page, 'phone-menu');
   await page.evaluate(() => window.ask('night', { action: 'start' }));
   await until(page, 'Playing');
   await shootUntil(page, 2, () => {}, async () => {
     const [next] = await page.evaluate(() => window.heads());
     if (!next) return;
-    await touch('touchStart', [{ x: next.x * 390, y: next.y * 780, id: 1 }]);
+    await touch('touchStart', [{ x: next.x * 390, y: next.y * 780 }]);
     await page.waitForTimeout(60);
-    await touch('touchEnd', []);
+    await touch('touchEnd');
     await page.waitForTimeout(100);
   });
   await shot(page, 'phone');

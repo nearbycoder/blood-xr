@@ -7,33 +7,14 @@ struct Player {
     w: bxr.World
     g: Game
     f: bxr.input.Frame
-    out: Vec<u32>
-    inst: Vec<f32>
-    draws: Vec<u32>
-    events: Vec<u32>
-    env: Vec<f32>
+    s: bxr.stage.Stage
     ticks: u64
 }
 
 fn player(mode: u32, eye: f32) -> Player {
     let w = bxr.World.new()
     let g = setup(mut w)
-    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0f32)
-    let f = bxr.input.Frame.decode(blank)
-    f.mode = mode
-    f.beat = bxr.abi.NO_BEAT
-    f.view_count = 1
-    f.head = bxr.input.Pose { pos: v3(0.0, eye, 0.0), rot: math.Quat.IDENTITY }
-    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 300.0) }
-    for i in 0..2u64 {
-        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
-        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
-    }
-    let p = Player {
-        w, g, f, out: Vec.filled(bxr.abi.OUT_WORDS, 0u32), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0f32)
-        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0u32), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0u32)
-        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0f32), ticks: 0
-    }
+    let p = Player { w, g, f: bxr.stage.person(mode, eye), s: bxr.stage.Stage.new(), ticks: 0 }
     for i in 0..2u64 { point(mut p, i, v3(if i == 0 { -0.3 } else { 0.3 }, eye - 0.5, -2.5)) }
     for _ in 0..40u64 { frame(mut p) }
     p
@@ -41,24 +22,16 @@ fn player(mode: u32, eye: f32) -> Player {
 
 /// One frame, as `exports.blood` runs it.
 fn frame(mut p: Player) {
-    p.f.dt = DT
-    p.f.time += DT
     p.ticks += 1
-    let f = p.f
-    p.w.rig.apply(mut f)
-    p.w.begin()
+    let f = p.s.begin(mut p.w, mut p.f)
     update(mut p.g, mut p.w, f)
-    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+    p.s.finish(mut p.w, f)
 }
 
 /// Points hand `i`, or the mouse, at a place in the world.
 fn point(mut p: Player, i: u64, place: math.Vec3) {
+    if p.f.mode == bxr.abi.MODE_FLAT { bxr.stage.cursor(mut p.f, p.w.rig, place); return }
     let at = p.w.rig.point_to_room(place)
-    if p.f.mode == bxr.abi.MODE_FLAT {
-        let d = at.sub(p.f.head.pos)
-        p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
-        return
-    }
     let hand = v3(if i == 0 { -0.18 } else { 0.18 }, p.f.head.pos.y - 0.32, -0.32)
     // The barrel is above the hand.
     let rot = bxr.anim.look_rotation(at.sub(hand.add(v3(0.0, 0.07, 0.0))).normalize_or_zero(), math.Vec3.Y)
@@ -66,10 +39,7 @@ fn point(mut p: Player, i: u64, place: math.Vec3) {
     p.f.hands[i].grip = p.f.hands[i].aim
 }
 
-fn trigger(mut p: Player, i: u64, on: bool) {
-    p.f.hands[i].trigger = if on { 1.0 } else { 0.0 }
-    p.f.hands[i].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
-}
+fn trigger(mut p: Player, i: u64, on: bool) { bxr.stage.trigger(mut p.f, i, on) }
 
 /// Where a button is, in the world.
 fn button(p: Player, act: Act) -> math.Vec3 {
@@ -294,8 +264,8 @@ test "a crowded hour allocates nothing from its first frame on, and stays inside
         p.g.night.lives = 5
         p.g.night.owed = 20
         frame(mut p)
-        draws = std.num.max(draws, p.out[bxr.abi.OUT_DRAWS])
-        triangles = std.num.max(triangles, p.out[bxr.abi.OUT_TRIANGLES])
+        draws = std.num.max(draws, p.s.out[bxr.abi.OUT_DRAWS])
+        triangles = std.num.max(triangles, p.s.out[bxr.abi.OUT_TRIANGLES])
         crowd = std.num.max(crowd, p.g.horde.shown())
     }
     let _ = dbg((draws, triangles, crowd, std.perf.heap_allocs() - before))

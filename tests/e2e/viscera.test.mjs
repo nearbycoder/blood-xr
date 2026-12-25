@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { aim, enter, fingers, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -15,12 +15,8 @@ const shot = (page, name) => page.screenshot({ path: `dist/shots/viscera-${name}
 
 /** Opens the page. `look()` lists the organs still whole, in shares of the page, and `said()` how the round goes. */
 async function visit(t, options = {}) {
-  const { page, errors, close } = await open('/demos/viscera/', { viewport: { width: WIDTH, height: HEIGHT }, ...options });
+  const { page, errors, close } = await play('viscera', { frames: 30, ...options });
   t.after(close);
-  await page.waitForFunction(() => {
-    window.app = document.querySelector('blood-xr').app;
-    return window.app?.frames > 30;
-  });
   await page.evaluate((abi) => {
     const { app } = window;
     const { x } = app;
@@ -53,7 +49,6 @@ async function visit(t, options = {}) {
       });
       return seen;
     };
-    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
     window.said = () => window.ask('round', { action: 'score' });
     window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
   }, { ...abi });
@@ -93,17 +88,6 @@ async function swingAt(page, o) {
   }
 }
 
-/** Points something held at a place, all in the player's space. */
-const aim = (page, device, from, to) => page.evaluate(([device, from, to]) => {
-  const [kind, side] = device.split('.');
-  const held = window.headset[kind][side];
-  held.position.set(...from);
-  const d = to.map((v, i) => v - from[i]);
-  const long = Math.hypot(...d);
-  const [yaw, pitch] = [Math.atan2(-d[0], -d[2]) / 2, Math.asin(d[1] / long) / 2];
-  held.quaternion.set(Math.cos(yaw) * Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(yaw) * Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
-}, [device, from, to]);
-
 /** Both hands swing back and forth in front of the player until `rest`. A fist has its thumb up, `roll` from palm down. */
 const wave = (page, kind, lift, roll = 0) => page.evaluate(([kind, lift, roll]) => {
   const { left, right } = window.headset[kind];
@@ -122,12 +106,6 @@ const wave = (page, kind, lift, roll = 0) => page.evaluate(([kind, lift, roll]) 
   swing();
 }, [kind, lift, roll]);
 const rest = (page) => page.evaluate(() => { window.waving = false; });
-
-async function enter(page, mode) {
-  await page.locator(`blood-xr button[data-mode="${mode}"]`).click();
-  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
-  await page.waitForTimeout(700);
-}
 
 // Where buttons are on a panel that hangs 1.05 m in front of eyes 1.6 m up.
 const HAND = [0.25, 1.25, -0.3];
@@ -186,8 +164,8 @@ test('a visitor plays a classic round with the mouse, from the menu to the resul
 
 test('two fingers are two blades', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t);
-  const finger = await page.context().newCDPSession(page);
-  const touch = (type, points) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x: x * WIDTH, y: y * HEIGHT, id })) });
+  const finger = await fingers(page);
+  const touch = (type, points) => finger(type, points.map(([x, y]) => ({ x: x * WIDTH, y: y * HEIGHT })));
   await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
   await page.waitForTimeout(400);
   await touch('touchStart', [[0.1, 0.9], [0.9, 0.9]]);

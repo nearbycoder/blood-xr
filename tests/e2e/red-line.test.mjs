@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { ask, onPage as placeOnPage, until, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -14,7 +14,7 @@ const LANTERN = [-0.47, 1.27, -0.66];
 const RIDE = [0.74, 1.84, -1.22];
 const FEZ = [-0.8, 1.37, -0.71];
 
-const ready = (page) => page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 60);
+const ready = (page) => page.waitForFunction(() => window.app?.frames > 60);
 
 /** What the ride itself would carry through a hot reload. */
 const ride = (page) => page.evaluate(() => {
@@ -22,27 +22,11 @@ const ride = (page) => page.evaluate(() => {
   return JSON.parse(text.match(/\{\\?"at\\?".*?\}/)[0].replaceAll('\\', ''));
 });
 
-const tool = (page, name, args = {}) => page.evaluate(([name, args]) => document.querySelector('blood-xr').app.x.command(JSON.stringify({ op: 'tool', name, args })), [name, args]);
-
 /** Where a place on the carriage is on the page, while it stands in the station, 6 m along the line. */
-const onPage = (page, [x, y, z]) => page.evaluate(([p, V]) => {
-  const { x: { input } } = document.querySelector('blood-xr').app;
-  const by = (m, v) => [0, 1, 2, 3].map((r) => m[r] * v[0] + m[r + 4] * v[1] + m[r + 8] * v[2] + m[r + 12] * v[3]);
-  const [cx, cy, , w] = by(input.slice(V + 16, V + 32), by(input.slice(V, V + 16), p));
-  return [(cx / w * 0.5 + 0.5) * innerWidth, (0.5 - cy / w * 0.5) * innerHeight];
-}, [[x, y, z - 6, 1], abi.IN_VIEWS]);
-
-async function until(what, seconds, message) {
-  const end = Date.now() + seconds * 1000;
-  while (Date.now() < end) {
-    if (await what()) return;
-    await new Promise((done) => setTimeout(done, 100));
-  }
-  assert.fail(`not within ${seconds} s: ${message}`);
-}
+const onPage = async (page, [x, y, z]) => Object.values(await placeOnPage(page, [x, y, z - 6]));
 
 test('red-line: a mouse looks about, puts on a hat, takes the lantern and rides', async (t) => {
-  const { page, errors, close } = await open('/demos/red-line/');
+  const { page, errors, close } = await visit('red-line');
   t.after(close);
   await ready(page);
   await page.waitForTimeout(800);
@@ -56,37 +40,37 @@ test('red-line: a mouse looks about, puts on a hat, takes the lantern and rides'
   await page.waitForTimeout(150);
   assert.equal((await ride(page)).go, 0);
   await page.mouse.click(...await onPage(page, FEZ));
-  await until(async () => (await ride(page)).hat === 4, 3, 'the fez is on');
+  await until(async () => (await ride(page)).hat === 4, 'the fez is on', 3000);
   await page.mouse.move(700, 330);
   await page.mouse.down();
   await page.mouse.move(400, 330, { steps: 8 });
   await page.mouse.up();
   await page.waitForTimeout(150);
   await page.mouse.click(...await onPage(page, LANTERN));
-  await until(async () => (await ride(page)).lantern === 1, 3, 'the lantern is in the hand');
+  await until(async () => (await ride(page)).lantern === 1, 'the lantern is in the hand', 3000);
 
   await page.mouse.click(...await onPage(page, RIDE));
-  await until(async () => (await ride(page)).at > 9, 12, 'the carriage rolls');
+  await until(async () => (await ride(page)).at > 9, 'the carriage rolls', 12000);
   await page.screenshot({ path: 'dist/shots/red-line-leaving.png' });
   // The keys are the lever as well.
   await page.keyboard.down('s');
   await page.waitForTimeout(200);
   await page.keyboard.up('s');
-  await until(async () => (await ride(page)).go === 0, 3, 'S pulls the lever back');
+  await until(async () => (await ride(page)).go === 0, 'S pulls the lever back', 3000);
   await page.keyboard.down('w');
   await page.waitForTimeout(200);
   await page.keyboard.up('w');
-  await until(async () => (await ride(page)).go === 1, 3, 'W pushes it ahead');
+  await until(async () => (await ride(page)).go === 1, 'W pushes it ahead', 3000);
 
   // Through every room, a moment in each.
   for (const name of ['gallery', 'banquet', 'mirrors', 'crypt', 'spider', 'organ', 'brink', 'run', 'cathedral']) {
-    await tool(page, 'scene', { name });
+    await ask(page, 'scene', { name });
     await page.waitForTimeout(700);
     await page.screenshot({ path: `dist/shots/red-line-${name}.png` });
     assert.equal((await ride(page)).home, 0);
   }
-  await tool(page, 'scene', { metres: 403.5 });
-  await until(async () => (await ride(page)).home === 1, 12, 'the carriage comes home');
+  await ask(page, 'scene', { metres: 403.5 });
+  await until(async () => (await ride(page)).home === 1, 'the carriage comes home', 12000);
   assert.equal((await ride(page)).rides, 1);
   await page.waitForTimeout(400);
 
@@ -100,7 +84,7 @@ test('red-line: a mouse looks about, puts on a hat, takes the lantern and rides'
 });
 
 test('red-line: a thumb on a phone looks about and starts the ride', async (t) => {
-  const { page, errors, close } = await open('/demos/red-line/', { viewport: { width: 390, height: 844 } });
+  const { page, errors, close } = await visit('red-line', { viewport: { width: 390, height: 844 } });
   t.after(close);
   await ready(page);
   await page.waitForTimeout(600);
@@ -130,13 +114,13 @@ test('red-line: a thumb on a phone looks about and starts the ride', async (t) =
   await touch('touchStart', x, y);
   await page.waitForTimeout(60);
   await touch('touchEnd');
-  await until(async () => (await ride(page)).at > 7, 10, 'the carriage rolls');
+  await until(async () => (await ride(page)).at > 7, 'the carriage rolls', 10000);
   assert.deepEqual(errors, []);
 });
 
 for (const kind of ['controllers', 'hands']) {
   test(`red-line: in a headset, ${kind} take the lever ahead and back`, async (t) => {
-    const { page, errors, close } = await open('/demos/red-line/', { headset: true });
+    const { page, errors, close } = await visit('red-line', { headset: true });
     t.after(close);
     await ready(page);
     await page.evaluate((kind) => {
@@ -164,11 +148,11 @@ for (const kind of ['controllers', 'hands']) {
       await put(to, false, 250);
     };
     await pull(KNOB_BACK, KNOB_AHEAD);
-    await until(async () => (await ride(page)).at > 7, 10, 'the carriage rolls');
+    await until(async () => (await ride(page)).at > 7, 'the carriage rolls', 10000);
     assert.equal((await ride(page)).go, 1);
     await page.screenshot({ path: `dist/shots/red-line-${kind}.png` });
     await pull(KNOB_AHEAD, KNOB_BACK);
-    await until(async () => (await ride(page)).go === 0, 4, 'and stops');
+    await until(async () => (await ride(page)).go === 0, 'and stops', 4000);
     await page.waitForTimeout(2500);
     const { at } = await ride(page);
     await page.waitForTimeout(300);
@@ -179,7 +163,7 @@ for (const kind of ['controllers', 'hands']) {
 
 for (const kind of ['controllers', 'hands']) {
   test(`red-line: in a headset, ${kind} wind the box and catch rings`, async (t) => {
-    const { page, errors, close } = await open('/demos/red-line/', { headset: true });
+    const { page, errors, close } = await visit('red-line', { headset: true });
     t.after(close);
     await ready(page);
     await page.evaluate((kind) => {
@@ -198,9 +182,9 @@ for (const kind of ['controllers', 'hands']) {
     await page.waitForFunction(() => document.querySelector('blood-xr').app.session);
     await page.waitForTimeout(1200);
     // The left hand has the handle on its side, as the right one would.
-    await tool(page, 'ride');
-    await tool(page, 'scene', { metres: 233.5, stay: 1.95 });
-    await tool(page, 'ride');
+    await ask(page, 'ride');
+    await ask(page, 'scene', { metres: 233.5, stay: 1.95 });
+    await ask(page, 'ride');
     await page.waitForTimeout(500);
     const stay = async () => (await ride(page)).stay2;
     const wind = (a, pressed) => page.evaluate(([a, pressed]) => window.put('left', [-0.325, 1.34 + 0.115 * Math.cos(a), -0.87 - 0.115 * Math.sin(a)], pressed), [a, pressed]);
@@ -215,10 +199,10 @@ for (const kind of ['controllers', 'hands']) {
     await wind(0, false);
 
     // Then both hands out at the sides, all the way down.
-    await tool(page, 'scene', { metres: 250 });
-    await tool(page, 'ride');
+    await ask(page, 'scene', { metres: 250 });
+    await ask(page, 'ride');
     await page.evaluate(() => { window.put('left', [-0.62, 1.42, -0.35], false); window.put('right', [0.62, 1.42, -0.35], false); });
-    await until(async () => (await ride(page)).at > 304, 20, 'the run is over');
+    await until(async () => (await ride(page)).at > 304, 'the run is over', 20000);
     const bits = (await ride(page)).rings.toString(2).replaceAll('0', '').length;
     assert.ok(bits >= 6, `${bits} rings`);
     await page.screenshot({ path: `dist/shots/red-line-rings-${kind}.png` });

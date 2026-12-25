@@ -7,11 +7,7 @@ struct Player {
     w: bxr.World
     g: Game
     f: bxr.input.Frame
-    out: Vec<u32>
-    inst: Vec<f32>
-    draws: Vec<u32>
-    events: Vec<u32>
-    env: Vec<f32>
+    s: bxr.stage.Stage
     /// Where each hand was, in the world.
     was: [math.Vec3; 2]
 }
@@ -19,38 +15,22 @@ struct Player {
 fn player(mode: u32) -> Player {
     let w = bxr.World.new()
     let g = setup(mut w)
-    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
-    let f = bxr.input.Frame.decode(blank)
-    f.mode = mode
-    f.beat = bxr.abi.NO_BEAT
-    f.view_count = 1
-    f.head = bxr.input.Pose { pos: v3(0.0, 1.6, 0.0), rot: if mode == bxr.abi.MODE_FLAT { math.Quat.from_rotation_x(-0.33) } else { math.Quat.IDENTITY } }
-    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 200.0) }
+    let f = bxr.stage.person(mode, 1.6, 72.0)
+    if mode == bxr.abi.MODE_FLAT { f.head.rot = math.Quat.from_rotation_x(-0.33) }
     for i in 0..2u64 {
-        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
-        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
         f.hands[i].grip = bxr.input.Pose { pos: v3(if i == 0 { -0.25 } else { 0.25 }, 0.95, -0.15), rot: math.Quat.from_rotation_x(-0.9) }
         f.hands[i].aim = f.hands[i].grip
     }
-    let p = Player {
-        w, g, f
-        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0)
-        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0)
-        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0), was: [math.Vec3.ZERO; 2]
-    }
+    let p = Player { w, g, f, s: bxr.stage.Stage.new(), was: [math.Vec3.ZERO; 2] }
     for _ in 0..30u64 { p.tick() }
     p
 }
 
 /// One frame, as `exports.blood` runs it.
 fn Player.tick(mut p: Player) {
-    p.f.dt = TICK
-    p.f.time += TICK
-    let f = p.f
-    p.w.rig.apply(mut f)
-    p.w.begin()
+    let f = p.s.begin(mut p.w, mut p.f)
     update(mut p.g, mut p.w, f)
-    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+    p.s.finish(mut p.w, f)
 }
 fn Player.wait(mut p: Player, seconds: f32) { for _ in 0..(seconds / TICK).to_u64() { p.tick() } }
 
@@ -81,10 +61,7 @@ fn Player.swing_at(mut p: Player, i: u64, turn: f32, back: f32) {
     }
 }
 
-fn Player.trigger(mut p: Player, i: u64, on: bool) {
-    p.f.hands[i].trigger = if on { 1.0 } else { 0.0 }
-    p.f.hands[i].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
-}
+fn Player.trigger(mut p: Player, i: u64, on: bool) { bxr.stage.trigger(mut p.f, i, on) }
 fn Player.tap(mut p: Player, i: u64, button: u32) {
     p.f.hands[i].buttons = button
     p.tick()
@@ -114,8 +91,7 @@ fn Player.press(mut p: Player, act: Act) {
 }
 fn Player.point_page(mut p: Player, to: Option<math.Vec3>) {
     let .Some(at) = to else { assert false; return }
-    let d = p.f.head.rot.conjugate().mul_vec3(p.w.rig.to_room(bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }).pos.sub(p.f.head.pos))
-    p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+    bxr.stage.cursor(mut p.f, p.w.rig, at)
 }
 
 test "a swing in a headset strikes the first ball, straight away, with either hand" {
@@ -490,8 +466,8 @@ fn heaviest(mut p: Player, id: u64) -> (u32, u32) {
         p.f.head.rot = q
         p.f.views[0].view = math.Mat4.from_quat(q.conjugate()).mul(math.Mat4.from_translation(p.f.head.pos.neg()))
         for _ in 0..3u64 { p.tick() }
-        most = std.num.max(most, p.out[bxr.abi.OUT_DRAWS])
-        triangles = std.num.max(triangles, p.out[bxr.abi.OUT_TRIANGLES])
+        most = std.num.max(most, p.s.out[bxr.abi.OUT_DRAWS])
+        triangles = std.num.max(triangles, p.s.out[bxr.abi.OUT_TRIANGLES])
     }
     p.f.head.rot = math.Quat.IDENTITY
     (most, triangles)

@@ -15,7 +15,6 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
     test(edit ? `${name} has a build that can be changed by hand` : `${name} is published so that nothing can change it`, (t) => {
       const { out, bytes } = publish(name, `dist/published/${name}${edit ? '.edit' : ''}.wasm`, { edit });
       const wasm = readFileSync(out);
-      t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
       assert.deepEqual(checkWasm(wasm, { edit }), []);
       // The largest today is atrium: 820 KB, and 1664 KB to change, of which 76 KB is for rules without code. Packing a running world for the
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
@@ -28,7 +27,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // Nine Pints is nine holes with a shape and a rule of its own each: 1095 KB, and 1815 KB to change.
       // Dry Fire has the works, parts and sounds of twelve guns.
       const most = { playground: [1856, 2464], crusher: [912, 1744], nightwatch: [1056, 1808], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
-      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
+      const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
+      t.diagnostic(`${name}: ${kb(bytes)}, ${kb(gzipSync(wasm).length)} gzipped, ${kb(most[+edit] * 1024 - bytes)} of room left under ${most[+edit]} KB`);
+      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes. \`node tools/live/publish.mjs ${name}${edit ? ' --edit' : ''} --symbols\` says what they are`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });

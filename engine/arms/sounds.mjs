@@ -1,11 +1,10 @@
 // Makes the sounds of guns, flesh, brass and the dead, and writes them into sounds.blood as data URLs, so
 // that a module needs no files beside it: node engine/arms/sounds.mjs
-import { writeFileSync } from 'node:fs';
-import { finish, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
+import { modes, noise, RATE, thump } from '../../host/audio/dsp.js';
+import { bakeText } from '../../tools/sounds.mjs';
 
 // A module hands the host at most 4 KB of text at a time, so each sound is 8-bit and keeps only the
 // samples a second it needs. The sharpest attacks come from the engine's own sounds, played with these.
-const LIMIT = 4096;
 
 /** A throat: a buzz whose pitch follows `hz(t)`, heard through two formants that move. */
 function throat(out, random, { at = 0, length, hz, gain, from, to, breath = 0.3, rattle = 0 }) {
@@ -150,40 +149,4 @@ const SOUNDS = {
   },
 };
 
-/** Keeps the samples a lower rate needs, after taking out what it can't hold. */
-function thin(x, rate) {
-  const by = RATE / rate;
-  const half = Math.ceil(by * 12);
-  return Float32Array.from({ length: Math.floor(x.length / by) }, (_, i) => {
-    const middle = i * by;
-    let sum = 0;
-    for (let k = Math.max(0, Math.ceil(middle - half)); k <= Math.min(x.length - 1, middle + half); k++) {
-      const d = k - middle;
-      const sinc = Math.abs(d) > 1e-6 ? Math.sin((Math.PI * d * 0.92) / by) / (Math.PI * d) : 0.92 / by;
-      sum += x[k] * sinc * (0.5 + 0.5 * Math.cos((Math.PI * d) / (half + 1)));
-    }
-    return sum;
-  });
-}
-
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length, 40);
-  x.forEach((v, i) => b.writeUInt8(Math.max(0, Math.min(255, Math.round(128 + v * 127))), 44 + i));
-  return b;
-}
-
-let text = '/// Written by sounds.mjs.\nnamespace bxr.arms\n';
-for (const [name, { says, rate, length, level, make }] of Object.entries(SOUNDS)) {
-  // 3010 samples are what fits.
-  const out = seconds(Math.min(length, 3010 / rate));
-  make(out, seeded(name.length * 7919 + name.charCodeAt(0)));
-  const url = `data:audio/wav;base64,${wav(thin(finish(out, level), rate), rate).toString('base64')}`;
-  if (url.length > LIMIT) throw new Error(`${name} is ${url.length} bytes of text, over ${LIMIT}`);
-  text += `\n/// ${says}\nconst ${name}: str = "${url}"\n`;
-  console.log(name, url.length);
-}
-writeFileSync(new URL('./sounds.blood', import.meta.url), text);
+bakeText(import.meta.url, 'bxr.arms', SOUNDS, { most: 3010 });
