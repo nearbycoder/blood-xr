@@ -1,0 +1,148 @@
+/// Midnight: the sun goes, stars and a paper moon come out, and a lantern hangs over the hole that is played.
+namespace nine_pints
+
+const STARS: u64 = 240
+/// Seconds from day to night and back.
+const NIGHTFALL: f32 = 2.4
+/// How far the lantern's light reaches, in metres.
+const LANTERN_REACH: f32 = 13.0
+/// Inside the fog's end and in front of the town, which stands 39 metres away.
+const SKY_AT: f32 = 38.0
+
+pub struct Night {
+    /// 0 by day, 1 at night, and between them while it changes.
+    pub dusk: f32 = 0.0
+    stars: bxr.Batch
+    moon: bxr.Entity
+    town: bxr.MaterialId
+    /// The painted pictures: signs and fence.
+    art: bxr.MaterialId
+    /// Where the lantern hangs.
+    pub lantern: math.Vec3 = math.Vec3.ZERO
+    /// The still paints take light from the lantern now.
+    lit: bool = false
+    ready: bool = false
+}
+
+pub fn Night.new(mut w: bxr.World, town: bxr.MaterialId, art: bxr.MaterialId) -> Night {
+    let disc = bxr.geo.soft_disc(0.0)
+    let stars = w.spawn_batch(w.mesh(disc), w.material(bxr.halo(v3(1.5, 1.9, 2.8), 1.6)), STARS)
+    for i in 0..STARS {
+        let a = i.to_f32() * 2.39996
+        // More of them low down, where people look, and none before the hills.
+        let up = 0.225 + 0.74 * std.f32.pow(bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 1)), 1.9)
+        let level = std.f32.sqrt(1.0 - up * up)
+        let (s, c) = std.f32.sin_cos(a)
+        let big = 0.075 + 0.13 * std.f32.pow(bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 2)), 3.0)
+        w.put(stars, i, v3(s * level, up, c * level).scale(SKY_AT), math.Quat.IDENTITY, math.Vec3.splat(big))
+        w.put_param(stars, i, 2.2 * bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 3)))
+    }
+    w.show_first(stars, 0)
+    // Cut out of card, as the town is, and hung where the light on the holes comes from.
+    let paper = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED, color: v3(2.6, 2.35, 1.75) })
+    let moon = w.spawn_hidden(w.mesh(crescent()), paper)
+    let at = SUN.neg().normalize_or_zero().scale(SKY_AT)
+    w.set_pos(moon, at)
+    w.set_rot(moon, bxr.ui.facing(at, v3(0.0, 1.6, 0.0)))
+    w.set_scale(moon, math.Vec3.splat(3.1))
+    Night { stars, moon, town, art }
+}
+
+/// A moon one metre across the middle of its bow, which faces +Z.
+fn crescent() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 28
+    for i in 0..=n {
+        let a = -2.15 + 4.30 * i.to_f32() / n.to_f32()
+        let (s, c) = std.f32.sin_cos(a)
+        // The inner edge is a circle of the same height, moved to one side.
+        let u = std.f32.cos(a / 2.15 * std.f32.HALF_PI)
+        let _ = m.vertex(v3(c, s, 0.0), math.Vec3.Z, 1.0, 0.0)
+        let _ = m.vertex(v3(c - 0.62 * u, s * (1.0 - 0.06 * u), 0.0), math.Vec3.Z, 1.0, 0.0)
+    }
+    for i in 0..n.to_u32() {
+        let a = i * 2
+        m.triangle(a, a + 2, a + 3)
+        m.triangle(a, a + 3, a + 1)
+    }
+    m
+}
+
+/// Whether the lantern may shine on it: what is painted, and no words or panels.
+priv fn takes(m: bxr.Material) -> bool {
+    let odd = bxr.abi.MATF_BLEND | bxr.abi.MATF_ADDITIVE
+    (m.shade == bxr.abi.SHADE_MADE || m.shade == bxr.abi.SHADE_LIT) && m.flags & odd == 0
+}
+
+/// The graphics card needs other programs for the lantern's light. Asked for as soon as there may be a midnight
+/// at all, they are there when it comes. One material of each kind is enough to ask.
+pub fn Night.prepare(mut n: Night, mut w: bxr.World) {
+    if n.ready { return }
+    n.ready = true
+    let all = w.material_count()
+    for i in 0..all {
+        let m = w.material_at(bxr.MaterialId { raw: i.to_u32() })
+        if !takes(m) || m.flags & bxr.abi.MATF_LAMP != 0 { continue }
+        let twin = bxr.Material { flags: m.flags | bxr.abi.MATF_LAMP, ..m }
+        let known = false
+        for k in all..w.material_count() { if same_program(w.material_at(bxr.MaterialId { raw: k.to_u32() }), twin) { known = true; break } }
+        if !known { let _ = w.material(twin) }
+    }
+}
+
+priv fn same_program(a: bxr.Material, b: bxr.Material) -> bool {
+    a.shade == b.shade && a.flags == b.flags && (a.texture == 0) == (b.texture == 0) && (a.shade != bxr.abi.SHADE_MADE || a.params.y == b.params.y)
+}
+
+/// Turns the lantern's light on or off for everything that is painted.
+priv fn Night.paint(mut n: Night, mut w: bxr.World, on: bool) {
+    if n.lit == on { return }
+    if on { n.prepare(mut w) }
+    n.lit = on
+    for i in 0..w.material_count() {
+        let id = bxr.MaterialId { raw: i.to_u32() }
+        let m = w.material_at(id)
+        if takes(m) { w.update_material(id, bxr.Material { flags: if on { m.flags | bxr.abi.MATF_LAMP } else { m.flags & (bxr.abi.MATF_LAMP ^ 0xffff_ffff) }, ..m }) }
+    }
+}
+
+/// `night` is where it should go, and `hang` where the lantern should: over what is played, in a place of size `k`.
+/// Only an `open` place has a sky. With `now` it is all there at once.
+pub fn Night.step(mut n: Night, mut w: bxr.World, night: bool, hang: math.Vec3, k: f32, open: bool, dt: f32, now: bool = false) {
+    let to: f32 = if night { 1.0 } else { 0.0 }
+    let was = n.dusk
+    n.dusk = if now || was == to { to } else if to > was { smaller(was + dt / NIGHTFALL, 1.0) } else { larger(was - dt / NIGHTFALL, 0.0) }
+    let fresh = now || n.dusk != was
+    n.paint(mut w, n.dusk > 0.0)
+    if fresh { w.show_first(n.stars, if n.dusk > 0.35 && open { STARS } else { 0 }); w.set_shown(n.moon, n.dusk > 0.35 && open); evening(mut w, n.town, n.dusk)
+        // The bulbs round a sign light it.
+        let m = w.material_at(n.art)
+        w.update_material(n.art, bxr.Material { color: math.Vec3.ONE.lerp(v3(2.6, 2.1, 1.6), n.dusk), ..m })
+    }
+    if n.dusk == 0.0 { w.env.lamp = bxr.Lamp {}; return }
+    // It floats after the player from hole to hole.
+    n.lantern = if now || k < 0.9 || n.lantern == math.Vec3.ZERO { hang } else { n.lantern.lerp(hang, 1.0 - std.f32.exp(-dt * 2.2)) }
+    let glow = n.kindled()
+    // Nearer to what it lights on a table, so that much weaker.
+    let less = (9.6 * k * k + 0.12) / (9.6 + 0.12)
+    w.env.lamp = bxr.Lamp { pos: n.lantern, reach: LANTERN_REACH * k, color: v3(40.0, 20.5, 8.6).scale(glow * less) }
+}
+
+/// How far the lantern is lit. It waits until it is nearly dark, and catches with a flicker.
+pub fn Night.kindled(n: Night) -> f32 {
+    let u = ramp(0.55, 1.0, n.dusk)
+    if u >= 1.0 { return 1.0 }
+    u * (0.7 + 0.3 * std.f32.sin(u * 34.0))
+}
+
+/// The light of a round: the last of the sun, or the moon once it is past midnight.
+fn evening(mut w: bxr.World, town: bxr.MaterialId, dusk: f32) {
+    w.env.sun_dir = SUN
+    w.env.exposure = 1.05
+    w.env.sun_color = v3(3.2, 1.95, 1.12).lerp(v3(0.20, 0.32, 0.72), dusk)
+    w.env.sky_top = v3(0.010, 0.115, 0.22).lerp(v3(0.003, 0.006, 0.030), dusk)
+    w.env.sky_horizon = v3(1.05, 0.31, 0.16).lerp(v3(0.055, 0.045, 0.200), dusk)
+    w.env.sky_ground = v3(0.22, 0.09, 0.09).lerp(v3(0.030, 0.018, 0.055), dusk)
+    let m = w.material_at(town)
+    w.update_material(town, bxr.Material { color: v3(0.95, 0.85, 0.95).lerp(v3(0.20, 0.17, 0.38), dusk), ..m })
+}

@@ -254,6 +254,31 @@ test('after a full round there is one after midnight, with a card of its own', {
   assert.deepEqual(errors, []);
 });
 
+test('two take turns at a hole, and the round of whoever plays alone is left as it was', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { frames: 40, saves: { card: '2 2 2 0 0 0 0 0 0', 'best round': '21' } });
+  await page.waitForTimeout(500);
+  // The third row is how many play.
+  await click(page, 0.27, 0.548);
+  await until(page, 'Player 1 of 2 plays');
+  await page.waitForTimeout(400);
+  await click(page, 0.27, 0.4125);
+  await until(page, 'On hole 1');
+  await page.waitForTimeout(900);
+  await shot(page, 'player-1');
+  await ask(page, 'putt', { speed: 3.28, left: 0.5 });
+  await until(page, 'Strokes   1: 1   2: 0', 30_000);
+  await page.waitForTimeout(6200);
+  await shot(page, 'pass');
+  await page.keyboard.press('Enter');
+  await until(page, 'On hole 1, The Long Gut, par 2, after 0 strokes. Player 2 of 2 plays');
+  await page.waitForTimeout(900);
+  await shot(page, 'player-2');
+  assert.equal(await page.evaluate(() => window.saved('card')), '2 2 2 0 0 0 0 0 0');
+  await ask(page, 'players', { number: 1 });
+  assert.match(await said(page), /3 of 9 holes in 6 strokes.*Best round 21/);
+  assert.deepEqual(errors, []);
+});
+
 test('in the player’s own room a hole stands on the table', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
   await enter(page, 'ar');

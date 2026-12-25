@@ -1,0 +1,136 @@
+namespace nine_pints
+
+/// Painted things that the lamp lights, and those it doesn't. A shadow takes no light.
+priv fn lamplit(w: bxr.World) -> (u64, u64) {
+    let on: u64 = 0
+    let off: u64 = 0
+    for i in 0..w.material_count() {
+        let m = w.material_at(bxr.MaterialId { raw: i.to_u32() })
+        if m.shade != bxr.abi.SHADE_MADE || m.flags & bxr.abi.MATF_BLEND != 0 { continue }
+        if m.flags & bxr.abi.MATF_LAMP != 0 { on += 1 } else { off += 1 }
+    }
+    (on, off)
+}
+
+test "a lantern hangs over the hole after midnight, and by day nothing pays for it" {
+    let p = player(bxr.abi.MODE_VR)
+    assert p.w.env.lamp.reach == 0.0 && lamplit(p.w).0 == 0
+    let day = p.w.env.sky_horizon
+    let before = p.w.material_count()
+    p.g.card.best_round = 21
+    p.g.night = false
+    obey(mut p.g, mut p.w, p.f, .Midnight)
+    p.wait(0.5)
+    // It falls, it isn't switched off.
+    assert p.g.dark.dusk > 0.1 && p.g.dark.dusk < 0.5 && p.g.dark.kindled() == 0.0
+    p.wait(4.0)
+    assert p.g.dark.dusk == 1.0 && p.g.dark.kindled() == 1.0
+    assert p.w.env.sky_horizon.length() < day.length() * 0.4
+    let (on, off) = lamplit(p.w)
+    assert on > 20 && off == 0
+    // One twin of each kind of paint is enough to have the programs made.
+    assert p.w.material_count() - before < 16
+    // It stays lit: no frame may flicker.
+    for _ in 0..40u64 { p.tick(); assert p.g.dark.dusk == 1.0 }
+    for id in [GUT, EAR, BRAIN] {
+        go_to(mut p.g, mut p.w, id)
+        p.wait(4.0)
+        let at = p.g.spot.local(p.w.env.lamp.pos)
+        assert at.x.abs() < 1.6 && at.y > 2.6 && at.y < 4.5 && at.z < 0.0 && at.z > -6.0
+    }
+    // His face takes the light too, whatever colour it has by now.
+    p.g.pints = 6.0
+    p.wait(3.0)
+    assert lamplit(p.w).1 == 0
+    let had = std.perf.heap_allocs()
+    p.wait(1.0)
+    assert std.perf.heap_allocs() == had
+    obey(mut p.g, mut p.w, p.f, .Midnight)
+    p.wait(3.0)
+    assert p.w.env.lamp.reach == 0.0 && p.w.env.sky_horizon == day
+    let twins = lamplit(p.w).0
+    assert twins == 0
+}
+
+test "a visit that begins at night begins in the dark" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.w.restore("best round", "20")
+    p.w.restore("midnight", "1")
+    recall(mut p.g, mut p.w)
+    assert p.g.night && p.g.dark.dusk == 1.0 && p.w.env.lamp.reach > 0.0
+}
+
+/// Where the middle of a balloon is on the page, and how far it reaches, from -1 to 1.
+priv fn on_page(p: Player, b: Balloon) -> (math.Vec2, math.Vec2) {
+    let (half, tall) = p.f.half_view()
+    let head = p.w.rig.to_world(p.f.head)
+    let l = head.rot.inverse().mul_vec3(b.at.sub(head.pos))
+    let r = b.half().scale(b.zoom / -l.z)
+    (v2(l.x / -l.z / half, l.y / -l.z / tall), v2(r.x / half, r.y / tall))
+}
+
+fn speaks(narrow: bool) {
+    let p = player(bxr.abi.MODE_FLAT)
+    if narrow { p.f.views[0].proj.x_axis.x = p.f.views[0].proj.y_axis.y * 844.0 / 390.0 } 
+    let (half, _) = p.f.half_view()
+    assert narrow == (half < 0.55)
+    go_to(mut p.g, mut p.w, RIBS)
+    p.wait(1.0)
+    p.finish(RIBS)
+    let seen: u64 = 0
+    for _ in 0..700u64 {
+        p.tick()
+        if p.g.speaks <= 0.4 || p.g.speaks > 2.0 || !p.g.beholds() { continue }
+        seen += 1
+        let (at, r) = on_page(p, p.g.voice)
+        // All of it is on the page, and nothing of it over the panel below or beside him.
+        assert at.x - r.x > -1.0 && at.x + r.x < 1.0 && at.y + r.y < 1.0
+        assert p.g.voice.at.distance(p.w.rig.to_world(p.f.head).pos) < 2.7
+        if p.g.menu.up() {
+            let head = p.w.rig.to_world(p.f.head)
+            let l = head.rot.inverse().mul_vec3(p.g.menu.pose.pos.sub(head.pos))
+            let e = p.g.menu.extent()
+            let (_, tall) = p.f.half_view()
+            let top = (l.y + e.y * 0.5) / -l.z / tall
+            let side = (l.x + e.x * 0.5) / -l.z / half
+            assert if narrow { top < at.y - r.y } else { side < at.x - r.x }
+        }
+    }
+    assert seen > 80
+}
+test "what he says can be read on a wide page" { speaks(false) }
+test "what he says can be read on a phone" { speaks(true) }
+
+test "a hint stands clear of the club, whichever hand has it" {
+    for left in [false, true] {
+        let p = player(bxr.abi.MODE_VR)
+        if left { obey(mut p.g, mut p.w, p.f, .LeftHanded) }
+        p.f.head.rot = math.Quat.from_rotation_x(-0.9)
+        p.wait(1.0)
+        assert p.g.hint.zoom > 0.0
+        let ball = p.g.spot.point(p.g.table.ball.pos)
+        let right = p.w.rig.to_world(p.f.head).rot.mul_vec3(math.Vec3.X)
+        let to = p.g.hint.at.sub(ball).dot(right)
+        assert if left { to < -0.05 } else { to > 0.05 }
+    }
+}
+
+priv fn burning(p: Player) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.g.park.bulbs.len() { if p.w.batch_entity(p.g.park.bulbs, i) is .Some(e) { if p.w.shown(e) { n += 1 } } }
+    n
+}
+test "on a table the bulbs of its hole burn, and back in the fairground all of them" {
+    let p = player(bxr.abi.MODE_AR)
+    go_to(mut p.g, mut p.w, TEETH)
+    p.wait(0.5)
+    let n = p.g.organs[TEETH].bulbs.len()
+    assert n > 10 && burning(p) == n
+    let on = p.w.positions(p.g.park.bulbs)
+    for i in 0..n { assert on[i].distance(p.g.spot.pos) < 1.4 }
+    p.f.mode = bxr.abi.MODE_VR
+    p.wait(0.5)
+    assert burning(p) == p.g.park.places.len()
+    let back = p.w.positions(p.g.park.bulbs)
+    for i in 0..n { assert back[i] == p.g.park.places[i] }
+}
