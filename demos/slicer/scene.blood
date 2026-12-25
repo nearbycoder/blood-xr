@@ -15,8 +15,8 @@ pub struct Mood {
     pub surge: f32 = 0.0
     /// Seconds since it did.
     pub since: f32 = 99.0
-    /// What old glass looks like with only the night behind it.
-    pub dusk: math.Vec3 = math.Vec3 { x: 0.34, y: 0.22, z: 1.0 }
+    /// What the moonlight leans towards, see `dusk_of`.
+    pub dusk: math.Vec3 = math.Vec3 { x: 0.82, y: 0.90, z: 1.0 }
     /// A beat fell in this frame.
     pub struck: bool = false
     /// Height of a melody note that fell in this frame, 1 to 5, or 0.
@@ -32,18 +32,6 @@ pub struct Mood {
     pub dread: f32 = 0.0
 }
 
-const BAYS: u64 = 9
-const BAY: f32 = 7.0
-/// Columns stand this far to each side, and the walls this far.
-const AISLE: f32 = 5.0
-const WALL: f32 = 9.0
-const PIER: f32 = 11.0
-/// The far wall, with the round window that frames the eclipse.
-const END: f32 = -58.0
-const ROSE: f32 = 11.4
-/// Where the eclipse is seen through the far wall.
-const EYELET: f32 = 14.9
-const CLEAR: f32 = 7.3
 pub const MOON: math.Vec3 = math.Vec3 { x: 0.0, y: 24.6, z: -100.0 }
 pub const DISC: f32 = 11.2
 /// Where the light round the disc is drawn, as a share of the way to the moon: close enough that the
@@ -55,14 +43,22 @@ const GLARE: math.Vec3 = math.Vec3 { x: 0.0, y: 20.92, z: -84.0 }
 pub const FACE: math.Vec3 = math.Vec3 { x: 0.0, y: 16.1, z: -63.0 }
 pub const ROUND_FACE: f32 = 7.06
 
+/// How many candles float on the flood, and their wax.
+pub const CANDLES: u64 = 34
+const WAX: math.Vec3 = math.Vec3 { x: 1.0, y: 0.34, z: 0.12 }
+
 pub struct Scene {
     parts: Vec<bxr.Entity>
-    stones: [bxr.Entity; 3]
+    stones: [bxr.Entity; 2]
+    /// What the moon makes of the left windows, on the flood, and its shafts in the mist.
+    casts: Vec<bxr.Entity>
+    shafts: Vec<bxr.Entity>
     flood: bxr.Entity
     under: bxr.Entity
     disc: bxr.Entity
     low_disc: bxr.Entity
-    candles: Vec<bxr.Entity>
+    /// Candles that float on the flood: across, how high they stand, and along.
+    candles: Vec<math.Vec3>
     panes: Vec<bxr.Entity>
     /// Light in each pair of bays, set off by the melody and dying away.
     lit: [f32; 9]
@@ -74,12 +70,10 @@ pub struct Scene {
     stars: Vec<math.Vec3>
 }
 
-priv fn pier_z(i: u64) -> f32 { 1.5 - i.to_f32() * BAY }
-
 pub fn Scene.new(mut w: bxr.World, k: Kit) -> Scene {
     let rng = bxr.anim.Rng.new(5)
-    let stone = nave(mut rng)
-    let below = stone.transformed(math.Transform.from_scale_rotation_translation(
+    let stone = nave(true)
+    let below = nave(false).transformed(math.Transform.from_scale_rotation_translation(
         math.Vec3.new(1.0, -1.0, 1.0), math.Quat.IDENTITY, math.Vec3.ZERO))
     let parts: Vec<bxr.Entity> = []
     let above = w.spawn(w.mesh(move stone), k.stone, math.Vec3.ZERO)
@@ -87,15 +81,11 @@ pub fn Scene.new(mut w: bxr.World, k: Kit) -> Scene {
     let under = w.spawn(w.mesh(move below), k.stone, math.Vec3.new(0.0, 2.0 * WATER, 0.0))
     parts.push(above)
     parts.push(under)
-    let flood = w.spawn(w.mesh(swell()), k.flood, math.Vec3.new(0.0, WATER, 0.0))
+    let flood = w.spawn(w.mesh(bxr.geo.plane(60.0, 130.0)), k.flood, math.Vec3.new(0.0, WATER, -30.0))
     w.set_name(flood, "flood")
+    // Below 0 it is water all over, and not one ring.
+    w.set_param(flood, -1.0)
     parts.push(flood)
-    let step = w.spawn(w.mesh(bxr.geo.lathe([
-        math.Vec2.new(1.62, -1.2), math.Vec2.new(1.62, -0.17), math.Vec2.new(1.58, -0.14), math.Vec2.new(1.34, -0.14)
-        math.Vec2.new(1.34, -0.03), math.Vec2.new(1.31, 0.0), math.Vec2.new(0.0, 0.0)
-    ], 8, 0.3)), k.stone, math.Vec3.ZERO)
-    w.set_name(step, "step")
-    parts.push(step)
     let disc = w.spawn(w.mesh(bxr.geo.cylinder(1.0, 0.1, 96)), k.black, FACE)
     w.set_rot(disc, math.Quat.from_rotation_x(std.f32.HALF_PI))
     w.set_scale(disc, math.Vec3.new(ROUND_FACE, 1.0, ROUND_FACE))
@@ -106,28 +96,58 @@ pub fn Scene.new(mut w: bxr.World, k: Kit) -> Scene {
     w.set_scale(low_disc, w.scale(disc))
     parts.push(low_disc)
 
-    // Glass, and the blood that climbs in it, on both walls and in the flood.
+    // Glass on both walls and in the flood. Its colours and its light are in the mesh.
     let panes: Vec<bxr.Entity> = []
-    let rows = [w.mesh(row_of_panes(mut rng)), w.mesh(row_of_panes(mut rng))]
-    let arch = w.mesh(arch_of_panes(mut rng))
-    let glass = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, params: math.Vec4.new(0.0001, 1.0, 1.3, 0.0), emissive: math.Vec3.splat(2.2) })
-    // For each window and its image: six rows from the sill up, and the arch.
+    let rows = two_rows(mut rng)
+    let arch = arch_of_panes(mut rng)
+    let row = STRAIGHT / (PANES - 1).to_f32()
+    let whole: Vec<(bxr.geo.Mesh, f32, f32)> = []
+    for part in 0..PANES - 1 { whole.push((rows.clone(), part.to_f32() * row, row)) }
+    whole.push((arch.clone(), STRAIGHT, ARCH))
+    let light = cast_of(whole)
+    let glass = w.material(bxr.Material { shade: bxr.abi.SHADE_WORN, roughness: 0.35, color: math.Vec3.ONE, emissive: math.Vec3.ZERO })
+    let row_mesh = w.mesh(rows.clone())
+    let arch_mesh = w.mesh(arch.clone())
+    // For each window and its image: three pairs of rows from the sill up, and the arch.
     for i in 0..BAYS * 4 * PANES {
         let part = i % PANES
-        panes.push(w.spawn(if part == PANES - 1 { arch } else { rows[(part + i / PANES) % 2] }, glass, math.Vec3.ZERO))
+        panes.push(w.spawn(if part == PANES - 1 { arch_mesh } else { row_mesh }, glass, math.Vec3.ZERO))
     }
     for e in panes { parts.push(e) }
+    let cast = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WORN, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 2
+        roughness: 0.9, color: math.Vec3.splat(0.24)
+    })
+    let patch = w.mesh(light)
+    let casts: Vec<bxr.Entity> = []
+    for i in 0..CASTS { casts.push(w.spawn(patch, cast, math.Vec3.new(0.0, WATER, bay_middle(i.to_i32() + 1)))) }
+    for e in casts { parts.push(e) }
+    let quad = bxr.geo.Mesh.new()
+    for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { let _ = quad.vertex(math.Vec3.new(x - 0.5, y, 0.0), math.Vec3.Z, x, y) }
+    quad.triangle(0, 1, 2)
+    quad.triangle(0, 2, 3)
+    let shaft = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 2
+        color: math.Vec3.new(0.013, 0.022, 0.050), params: math.Vec4.new(0.05, 0.45, 0.7, 1.5)
+    })
+    let beam = w.mesh(quad)
+    let shafts: Vec<bxr.Entity> = []
+    let down = MOONWARD.neg().normalize_or_zero()
+    for i in 0..CASTS {
+        let e = w.spawn(beam, shaft, math.Vec3.new(-WALL + 0.3, 7.6, bay_middle(i.to_i32() + 1)))
+        w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.Y, down))
+        w.set_scale(e, math.Vec3.new(2.6, 12.0, 3.4))
+        w.set_param(e, i.to_f32())
+        shafts.push(e)
+        parts.push(e)
+    }
 
-    let candles: Vec<bxr.Entity> = []
-    let wax = w.material(bxr.Material { roughness: 0.6, color: math.Vec3.new(0.10, 0.065, 0.040), emissive: math.Vec3.new(0.030, 0.008, 0.002) })
-    let stick = w.mesh(bxr.geo.cylinder(0.045, 1.0, 10))
-    for i in 0..34u64 {
+    let candles: Vec<math.Vec3> = []
+    for i in 0..CANDLES {
         let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
         let z = -3.2 - (i / 2).to_f32() * 2.5 + rng.range(-0.8, 0.8)
-        let e = w.spawn(stick, wax, math.Vec3.new(side * rng.range(2.5, 3.9), WATER, z))
-        w.set_scale(e, math.Vec3.new(1.0, rng.range(0.16, 0.42), 1.0))
-        candles.push(e)
-        parts.push(e)
+        let x = side * rng.range(2.5, 3.9)
+        candles.push(math.Vec3.new(x, rng.range(0.09, 0.17), z))
     }
     let stars: Vec<math.Vec3> = []
     for _ in 0..70u64 {
@@ -136,7 +156,7 @@ pub fn Scene.new(mut w: bxr.World, k: Kit) -> Scene {
         let (sin, cos) = std.f32.sin_cos(a)
         stars.push(math.Vec3.new(sin * std.f32.cos(up), std.f32.sin(up), -cos * std.f32.cos(up)).scale(80.0))
     }
-    Scene { parts, stones: [above, under, step], flood, under, disc, low_disc, candles, panes, lit: [0.0; 9], dim: 0.0, next: 0, shown: true, time: 0.0, stars }
+    Scene { parts, casts, shafts, stones: [above, under], flood, under, disc, low_disc, candles, panes, lit: [0.0; 9], dim: 0.0, next: 0, shown: true, time: 0.0, stars }
 }
 
 /// In AR the room is the scene, and only the eclipse comes with the player.
@@ -145,217 +165,9 @@ pub fn Scene.show(mut s: Scene, mut w: bxr.World, on: bool) {
     for e in s.parts { w.set_shown(e, on) }
 }
 
-// ── Stone ──────────────────────────────────────────────────────────────────────────────────────
-
-/// Everything that stands, in one mesh.
-priv fn nave(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let pier = column()
-    for i in 0..BAYS + 2 {
-        // Two pairs stand behind the player.
-        let z = pier_z(i) + BAY * 2.0
-        for side in [-1.0f32, 1.0] { m.append(pier, math.Transform.from_translation(math.Vec3.new(side * AISLE, 0.0, z))) }
-        // Ribs across the nave. Some have come down.
-        let whole = i != 3 && i != 6
-        for side in [-1.0f32, 1.0] {
-            let end: f32 = if whole { 1.0 } else if side > 0.0 { 0.42 } else { 0.66 }
-            m.append(rib(math.Vec3.new(side * AISLE, PIER, z), math.Vec3.new(0.0, PIER + 6.4, z), 0.17, end))
-            m.append(rib(math.Vec3.new(side * AISLE, PIER, z), math.Vec3.new(side * AISLE, PIER + 3.6, z - BAY * 0.5), 0.13, 1.0))
-            m.append(rib(math.Vec3.new(side * AISLE, PIER, z), math.Vec3.new(side * AISLE, PIER + 3.6, z + BAY * 0.5), 0.13, 1.0))
-        }
-    }
-    for i in 0..BAYS + 1 {
-        let z = pier_z(i) + BAY * 1.5
-        for side in [-1.0f32, 1.0] {
-            // The wall round a window: jambs, sill and what is left above.
-            let x = side * (WALL + 0.35)
-            let top = rng.range(13.0, 17.5)
-            block(mut m, math.Vec3.new(x, 1.6, z), math.Vec3.new(0.7, 3.4, BAY))
-            block(mut m, math.Vec3.new(x, top * 0.5, z - 2.45), math.Vec3.new(0.7, top, 2.1))
-            block(mut m, math.Vec3.new(x, (top - 2.0) * 0.5, z + 2.45), math.Vec3.new(0.7, top - 2.0, 2.1))
-            for lean in [-1.0f32, 1.0] {
-                let at = math.Transform.from_rotation_translation(math.Quat.from_rotation_x(lean * 0.62), math.Vec3.new(x, 11.55, z + lean * 0.98))
-                m.append(bxr.geo.cuboid(math.Vec3.new(0.7, 1.2, 2.9)), at)
-            }
-            // Tracery.
-            let face = side * WALL
-            for dz in [-0.46f32, 0.46] { m.append(bxr.geo.cuboid(math.Vec3.new(0.12, 7.4, 0.07)), math.Transform.from_translation(math.Vec3.new(face, 6.6, z + dz))) }
-            for up in [4.9f32, 6.6, 8.3] { m.append(bxr.geo.cuboid(math.Vec3.new(0.10, 0.06, 2.8)), math.Transform.from_translation(math.Vec3.new(face, up, z))) }
-        }
-    }
-    far_wall(mut m)
-    m
-}
-
-priv fn block(mut m: bxr.geo.Mesh, at: math.Vec3, size: math.Vec3) {
-    m.append(bxr.geo.cuboid(size), math.Transform.from_translation(at))
-}
-
-/// A bundle of shafts with a base and a capital.
-priv fn column() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let ups = [-0.5f32, 0.9, 0.95, 1.25, 1.35, 1.6, 9.6, 9.75, 9.85, 10.5, 10.7, 11.0]
-    let wide = [1.75f32, 1.75, 1.6, 1.6, 1.25, 1.0, 0.92, 1.12, 1.0, 1.25, 1.7, 1.7]
-    let n: u64 = 32
-    for i in 0..ups.len() {
-        for j in 0..=n {
-            let a = std.f32.TAU * j.to_f32() / n.to_f32()
-            // Eight round shafts that touch.
-            let lobe = std.f32.cos(a * 4.0).abs()
-            let r = (0.40 + 0.10 * lobe) * wide[i]
-            let turn = -0.4 * std.f32.sin(a * 4.0) * (if std.f32.cos(a * 4.0) < 0.0 { -1.0f32 } else { 1.0 })
-            let (sin, cos) = std.f32.sin_cos(a)
-            let (ns, nc) = std.f32.sin_cos(a - turn * 1.6)
-            let _ = m.vertex(math.Vec3.new(cos * r, ups[i], sin * r), math.Vec3.new(nc, 0.0, ns), 0.5, 0.5)
-        }
-    }
-    let row = (n + 1).to_u32()
-    for i in 0..(ups.len() - 1).to_u32() {
-        for j in 0..n.to_u32() {
-            let a = i * row + j
-            m.triangle(a, a + row, a + row + 1)
-            m.triangle(a, a + row + 1, a + 1)
-        }
-    }
-    m
-}
-
-/// One side of a pointed arch, from its springing to its point. `share` of it still stands.
-priv fn rib(from: math.Vec3, to: math.Vec3, thick: f32, share: f32) -> bxr.geo.Mesh {
-    let path: Vec<math.Vec3> = []
-    for i in 0..=10u64 {
-        let u = i.to_f32() / 10.0 * share
-        // Rises steeply and leans over late.
-        let across = 1.0 - std.f32.cos(u * std.f32.HALF_PI * 0.86) / 1.0
-        let full = 1.0 - std.f32.cos(std.f32.HALF_PI * 0.86)
-        let up = std.f32.sin(u * std.f32.HALF_PI * 0.86) / std.f32.sin(std.f32.HALF_PI * 0.86)
-        let a = across / full
-        path.push(math.Vec3.new(from.x + (to.x - from.x) * a, from.y + (to.y - from.y) * up, from.z + (to.z - from.z) * a))
-    }
-    bxr.geo.tube(path, thick, 5)
-}
-
-/// The outline of the far wall in the direction `a` from the middle of the window: walls to each side,
-/// and two slopes.
-priv fn gable(c: math.Vec3, a: f32) -> math.Vec3 {
-    let (sin, cos) = std.f32.sin_cos(a)
-    let far: f32 = 60.0
-    if cos.abs() > 0.0001 { far = std.f32.min(far, 15.5 / cos.abs()) }
-    if sin < -0.0001 { far = std.f32.min(far, (c.y + 1.0) / -sin) }
-    if sin > 0.0 { far = std.f32.min(far, 21.0 / (sin + 0.75 * cos.abs())) }
-    c.add(math.Vec3.new(cos * far, sin * far, 0.0))
-}
-
-/// A gable with a round hole in it, and stone lace in the hole.
-priv fn far_wall(mut m: bxr.geo.Mesh) {
-    let c = math.Vec3.new(0.0, EYELET, END)
-    let n: u64 = 64
-    for i in 0..n {
-        let a = std.f32.TAU * i.to_f32() / n.to_f32()
-        let b = std.f32.TAU * (i + 1).to_f32() / n.to_f32()
-        let ia = on_circle(c, ROSE, a)
-        let ib = on_circle(c, ROSE, b)
-        let back = math.Vec3.new(0.0, 0.0, -1.2)
-        flat(mut m, ia, gable(c, a), gable(c, b))
-        flat(mut m, ia, gable(c, b), ib)
-        flat(mut m, ia, ib, ib.add(back))
-        flat(mut m, ia, ib.add(back), ia.add(back))
-    }
-    m.append(hoop(c, ROSE - 0.1, 0.34, 64))
-    m.append(hoop(c, CLEAR, 0.16, 48))
-    for i in 0..12u64 {
-        let a = std.f32.TAU * i.to_f32() / 12.0
-        m.append(bxr.geo.tube([on_circle(c, CLEAR, a), on_circle(c, ROSE, a)], 0.13, 5))
-        m.append(hoop(on_circle(c, 9.75, a + std.f32.PI / 12.0), 1.18, 0.09, 18))
-    }
-}
-
-priv fn on_circle(c: math.Vec3, r: f32, a: f32) -> math.Vec3 {
-    let (sin, cos) = std.f32.sin_cos(a)
-    c.add(math.Vec3.new(cos * r, sin * r, 0.0))
-}
-
-priv fn hoop(c: math.Vec3, r: f32, thick: f32, n: u64) -> bxr.geo.Mesh {
-    bxr.geo.torus(r, thick, n, 5).transformed(math.Transform.from_rotation_translation(math.Quat.from_rotation_x(std.f32.HALF_PI), c))
-}
-
-/// One row of a window's glass, 1 high: three lights of four small panes, none of them quite flat, so
-/// that each catches the eye differently. Dark lead runs between them.
-priv fn row_of_panes(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let wide = GLASS * 2.0 / 3.0
-    for i in 0..3u64 {
-        let c = math.Vec3.new((i.to_f32() - 1.0) * wide, 0.5, 0.0)
-        let (x, y) = (wide * 0.5, 0.5f32)
-        let ring = [math.Vec3.new(-x, -y, 0.0), math.Vec3.new(x, -y, 0.0), math.Vec3.new(x, y, 0.0), math.Vec3.new(-x, y, 0.0)]
-        for k in 0..4u64 { leaded(mut m, c, c.add(ring[k]), c.add(ring[(k + 1) % 4]), mut rng) }
-    }
-    m
-}
-
-/// A small pane, drawn in from its lead.
-priv fn leaded(mut m: bxr.geo.Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, mut rng: bxr.anim.Rng) {
-    let middle = a.add(b).add(c).scale(1.0 / 3.0)
-    let n = math.Vec3.new(rng.range(-0.75, 0.75), rng.range(-0.3, 0.3), 1.0).normalize_or_zero()
-    let first = m.vertex(a.lerp(middle, 0.09), n, 0.5, 0.5)
-    let _ = m.vertex(b.lerp(middle, 0.09), n, 0.5, 0.5)
-    let _ = m.vertex(c.lerp(middle, 0.09), n, 0.5, 0.5)
-    m.triangle(first, first + 1, first + 2)
-}
-
-/// The pointed arch over a window's glass, 1 high.
-priv fn arch_of_panes(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let lean = std.f32.HALF_PI * 0.86
-    let rim: Vec<math.Vec3> = []
-    for i in 0..13u64 {
-        // Up the right side to the point, then down the left.
-        let side: f32 = if i <= 6 { 1.0 } else { -1.0 }
-        let u = if i <= 6 { i.to_f32() / 6.0 } else { 2.0 - i.to_f32() / 6.0 }
-        let x = GLASS * (1.0 - (1.0 - std.f32.cos(u * lean)) / (1.0 - std.f32.cos(lean)))
-        rim.push(math.Vec3.new(x * side, std.f32.sin(u * lean) / std.f32.sin(lean), 0.0))
-    }
-    let hub = math.Vec3.new(0.0, 0.36, 0.0)
-    for i in 0..12u64 { leaded(mut m, hub, rim[i], rim[i + 1], mut rng) }
-    leaded(mut m, hub, rim[12], rim[0], mut rng)
-    m
-}
-
-/// Half a window's width, the height of its sill, of the straight part, and of the arch.
-const GLASS: f32 = 1.38
-const SILL: f32 = 3.3
-const STRAIGHT: f32 = 5.4
-const ARCH: f32 = 2.7
-const PANES: u64 = 7
-
-/// Waves in the normals only, repeating every `TILE` metres so that it can slide for ever.
-const TILE: f32 = 8.0
-
-priv fn swell() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let (across, along) = (56u64, 112u64)
-    let row = (across + 1).to_u32()
-    for j in 0..=along {
-        for i in 0..=across {
-            let x = (i.to_f32() / across.to_f32() - 0.5) * 40.0
-            // Finer near the player.
-            let v = j.to_f32() / along.to_f32()
-            let z = 20.0 - 96.0 * v
-            let t = std.f32.TAU / TILE
-            let dx = 0.030 * std.f32.cos(t * (x + z)) + 0.022 * std.f32.cos(t * (3.0 * x - 2.0 * z) + 1.3) + 0.012 * std.f32.cos(t * (5.0 * x + z) + 0.4)
-            let dz = 0.036 * std.f32.cos(t * (2.0 * z + x) + 0.7) + 0.026 * std.f32.cos(t * (4.0 * z - x) + 2.1) + 0.014 * std.f32.cos(t * (3.0 * z + 4.0 * x))
-            let _ = m.vertex(math.Vec3.new(x, 0.0, z), math.Vec3.new(-dx, 1.0, -dz).normalize_or_zero(), 0.5, 0.5)
-        }
-    }
-    for j in 0..along.to_u32() {
-        for i in 0..across.to_u32() {
-            let a = j * row + i
-            m.triangle(a, a + 1, a + row + 1)
-            m.triangle(a, a + row + 1, a + row)
-        }
-    }
-    m
-}
+const PANES: u64 = 4
+/// Windows on the left whose light reaches the flood near enough to be seen.
+const CASTS: u64 = 7
 
 // ── Light ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -373,12 +185,13 @@ pub fn corona(mut k: Kit, mut w: bxr.World, eye: math.Vec3, at: math.Vec3, rot: 
     // The limb: hot at the edge of the disc and gone a little way out.
     for i in 0..3u64 { halo(mut k, mut w, eye, at, size * (1.34 - 0.06 * i.to_f32() + 0.03 * beats), EMBER, (2.4 + 1.6 * beats) * soft) }
     for i in 0..18u64 {
-        // Streamers, none of them the same length for long.
+        // Streamers, none of them the same length for long. They lie over the glass of the great window.
         let a = std.f32.TAU * (i.to_f32() + 0.5 * bxr.anim.noise(3.0, i.to_u32())) / 18.0
         let long = size * (1.40 + 0.46 * bxr.anim.noise(time * 0.35, i.to_u32() + 20) + 0.16 * beats + 0.25 * m.grace)
         let (sin, cos) = std.f32.sin_cos(a)
         let way = rot.mul_vec3(math.Vec3.new(cos, sin, 0.0))
-        k.back_streak(mut w, at.add(way.scale(size * 0.7)), at.add(way.scale(long)), size * 0.16, EMBER, 0.5 + 0.4 * beats)
+        let (a, b) = (at.add(way.scale(size * 0.92)), at.add(way.scale(long * 1.06)))
+        k.back_streak(mut w, eye.lerp(a, 0.68), eye.lerp(b, 0.68), size * 0.085, EMBER, (0.62 + 0.7 * beats) * (1.0 - 0.6 * m.hush))
     }
 }
 
@@ -469,11 +282,12 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
     let g = m.grace
     let kick = if m.calm { 0.25 * m.kick } else { m.kick }
     k.level += (WATER + TIDE * g + 0.07 * m.surge - k.level) * (1.0 - std.f32.exp(-dt * 0.8))
-    w.set_pos(s.flood, math.Vec3.new(0.0, k.level, 0.0))
-    w.set_param(s.flood, s.time)
-    // Light goes down the nave through the cracks, once in two beats.
-    let clock = if m.calm { s.time * 0.2 } else { std.f32.max(m.beat, 0.0) * 0.5 }
-    for e in s.stones { w.set_param(e, clock) }
+    w.set_pos(s.flood, math.Vec3.new(0.0, k.level, -30.0))
+    // Where the flood has just been, stone is dark and shines.
+    for e in s.stones {
+        w.set_param(e, 200.0 + k.level + 0.10)
+        w.set_color(e, tint(m.dusk))
+    }
     w.set_pos(s.under, math.Vec3.new(0.0, 2.0 * k.level, 0.0))
 
     let gone: f32 = if m.light <= 0.0 { 1.0 } else { 0.34 * m.dread }
@@ -481,11 +295,18 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
     // A verse is dark, so that a chorus can be bright.
     let loud = m.force * m.force
     w.env.exposure = 1.18 * (1.0 - 0.80 * s.dim) * (1.0 + (if m.calm { 0.0f32 } else { 0.14 * loud + 0.42 * m.surge }))
-    w.env.sky_top = math.Vec3.new(0.0060, 0.0050, 0.0170)
-    w.env.sky_horizon = math.Vec3.new(0.050, 0.0030, 0.0045).scale(0.6 + 0.4 * g + 0.9 * loud + 0.8 * m.surge)
-    w.env.sky_ground = math.Vec3.new(0.016, 0.0010, 0.0016)
-    w.env.sun_dir = math.Vec3.new(0.0, -0.50, 0.866)
-    w.env.sun_color = math.Vec3.new(2.8, 0.15, 0.07).scale(0.55 + 0.25 * kick + 0.45 * g + 0.7 * loud + 1.2 * m.surge)
+    // Cold mist, which the song warms from the far end.
+    w.env.sky_top = m.dusk.mul(math.Vec3.new(0.0055, 0.0088, 0.0230))
+    w.env.sky_horizon = m.dusk.mul(math.Vec3.new(0.017, 0.025, 0.044)).add(math.Vec3.new(0.060, 0.004, 0.004).scale(0.25 * g + 0.6 * loud + 0.9 * m.surge))
+    w.env.sky_ground = math.Vec3.new(0.016, 0.0016, 0.0030)
+    // The moon, over the left wall and from behind.
+    w.env.sun_dir = MOONWARD.neg().normalize_or_zero()
+    w.env.sun_color = m.dusk.mul(math.Vec3.new(1.8, 2.2, 3.1))
+    // What the music does to the stone: a red light over the flood that swells with the drums, and runs
+    // down the nave when everything comes in.
+    let run = std.f32.clamp(m.since / 1.6, 0.0, 1.0)
+    let heat = 2.0 + 9.0 * loud + 22.0 * (if m.calm { 0.2f32 } else { 1.0 }) * m.bass * m.force + 130.0 * m.surge
+    w.env.lamp = bxr.Lamp { pos: math.Vec3.new(0.0, 3.0, -30.0 + (if m.calm { 0.0f32 } else { 22.0 * (1.0 - run) })), reach: 34.0, color: math.Vec3.new(1.0, 0.055, 0.035).scale(heat * (1.0 - 0.7 * s.dim)) }
     corona(mut k, mut w, math.Vec3.new(0.0, 1.6, 0.0), GLARE, math.Quat.IDENTITY, DISC * NEARER, m, s.time)
     // Its image in the flood.
     let low = k.mirror(FACE)
@@ -500,10 +321,10 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
     }
     for i in 0..BAYS {
         s.lit[i] *= std.f32.exp(-dt * 1.9)
-        let z = pier_z(i) - BAY * 0.5
+        let z = pier_z(i) + BAY * 0.5
         let lit = if m.calm { 0.35 } else { bxr.anim.ease(.InOutSine, s.lit[i]) }
-        let bright = 0.05 + (0.20 + 0.16 * kick) * loud + 0.24 * g + 0.55 * m.surge + (0.40 + 0.60 * g) * lit
-        // How far up the glass the blood has climbed.
+        let bright = 0.10 + (0.20 + 0.16 * kick) * loud + 0.24 * g + 0.55 * m.surge + (0.40 + 0.60 * g) * lit
+        // How far up the glass has come alight.
         let full = 0.16 + 0.84 * std.f32.clamp(g * 1.35 - i.to_f32() * 0.04, 0.0, 1.0)
         let high = full * (STRAIGHT + ARCH)
         for side in [-1.0f32, 1.0] {
@@ -520,18 +341,14 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
                     let p = at.add(math.Vec3.new(0.0, up, 0.0))
                     let e = s.panes[first + flip * PANES + part]
                     put(mut w, e, if flip == 0 { p } else { k.mirror(p) }, turn, math.Vec3.new(1.0, tall, 1.0))
-                    // Blood below the line and night above it, and hottest just under the line.
-                    let wet = std.f32.clamp((high - up) / tall, 0.0, 1.0)
+                    // Alight below the line, only the night behind it above, and hottest just under it.
+                    let on = std.f32.clamp((high - up) / tall, 0.0, 1.0)
                     let near = std.f32.clamp(1.0 - (high - up - tall) / 3.0, 0.0, 1.0)
-                    w.set_color(e, tint(m.dusk.lerp(math.Vec3.new(1.0, 0.012 + 0.07 * lit * near, 0.012), std.f32.sqrt(wet))))
-                    w.set_param(e, 0.035 * (1.0 - wet) + bright * wet * (0.35 + 0.65 * near) * (1.0 + 0.09 * i.to_f32()) - 1.0)
+                    w.set_param(e, std.f32.min(0.16 + 0.84 * on * (0.25 + bright) * (0.55 + 0.45 * near), 1.0) - 1.0)
                 }
             }
-            k.air.show(mut w, math.Vec3.new(x - side * 0.4, SILL + high * 0.55, z), math.Quat.IDENTITY, math.Vec3.new(2.2, high * 0.8, 2.2), RED, bright * 0.022)
-            // What falls through it on to the haze.
-            let from = math.Vec3.new(x, 7.6, z)
-            let to = math.Vec3.new(side * 1.2, 1.2, z + 1.6)
-            k.streak(mut w, from.lerp(to, -0.1), to, 1.5, RED, 0.010 * bright)
+            // Too far off to be more than a flicker.
+            if i > 6 { continue }
             // Veins in the pillars carry the beat upwards.
             let face = math.Vec3.new(side * (AISLE - 0.52), 0.0, pier_z(i) + 0.22)
             let rise = std.f32.rem_euclid(m.beat + i.to_f32() * 0.125, 1.0)
@@ -541,21 +358,39 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
                 let lean = 0.07 * std.f32.sin(part.to_f32() * 2.1 + i.to_f32())
                 let a = face.add(math.Vec3.new(0.0, up - 0.35, lean))
                 let b = face.add(math.Vec3.new(0.0, up + 2.2, -lean))
-                k.streak(mut w, a, b, 0.040 + 0.02 * near, RED, 0.12 + 0.18 * g + 1.1 * near)
+                k.streak(mut w, a, b, 0.040 + 0.02 * near, RED, 0.03 + 0.05 * g + 0.9 * near)
             }
             k.below(mut w, face.add(math.Vec3.new(0.0, 4.0, 0.0)), math.Vec3.new(0.16, 4.5, 0.16), RED, 0.05 + 0.10 * g)
         }
     }
 
+    for i in 0..CASTS {
+        let lit = if m.calm { 0.35 } else { bxr.anim.ease(.InOutSine, s.lit[i]) }
+        let bright = std.f32.min((0.34 + 0.30 * g + 0.36 * lit + 0.3 * m.surge) * (1.0 - 0.6 * s.dim) * (1.0 - 0.11 * i.to_f32()), 1.0)
+        w.set_param(s.casts[i], bright - 1.0)
+        w.set_color(s.shafts[i], tint(m.dusk.scale((0.45 + 0.55 * bright) * (1.0 - s.dim))))
+        w.set_pos(s.casts[i], math.Vec3.new(0.0, k.level + 0.006, bay_middle(i.to_i32() + 1)))
+    }
+    for i in 0..STANDS {
+        let at = stand(i)
+        let flick = 0.86 + 0.14 * bxr.anim.noise(s.time * 5.0, i.to_u32() + 50)
+        for (x, z, high) in TRIO {
+            let tip = at.add(math.Vec3.new(x, high + 0.01, z))
+            k.streak(mut w, tip, tip.add(math.Vec3.new(0.0, 0.12 * flick, 0.0)), 0.024, GOLD, 5.0)
+        }
+        k.glow(mut w, at.add(math.Vec3.new(0.02, 0.36, 0.04)), 0.5, EMBER, 0.07 * flick)
+        k.below(mut w, at.add(math.Vec3.new(0.02, 0.36, 0.04)), math.Vec3.new(0.10, 0.20, 0.10), GOLD, 0.8)
+    }
+
     // Candles: a few always, all of them on a long streak.
     let many = s.candles.len()
     for i in 0..many {
-        let e = s.candles[i]
-        let p = w.pos(e)
+        let p = s.candles[i]
         let bob = 0.012 * std.f32.sin(s.time * 0.9 + i.to_f32() * 1.7)
-        let high = w.scale(e).y
-        w.set_pos(e, math.Vec3.new(p.x, k.level + high * 0.5 - 0.05 + bob, p.z))
+        let high = p.y
         let on = std.f32.clamp(g * 1.15 * many.to_f32() + 7.0 - i.to_f32(), 0.0, 1.0)
+        // Among the drops, because a mesh of their own would be one more draw. The flood hides the lower half.
+        k.drops.show(mut w, math.Vec3.new(p.x, k.level + bob, p.z), math.Quat.IDENTITY, math.Vec3.new(0.085, high, 0.085), WAX, 0.05 + 0.13 * on)
         if on <= 0.0 { continue }
         let flick = 0.86 + 0.14 * bxr.anim.noise(s.time * 5.0, i.to_u32())
         let tip = math.Vec3.new(p.x, k.level + high + 0.02 + bob, p.z)
@@ -574,12 +409,6 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
         }
     }
 
-    // Haze over the flood, thicker far away.
-    for i in 0..9u64 {
-        let f = i.to_f32()
-        let x = 3.4 * std.f32.sin(f * 2.4 + s.time * 0.05)
-        k.air.show(mut w, math.Vec3.new(x, 0.7, -9.0 - f * 5.6), math.Quat.IDENTITY, math.Vec3.new(8.0, 2.2 + 0.2 * f, 4.4), RED, 0.004 + 0.006 * g)
-    }
     // Embers rise from the flood on a streak.
     let sparks = (10.0 + 44.0 * g + 26.0 * loud).to_u64()
     for i in 0..sparks {
