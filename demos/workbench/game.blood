@@ -256,10 +256,18 @@ pub fn setup(mut w: bxr.World) -> Game {
     fixed.push(FixedShade { block: Block { pos: at, half: math.Vec3.splat(BELL_RADIUS * 0.8) }, entity: shadow_entity(mut w, look) })
 
     // The ring to build on, let into the board, and the marks on the rule.
-    let ring = fix(
-        mut w, root, w.mesh(bxr.geo.ring(RING_RADIUS - 0.013, RING_RADIUS, 48)), look.plain
-        still(v3(RING.x, 0.0007, RING.z)), math.Vec3.ONE, ring_tint(0.0),
-    )
+    let band = w.mesh(bxr.geo.lathe([
+        math.Vec2.new(RING_RADIUS, 0.0003), math.Vec2.new(RING_RADIUS - 0.002, 0.0016)
+        math.Vec2.new(RING_RADIUS - 0.013, 0.0016), math.Vec2.new(RING_RADIUS - 0.015, 0.0003),
+    ], 48, 0.45))
+    let polished = w.material(bxr.Material { roughness: 0.27, metallic: 0.8, color: math.Vec3.splat(2.1) })
+    let ring = fix(mut w, root, band, polished, still(RING), math.Vec3.ONE, ring_tint(0.0))
+    for i in 0..4u64 {
+        let d: f32 = if i % 2 == 0 { -0.074 } else { 0.074 }
+        let at = RING.add(if i < 2 { v3(d, 0.001, 0.0) } else { v3(0.0, 0.001, d) })
+        let size = if i < 2 { v3(0.022, 0.001, 0.006) } else { v3(0.006, 0.001, 0.022) }
+        let _ = fix(mut w, root, look.unit, look.metal, still(at), size, brass)
+    }
     let r = rule()
     for i in 1..35u64 {
         let long = i % 5 == 0
@@ -297,7 +305,6 @@ pub fn setup(mut w: bxr.World) -> Game {
         let hex: u32 = if id == GO { 0x1f7a5c } else { 0xb93a22 }
         caps[i] = fix(mut w, root, cap, look.wood, button_pose(id), math.Vec3.ONE, tint(hex, false, false, 1.25))
         poke.set(bxr.interact.PokeButton { id, at: button_pose(id), half: math.Vec2.new(0.028, 0.017), travel: 0.010 })
-        pointer.set(bxr.interact.PointTarget { id, shape: .Rect { half: math.Vec2.new(0.036, 0.024) }, at: button_pose(id) })
     }
     // The handle stands in the world by itself, because a grab works with world poses.
     let bar = w.mesh(bxr.geo.capsule(0.007, 0.15, 14))
@@ -399,8 +406,8 @@ pub fn setup(mut w: bxr.World) -> Game {
     g
 }
 
-/// White paint, brighter while a block is on its way there.
-priv fn ring_tint(glow: f32) -> u32 { tint(0xfff3d6, true, false, 1.0 + glow * 0.8) }
+/// Polished brass catches the light when the block is over its landing place.
+priv fn ring_tint(glow: f32) -> u32 { tint(blend(0xffb638, 0xfff4bf, glow), true, false, 1.0) }
 
 priv fn stave_tint(i: u64) -> u32 { tint(blend(0x9c6a3f, 0x74482a, vary(i + 3)), false, false, 1.0) }
 
@@ -409,7 +416,8 @@ priv fn label(
     align: bxr.ui.Align, wrap: f32,
 ) {
     let style = bxr.ui.TextStyle { size, color, align, wrap, line_height: 1.5, anchor: if wrap > 0.0 { .Top } else { .Baseline } }
-    out.push(Label { text: bxr.ui.Text.new(mut w, kit, s, at, style), at })
+    let room: u64 = if wrap > 0.0 { 48 } else if s == "0" { 3 } else { 0 }
+    out.push(Label { text: bxr.ui.Text.new(mut w, kit, s, at, style, room), at })
 }
 
 priv fn shadow_entity(mut w: bxr.World, l: Look) -> bxr.Entity {
@@ -701,7 +709,10 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     for i in 1..3u32 {
         let at = to.compose(button_pose(i))
         g.poke.place(i, at)
-        g.pointer.place(i, bxr.input.Pose { pos: at.point(v3(0.0, 0.0, 0.0)), rot: at.rot })
+        // A tap or ray on the painted words belongs to the same button as the cap.
+        let extra: f32 = if i == GO { 0.025 } else { 0.044 }
+        let half = math.Vec2.new(0.049 + extra, 0.043)
+        g.pointer.set(bxr.interact.PointTarget { id: i, shape: .Rect { half }, at: at.compose(still(v3(extra, 0.0, 0.0))) })
     }
     let long = to.pos.y - g.floor_y - BOARD_THICK
     let legs = !g.on_real && long > 0.12
@@ -729,7 +740,7 @@ priv fn press_buttons(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: 
     g.pointer.visible = !flat
     for i in 0..2u64 {
         let over = g.stand.relative(still(hands[i].pinch)).pos
-        let busy = g.held[i] != NOBODY || g.moving_stand || (flat && (i == 0 || g.mouse.piece != NOBODY))
+        let busy = g.held[i] != NOBODY || g.moving_stand || (flat && (i == 0 || g.mouse.piece != NOBODY && g.mouse.landing == 0.0))
         // Over the bench a hand works by touch, and a ray would only be in the way.
         g.pointer.mute[i] = busy || g.loco.busy[i] || (!flat && reaching(over))
         g.poke.mute[i] = busy || flat
@@ -764,19 +775,34 @@ priv fn piece_of(g: Game, e: Option<bxr.Entity>) -> u32 {
 }
 
 priv fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
-    let near = false
+    let near: [bool; 2] = [false; 2]
+    let far = false
     for i in 0..2u64 {
-        if hands[i].active && reaching(g.stand.relative(still(hands[i].pinch)).pos) { near = true }
+        near[i] = reaching(g.stand.relative(still(hands[i].pinch)).pos)
         g.grabber.mute[i] = g.pointer.busy(i.to_u32()) || g.poke.busy(i.to_u32()) || g.loco.busy[i] || g.stage == .Tidying
+        if hands[i].active && !near[i] && !g.grabber.mute[i] && g.grabber.held(i.to_u32()).is_none() { far = true }
     }
     let bare = hands[0].kind == bxr.abi.HAND_TRACKED_HAND || hands[1].kind == bxr.abi.HAND_TRACKED_HAND
     g.grabber.near = if bare { 0.022 } else { 0.03 }
-    // Things out of reach, such as whatever fell on the floor, come along the ray.
-    g.grabber.far = if near { 0.0 } else { 5.0 }
+    // One hand can retrieve a stray while the other works by touch. The grabber shares one ray
+    // length, so keep the near hand from pulling a piece across the board when it closes on air.
+    g.grabber.far = if far { 5.0 } else { 0.0 }
+    if far {
+        for i in 0..2u64 {
+            if !near[i] || !hands[i].active || g.grabber.mute[i] || g.grabber.held(i.to_u32()).is_some() { continue }
+            let bar = bxr.input.Pose { pos: w.pos(g.handle), rot: w.rot(g.handle) }
+            let shape = handle_item(g.handle).shape
+            let d = g.grabber.near
+            g.grabber.mute[i] = shape.distance(bar, math.Vec3.ONE, hands[i].pinch) > d
+                && shape.distance(bar, math.Vec3.ONE, hands[i].grip.pos) > d
+                && g.p.nearest(g.stand.relative(still(hands[i].pinch)).pos, d).is_none()
+                && g.p.nearest(g.stand.relative(hands[i].grip).pos, d).is_none()
+        }
+    }
     let what = g.grabber.update(mut w, hands, f.head.pos, f.dt)
     let turn = g.stand.rot.conjugate()
     for i in 0..2u64 {
-        if what.grabbed[i] is .Some(e) {
+        if what.grabbed[i] is .Some(e) && g.grabber.held(i.to_u32()) == .Some(e) {
             noticed(mut g)
             let loud: f32 = if e == g.handle { 0.5 } else { 0.35 }
             w.sound(bxr.abi.SND_GRAB, hands[i].pinch, loud, 1.1)
@@ -860,8 +886,7 @@ priv fn drop_all(mut g: Game, w: bxr.World) {
     }
     if g.mouse.piece != NOBODY {
         if g.mouse.carrying { g.p.release(g.ids[g.mouse.piece.to_u64()], math.Vec3.ZERO, math.Vec3.ZERO) }
-        g.mouse.piece = NOBODY
-        g.mouse.carrying = false
+        g.mouse = Mouse {}
     }
 }
 
@@ -1195,8 +1220,13 @@ priv fn score(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.labels[BEST_CM].text.set_int(mut w, "", cm(g.record.best))
     g.labels[HINT].text.set(mut w, hint(g, f))
 
-    let carrying = g.mouse.carrying || g.held[0] != NOBODY || g.held[1] != NOBODY
-    let glow: f32 = if carrying { 1.0 } else { 0.0 }
+    let glow: f32 = if g.mouse.carrying { if g.mouse.over_ring { 1.0 } else { 0.35 } } else { 0.0 }
+    for hand in 0..2u64 {
+        if g.held[hand] == NOBODY { continue }
+        let at = g.p.center(g.ids[g.held[hand].to_u64()])
+        if at.y > 0.0 && over_ring(at) { glow = 1.0; break }
+        glow = 0.35
+    }
     if g.ring_glow != glow {
         let step = f.dt * 4.0
         g.ring_glow += std.f32.clamp(glow - g.ring_glow, -step, step)
@@ -1235,10 +1265,18 @@ fn height_of(q: Part, rot: math.Quat) -> f32 {
 priv fn hint(g: Game, f: bxr.input.Frame) -> str {
     if g.cheer > 0.0 { return "A new best." }
     if g.helped { return "Built for you, so it isn't a best." }
-    if g.record.now > 0.08 && g.record.now > g.record.best { return "Let it stand for a second." }
     if g.moving_stand { return "Set the bench down where you like." }
-    if g.touched { return "Build a tower on the white ring." }
-    if f.mode == bxr.abi.MODE_FLAT { return "Click a domino. Drag a block to the white ring." }
-    if f.has_joints(0) || f.has_joints(1) { return "Pinch a block to lift it. Push with a finger." }
-    "Squeeze to lift a block. Push with the mallet."
+    if g.mouse.carrying && g.mouse.landing == 0.0 {
+        if g.mouse.over_ring { return "Let go to stack it." }
+        return "Drag to the brass ring."
+    }
+    if g.record.now >= LEAST && g.record.now >= g.record.best + BETTER { return "Let it stand for a second." }
+    if g.record.now > 0.0 && g.record.now < LEAST { return "Add a block. Let it stand for a second." }
+    if g.touched { return "Stack blocks on the brass ring." }
+    if f.mode == bxr.abi.MODE_FLAT {
+        if f.device == bxr.abi.DEVICE_PHONE { return "Tap a domino. Drag a block to the brass ring." }
+        return "Click a domino. Drag a block to the brass ring."
+    }
+    if f.has_joints(0) || f.has_joints(1) { return "Pinch a block. Stack it on the brass ring." }
+    "Squeeze to lift. Stack blocks on the brass ring."
 }

@@ -8,6 +8,9 @@ pub struct Mouse {
     pub piece: u32 = 0xffff_ffff
     /// It has been lifted. Until then a release is a click.
     pub carrying: bool = false
+    /// A short drag can finish before the block catches up with the pointer.
+    pub landing: f32 = 0.0
+    pub over_ring: bool = false
     priv since: f32 = 0.0
     priv dir: math.Vec3 = math.Vec3.NEG_Z
     priv hit: math.Vec3 = math.Vec3.ZERO
@@ -52,6 +55,10 @@ priv fn look_past(g: Game, from: math.Vec3, dir: math.Vec3) -> Option<bxr.phys.R
 }
 
 fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.Actor) {
+    if g.mouse.landing > 0.0 && a.grab.down {
+        g.p.release(g.ids[g.mouse.piece.to_u64()], math.Vec3.ZERO, math.Vec3.ZERO)
+        g.mouse = Mouse {}
+    }
     let back = g.stand.rot.conjugate()
     let from = back.mul_vec3(a.aim.pos.sub(g.stand.pos))
     let dir = back.mul_vec3(a.aim.forward())
@@ -79,7 +86,12 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
     g.calm = 0.0
     let i = k.to_u64()
     g.mouse.since += f.dt
-    if a.grab.up || !a.active {
+    g.mouse.over_ring = g.mouse.landing > 0.0
+    if hit is .Some(h) {
+        if h.point.y > -0.01 && over_ring(h.point) { g.mouse.over_ring = true }
+    }
+    if a.grab.up && a.active && g.mouse.carrying && g.mouse.over_ring { g.mouse.landing = 0.6 }
+    if g.mouse.landing == 0.0 && (a.grab.up || !a.active) {
         let id = g.ids[i]
         if g.mouse.carrying {
             let go = g.p.velocity(id)
@@ -89,8 +101,7 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
         } else {
             tap(mut g, mut w, i, dir)
         }
-        g.mouse.piece = NOBODY
-        g.mouse.carrying = false
+        g.mouse = Mouse {}
         return
     }
     if !g.mouse.carrying {
@@ -101,8 +112,18 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
         g.mouse.rot = squared(rot)
         w.sound(bxr.abi.SND_GRAB, g.stand.point(pos), 0.3, 1.1)
     }
-    turn_held(mut g, f)
-    if hit is .Some(h) { carry(mut g, h, i, f.dt) }
+    if g.mouse.landing > 0.0 {
+        // Finish the same lift, then let gravity take over. Don't drag against an obstruction forever.
+        g.mouse.landing -= f.dt
+        if carry(mut g, RING, i, f.dt) || g.mouse.landing <= 0.0 {
+            g.p.release(g.ids[i], math.Vec3.ZERO, math.Vec3.ZERO)
+            g.mouse = Mouse {}
+            return
+        }
+    } else {
+        turn_held(mut g, f)
+        if hit is .Some(h) { let _ = carry(mut g, if g.mouse.over_ring { RING } else { h.point }, i, f.dt) }
+    }
     g.p.hold(g.ids[i], g.mouse.at, g.mouse.rot, 1.0)
 }
 
@@ -120,19 +141,17 @@ priv fn turn_held(mut g: Game, f: bxr.input.Frame) {
 
 /// Moves the held piece towards the place under the cursor. It hovers above whatever is there, and
 /// rises over anything in between, so that nothing gets swept off the bench on the way.
-priv fn carry(mut g: Game, h: bxr.phys.RayHit, i: u64, dt: f32) {
+priv fn carry(mut g: Game, to: math.Vec3, i: u64, dt: f32) -> bool {
     let q = g.parts[i]
     let half = v3(
         reach_along(q, g.mouse.rot, math.Vec3.X), reach_along(q, g.mouse.rot, math.Vec3.Y)
         reach_along(q, g.mouse.rot, math.Vec3.Z),
     )
-    let goal = h.point
-    // Anywhere over the ring means on top of the tower, in the middle.
-    if math.Vec2.new(goal.x - RING.x, goal.z - RING.z).length() < RING_RADIUS && goal.y > -0.01 { goal = v3(RING.x, goal.y, RING.z) }
+    let goal = to
     goal.y = std.f32.max(goal.y, highest(g, goal, goal, half)) + half.y + 0.010
     let clear = highest(g, g.mouse.at, goal, half) + half.y + 0.010
     let away = math.Vec2.new(goal.x - g.mouse.at.x, goal.z - g.mouse.at.z).length()
-    let k = bxr.anim.damp_factor(16.0, dt)
+    let k = bxr.anim.damp_factor(if g.mouse.landing > 0.0 { 26.0 } else { 16.0 }, dt)
     // Up first, then across, then down. Going across too soon drags a neighbour along.
     let (now, _) = g.p.pose(g.ids[i])
     let across = if std.f32.min(now.y, g.mouse.at.y) > clear - 0.012 { k } else { 0.0 }
@@ -142,6 +161,7 @@ priv fn carry(mut g: Game, h: bxr.phys.RayHit, i: u64, dt: f32) {
         g.mouse.at.y + (y - g.mouse.at.y) * k
         g.mouse.at.z + (goal.z - g.mouse.at.z) * across,
     )
+    now.distance(goal) < 0.002
 }
 
 /// The top of the highest thing that a piece of size `half` would pass over between two places.
@@ -151,6 +171,11 @@ priv fn highest(g: Game, a: math.Vec3, b: math.Vec3, half: math.Vec3) -> f32 {
     let back = std.f32.min(a.z, b.z) - half.z + 0.003
     let front = std.f32.max(a.z, b.z) + half.z - 0.003
     let top: f32 = -9.0
+    // A block picked up off the floor must clear the board and its raised rim before moving across.
+    if left < BOARD.x && right > -BOARD.x && back < BOARD.y && front > -BOARD.y {
+        let rim = left < -BOARD.x + 0.014 || right > BOARD.x - 0.014 || back < -BOARD.y + 0.014 || front > BOARD.y - 0.014
+        top = if rim { 0.022 } else { 0.0 }
+    }
     for i in 0..g.parts.len() {
         if i.to_u32() == g.mouse.piece { continue }
         let (pos, rot) = g.p.pose(g.ids[i])

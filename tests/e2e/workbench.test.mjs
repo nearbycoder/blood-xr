@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { onPage as placeOnPage, visit } from './play-kit.mjs';
+import { wait } from './browser.mjs';
+import { fingers, frames, onPage as placeOnPage, until, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -188,5 +189,41 @@ test('on a phone the whole bench is in view, and a finger can stack blocks', asy
   await page.screenshot({ path: 'dist/shots/workbench-phone-tower.png' });
   const best = await saved(page);
   assert.ok(best > 95 && best < 105, `two cubes stand 10 cm tall, not ${best} mm`);
+  assert.deepEqual(errors, []);
+});
+
+test('lifting a finger on arrival stacks the block, and the Reset lettering brings it back', async (t) => {
+  const { page, errors, close } = await visit('workbench', { viewport: { width: 390, height: 780 } });
+  t.after(close);
+  const touch = await fingers(page);
+  const ring = await onPage(page, RING);
+  const swipe = async (x) => {
+    const a = await onPage(page, [x, 0.095, 0.036]);
+    await touch('touchStart', [a]);
+    await page.waitForTimeout(wait(80));
+    for (let i = 1; i <= 8; i++) {
+      await touch('touchMove', [{ x: a.x + (ring.x - a.x) * i / 8, y: a.y + (ring.y - a.y) * i / 8 }]);
+      await frames(page, 1);
+    }
+    await touch('touchEnd');
+    await page.waitForTimeout(wait(550));
+  };
+  await swipe(0.19);
+  await swipe(0.246);
+  await until(async () => (await saved(page)) > 95, 'two quick drops stand on the ring', wait(3500));
+  const best = await saved(page);
+  assert.ok(best < 105);
+  // Look above the ring where the second cube sits. Wait for the record glow to pass first.
+  await page.waitForTimeout(wait(1800));
+  const tip = await onPage(page, [RING[0], 0.075, RING[2]]);
+  const look = () => page.screenshot({ clip: { x: tip.x - 5, y: tip.y - 4, width: 10, height: 8 } });
+  const before = await look();
+  assert.ok(before.equals(await look()));
+  await touch('touchStart', [await onPage(page, [-0.217, 0, 0.40])]);
+  await page.waitForTimeout(wait(90));
+  await touch('touchEnd');
+  await page.waitForTimeout(wait(1600));
+  assert.ok(!before.equals(await look()), 'the second cube should have left the ring');
+  assert.equal(await saved(page), best);
   assert.deepEqual(errors, []);
 });
