@@ -263,6 +263,13 @@ vec3 thin(vec3 tint, vec3 n, vec3 v) {
   if (room < 0) {
     front = mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
     behind += sky(-v.y, 0.8);
+#ifdef TEXTURED
+    // Lit by the sky, it may have a picture of its veins, and whoever looks at the sun through it sees where it stands.
+    vec4 veins = texture(u_texture, v_uv);
+    left *= veins.rgb;
+    tint *= veins.a;
+    behind += e_sun_color.rgb * (1.0 - m_emissive.w) * pow(max(dot(v, -e_sun.xyz), 0.0), 40.0) * 3.0;
+#endif
   } else {
     front = look(room, v_world, n, 1.0);
     behind += look(room, v_world, normalize(-v - n * 0.4), 0.55);
@@ -312,8 +319,25 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
   highp vec3 wx = dFdx(v_world), wy = dFdy(v_world);
   highp float metre = max(sqrt(dot(wx, wx) + dot(wy, wy)) * 0.7, 1e-5);
   float near = float(1.0 - smoothstep(0.06, 0.22, metre));
-  vec4 cloud = texture(u_noise, flatten_out(v_world) * 0.021);
-  vec4 fine = texture(u_noise, flatten_out(v_world) * 0.19 + 0.31);
+  highp vec2 flat_at = flatten_out(v_world);
+  float broad = 0.021, close = 0.19;
+#ifdef TEXTURED
+  // A quay or a retaining wall is ground that stands upright, and built like any other wall.
+  highp vec3 lies = cross(wx, wy);
+  if (kind == 3 && abs(lies.y) < 0.55 * length(lies)) {
+    kind = 0;
+    n = normalize(vec3(lies) * sign(dot(lies, v)));
+    flat_at = flatten_out(v_world);
+  }
+  // Heights are seen from far off, and what lies on the ground lies level.
+  if (kind == 3 || kind == 6) flat_at = v_world.xz;
+  if (kind == 6) { broad = 0.0085; close = 0.031; }
+  // The map of the ground, see abi.blood. A wall reads it a step in front of itself.
+  highp vec2 spot = v_world.xz + n.xz * (kind == 3 ? 0.0 : 1.2);
+  vec3 plan = texture(u_texture, clamp((spot - e_rooms[0].xz) / (2.0 * e_rooms[1].xz) + 0.5, 0.0, 1.0)).rgb;
+#endif
+  vec4 cloud = texture(u_noise, flat_at * broad);
+  vec4 fine = texture(u_noise, flat_at * close + 0.31);
   vec3 light = mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
   float moon = max(dot(n, e_sun.xyz), 0.0);
   vec3 c = wall * (0.72 + 0.5 * one);
@@ -323,7 +347,12 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
   float line = -1.0;
   float grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
 
-  if (kind <= 1) {
+  bool timber = false;
+#ifdef TEXTURED
+  // Above its ground floor such a house is plaster between beams.
+  if (kind == 8) { kind = 0; timber = v_local.y > 3.75; }
+#endif
+  if (kind <= 1 && !timber) {
     // Courses of stone, or rows of slate that each hang over the one below.
     highp vec3 along = normalize(vec3(n.z, 0.0, -n.x) + vec3(1e-4, 0.0, 0.0));
     highp vec2 at = vec2(dot(v_world, along), dot(v_world, cross(n, along)));
@@ -339,8 +368,31 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
     } else {
       c = m_params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * float(f.y)), near);
       shine = pow(max(dot(n, normalize(e_sun.xyz + v)), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+#ifdef TEXTURED
+      // Every slate lies a little differently, and moss grows in the lee.
+      shine *= mix(0.5, 0.15 + 0.9 * seed * float(f.y), near);
+      c = mix(c, vec3(0.020, 0.030, 0.018), 0.7 * smoothstep(0.56, 0.75, cloud.g * 0.7 + fine.g * 0.3));
+      grain = 0.5 + 0.5 * grain;
+#endif
     }
     c *= grain;
+#ifdef TEXTURED
+  } else if (timber) {
+    highp vec3 lx = dFdx(v_local), ly = dFdy(v_local);
+    // Along the side, from its middle, whichever way it faces.
+    highp float s = abs(lx.x) + abs(ly.x) > abs(lx.z) + abs(ly.z) ? v_local.x : v_local.z;
+    highp vec2 cell = vec2(s / 1.55 + 0.5, (v_local.y - 3.75) / 2.55);
+    highp vec2 f = fract(cell);
+    vec2 gap = vec2((0.5 - abs(f - 0.5)) * vec2(1.55, 2.55));
+    float seed = fract(sin(dot(floor(cell), vec2(12.9898, 78.233)) + one * 31.0) * 43758.5);
+    float beam = min(min(gap.x, gap.y), float((1.0 - abs(q.x)) * metre / px.x) - 0.06);
+    // Some of the fields have a brace across them.
+    float lean = seed < 0.17 ? float(f.x - f.y) : seed < 0.34 ? float(f.x + f.y) - 1.0 : 1.0;
+    beam = min(beam, abs(lean) * 1.3 + 0.03);
+    float soft = float(metre) * 0.8 + 0.008;
+    float wood = (1.0 - smoothstep(0.10 - soft, 0.10 + soft, beam)) * float(1.0 - smoothstep(0.25, 0.8, metre) * 0.6);
+    c = mix(wall * (1.5 + 0.5 * one) * (0.72 + 0.35 * cloud.g + 0.25 * fine.g), vec3(0.026, 0.021, 0.020) * (0.7 + 0.6 * fine.g), wood);
+#endif
   } else if (kind == 2) {
     // A pointed arch with a bar up the middle and one across.
     float x = abs(float(q.x));
@@ -349,12 +401,59 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
     float soft = float(max(px.x, px.y));
     float glass = smoothstep(0.10, 0.10 + soft + 0.03, min(arch, float(q.y) + 1.0));
     float bars = max(1.0 - smoothstep(0.045, 0.06 + soft, x), 1.0 - smoothstep(0.03, 0.045 + soft, abs(float(q.y) + 0.12)));
+#ifdef TEXTURED
+    // Curtains in some, drawn to the sides.
+    float drape = 0.5 + 0.2 * sin(one * 77.0) + 0.05 * sin(float(q.y) * 5.0 + one * 9.0);
+    float cloth = one > 0.0 && fract(one * 3.7) > 0.35 ? smoothstep(drape, drape + 0.06 + soft, x) : 0.0;
+#endif
     glass *= 1.0 - bars * float(1.0 - smoothstep(0.12, 0.4, max(px.x, px.y)));
     // Whoever lives there has a lamp somewhere low in the room, not a sheet of light.
     float room = 0.42 + 0.75 * exp(-2.2 * (q.x - 0.5 * sin(one * 40.0)) * (q.x - 0.5 * sin(one * 40.0)) - 1.6 * (q.y + 0.35) * (q.y + 0.35));
     own = m_emissive.rgb * mix(vec3(1.0, 0.55, 0.32), vec3(1.0, 1.0, 1.0), one) * one * 1.7 * room * glass;
+#ifdef TEXTURED
+    own *= mix(vec3(1.0), vec3(0.62, 0.30, 0.20) * (0.8 + 0.35 * sin(float(q.x) * 34.0)), cloth);
+#endif
     c = mix(c * 0.55, vec3(0.012, 0.016, 0.026), glass);
     shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, normalize(e_sun.xyz + v)), 0.0), 60.0) * 1.5;
+#ifdef TEXTURED
+  } else if (kind == 3) {
+    // Setts in the streets, worn shiny and each a little askew, and yards and meadows of grass.
+    float paved = smoothstep(0.35, 0.65, plan.b + (fine.g - 0.5) * 0.4);
+    highp vec2 cell = v_world.xz / vec2(0.40, 0.27);
+    highp float row = floor(cell.y);
+    cell.x += 0.5 * mod(row, 2.0) + 0.21 * sin(row * 2.4);
+    vec2 f = vec2(fract(cell)) - 0.5;
+    float seed = fract(sin(dot(floor(cell), vec2(12.9898, 78.233))) * 43758.5);
+    float small = float(1.0 - smoothstep(0.02, 0.10, metre));
+    float joint = smoothstep(0.34, 0.49, max(abs(f.x), abs(f.y)));
+    vec3 grass = m_params.xyz * (0.45 + 0.9 * fine.g + 0.5 * cloud.g);
+    c = mix(grass, wall * (0.55 + 0.7 * cloud.g) * mix(0.92, (0.72 + 0.5 * seed) * (1.0 - 0.7 * joint), small), paved);
+    vec3 bump = normalize(n + small * vec3(f.x + 0.6 * (seed - 0.5), 0.0, f.y + 0.4 * (seed - 0.5)) * 0.45);
+    shine = paved * plan.g * (0.25 + 0.9 * fine.g) * pow(max(dot(mix(n, bump, 0.8), normalize(e_sun.xyz + v)), 0.0), 22.0) * 0.5 * (1.0 - joint * small);
+    c = mix(c, vec3(0.42, 0.45, 0.50), smoothstep(0.25, 0.6, float(-q.y) + 0.7 * (cloud.g - 0.5)));
+    n = bump;
+    moon = max(dot(n, e_sun.xyz), 0.0);
+    highp float level = v_world.y * 0.5;
+    highp float step_px = max(fwidth(level), 1e-5);
+    line = float(1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * float(1.0 - smoothstep(0.1, 0.5, step_px));
+  } else if (kind == 6) {
+    // Heights: rock in tilted layers, snow wherever it can lie, and dark woods below.
+    vec4 crag = texture(u_noise, vec2(dot(v_world.xz, vec2(0.6, 0.8)) * 0.010, v_world.y * 0.030 + 0.22 * cloud.g));
+    vec2 lean = (cloud.ba - 0.5) * 1.0 + (fine.ba - 0.5) * 1.1;
+    float wood = clamp(float(q.x), 0.0, 1.0);
+    n = normalize(n + vec3(lean.x, 0.0, lean.y));
+    float steep = 1.0 - smoothstep(0.60, 0.86, n.y + (crag.g - 0.5) * 0.5);
+    float snow = smoothstep(-0.05, 0.22, float(q.y) + (fine.g - 0.5) * 0.7 - steep * 0.75);
+    vec3 rock = vec3(0.085, 0.088, 0.102) * (0.35 + 1.5 * crag.g * crag.g + 0.5 * fine.g);
+    c = mix(rock, vec3(0.52, 0.57, 0.66) * (0.75 + 0.4 * fine.g), snow);
+    wood = smoothstep(0.35, 0.6, wood + (fine.g - 0.5) * 0.8);
+    c = mix(c, m_params.xyz * (0.35 + 1.7 * fine.g * fine.g), wood);
+    moon = max(dot(n, e_sun.xyz), 0.0);
+    line = 0.0;
+  } else if (kind == 7) {
+    // Cloth, wood and faces: no courses of stone in them. The upper four shades are of the second colour.
+    c = (one > 0.5 ? m_params.xyz * tint * (0.45 + 1.4 * (one - 0.571)) : wall * (0.45 + 1.4 * one)) * (0.8 + 0.4 * fine.g);
+#else
   } else if (kind == 3) {
     float paved = clamp(float(q.y) * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
     vec2 stone = abs(fract(v_world.xz * 0.7 + vec2(0.0, 0.5 * mod(floor(v_world.x * 0.7), 2.0))) - 0.5);
@@ -365,6 +464,7 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
     highp float level = v_world.y * 0.5;
     highp float step_px = max(fwidth(level), 1e-5);
     line = float(1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * float(1.0 - smoothstep(0.1, 0.5, step_px));
+#endif
   } else if (kind == 4) {
     vec2 slope = (texture(u_noise, v_world.xz * 0.043 + vec2(0.011, 0.006) * t).ba + texture(u_noise, v_world.zx * 0.117 - vec2(0.014, 0.009) * t).ab - 1.0);
     slope *= 0.34 / (1.0 + 0.012 * float(dist));
@@ -375,20 +475,43 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
     own = mix(wall * 0.5, sky(abs(r.y), 0.15), past);
     // The moon's road, and lamps on the quays that reach down into it.
     own += e_sun_color.rgb * pow(max(dot(r, e_sun.xyz), 0.0), 90.0) * 0.8;
+#ifdef TEXTURED
+    own += e_sun_color.rgb * pow(max(dot(r, e_sun.xyz), 0.0), 700.0) * 5.0;
+    // What the mirrored ray passes over at the height of a lamp.
+    highp vec2 hit = v_world.xz + r.xz * (4.5 / max(r.y, 0.07));
+    vec3 bank = texture(u_texture, clamp((hit - e_rooms[0].xz) / (2.0 * e_rooms[1].xz) + 0.5, 0.0, 1.0)).rgb;
+    own = own * (0.45 + 0.55 * bank.g) + m_emissive.rgb * (bank.r * bank.r * past * 0.9 + plan.r * 0.02);
+#else
     own += m_emissive.rgb * past * smoothstep(0.55, 0.78, texture(u_noise, vec2(v_world.z * 0.031, 0.37)).g) * smoothstep(0.30, 0.95, abs(float(q.x))) * 0.35 * (0.6 + 2.0 * slope.x);
+#endif
     c = vec3(0.0);
     line = 0.0;
   } else {
     c = wall * (0.45 + 1.1 * fine.g);
+#ifdef TEXTURED
+    // Darkest near the trunk.
+    c *= 0.4 + 0.12 * min(max(float(v_local.y), 0.0), 9.0);
+#endif
     line = smoothstep(0.55, 0.75, fine.g) * 0.7;
   }
 
   float up = max(v_local.y, 0.0);
+#ifdef TEXTURED
+  if (kind == 3 || kind == 6) up = 0.0;
+  float street = m_emissive.w > 0.0 ? exp(-up / m_emissive.w) : 0.0;
+  // How much moon and sky come down between the houses, and the light of lamps and windows.
+  float open = kind == 6 ? 1.0 : mix(1.0, plan.g, exp(-up * 0.13));
+  light *= 0.40 + 0.60 * open;
+  light += e_sun_color.rgb * moon * open;
+  if (kind != 4 && kind != 6) light += m_emissive.rgb * plan.r * street * (kind == 3 ? 2.6 : 1.7);
+  street *= plan.r;
+#else
   float street = m_emissive.w > 0.0 ? exp(-up / m_emissive.w) : 0.0;
   // Deep between houses there is less sky and more lamplight.
   light *= 1.0 - 0.55 * street;
   light += e_sun_color.rgb * moon * (1.0 - 0.75 * street);
   if (kind < 3) light += m_emissive.rgb * street * (0.10 + 0.95 * smoothstep(0.38, 0.75, cloud.g));
+#endif
   c = c * light + e_sun_color.rgb * shine * 0.5 + own;
 
   // Mist lies low. How much of it is between here and the eye.

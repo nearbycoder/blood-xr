@@ -110,7 +110,7 @@ test('a hunt can be flown to its end, and the best is kept', { timeout: 90_000 }
   await shot(page, 'result');
   assert.ok(Number(await page.evaluate(() => window.saved('hunt'))) > 0);
   const { draws, triangles } = await page.evaluate(() => window.drawn());
-  assert.ok(draws > 10 && draws < 150 && triangles < 300_000, `${draws} draws, ${triangles} triangles`);
+  assert.ok(draws > 10 && draws < 100 && triangles < 200_000, `${draws} draws, ${triangles} triangles`);
   assert.deepEqual(errors, []);
 });
 

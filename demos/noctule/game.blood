@@ -81,6 +81,9 @@ pub struct Game {
     tracker: bxr.input.Tracker
     pub menu: Menu
     sky: Sky
+    air: Air
+    /// How much of the night is over, 0 to 1.
+    dawn: f32
     city: City
     wings: Wings
     show: Show
@@ -131,7 +134,9 @@ pub struct Game {
     eager_beats: u32
     bell_rest: [f32; 8]
     toll: f32
-    sounds: [u32; 10]
+    sounds: [u32; 15]
+    /// Seconds until the market, the river and a dog are heard again.
+    town_due: [f32; 3]
     turn: u64
     tune: u32
 }
@@ -147,6 +152,13 @@ const S_BELL: u64 = 6
 const S_HOOT: u64 = 7
 const S_SHRIEK: u64 = 8
 const S_CHIME: u64 = 9
+const S_GASP: u64 = 10
+const S_MURMUR: u64 = 11
+const S_LAP: u64 = 12
+const S_DOG: u64 = 13
+const S_RUSH: u64 = 14
+/// By name, in the same order. sounds.mjs makes them.
+const SOUNDS: [str; 15] = ["air", "flap", "call", "ping", "snap", "gulp", "bell", "hoot", "shriek", "chime", "gasp", "murmur", "lap", "dog", "rush"]
 
 // ── Setup ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -157,6 +169,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     w.rig.yaw = ledge.yaw
     let sky = Sky.new(mut w)
     let city = City.new(mut w, plan)
+    let air = Air.new(mut w, plan)
     let wings = Wings.new(mut w)
     let bat = w.mesh(bat_mesh())
     let show = Show.new(mut w, plan, bat)
@@ -165,20 +178,18 @@ pub fn setup(mut w: bxr.World) -> Game {
     let words = Words.new(mut w, menu.kit, bat)
     let feel = Feel.new(mut w)
     let shade = bxr.interact.Shade.new(mut w)
-    let sounds = [
-        w.load_sound(AIR_WAV), w.load_sound(FLAP_WAV), w.load_sound(CALL_WAV), w.load_sound(PING_WAV), w.load_sound(SNAP_WAV)
-        w.load_sound(GULP_WAV), w.load_sound(BELL_WAV), w.load_sound(HOOT_WAV), w.load_sound(SHRIEK_WAV), w.load_sound(CHIME_WAV)
-    ]
+    let sounds: [u32; 15] = [0; 15]
+    for i in 0..15u64 { sounds[i] = w.load_sound("../../demos/noctule/sounds/night-${SOUNDS[i]}.ogg") }
     let flight = Flight.new(ledge.at, ledge.yaw)
     let bowls = Bowls.new(plan)
     let run = Run.new(plan, .Bells)
     Game {
         stage: .Ledge, mode: .Free, best: [0; 4], set: Settings {}, paused: false, perched: true, wish: .None, clock: 0.0, begun: false, rested: false
         plan, flight, arms: Arms.new(), prey: Prey.new(11), bowls, run, ghosts: [[], []], owl: Owl {}, echo: Echo {}, sips: 0, known: 0
-        tracker: bxr.input.Tracker.new(), menu, sky, city, wings, show, owl_shape, shade, leap: .None, device: 99, blend: 0, placed: false, frames: 0, time: 0.0
+        tracker: bxr.input.Tracker.new(), menu, sky, air, dawn: 0.0, city, wings, show, owl_shape, shade, leap: .None, device: 99, blend: 0, placed: false, frames: 0, time: 0.0
         hung: bxr.input.Pose.IDENTITY, loose: true, hud: ledge.yaw, quiet: 0.0, still: 0.0, hinted: 0.0, hints: 0, told: 0, learnt: 0, lesson: 0.0, taught: 99, eager: 0.0, eager_beats: 0, bell_rest: [0.0; 8], toll: 12.0
         book: Book {}, words, feel, gone: 0.0, hawks: 0, rival: [], flinch: 0.0, walls: [Wall {}; 3], wings_due: 0.0, heart_due: 0.0, chuff_due: 0.0
-        sounds, turn: 0, tune: 99
+        sounds, town_due: [1.0, 1.5, 21.0], turn: 0, tune: 99
     }
 }
 
@@ -231,8 +242,13 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let facing = wrap(f.rig.yaw + g.arms.body)
     let calling = if g.echo.age < 0.12 { 1.0f32 } else { 0.0 }
     g.wings.step(mut w, g.arms, f.head.pos, facing, unit(speed / 12.0) * unit(g.flight.hold), calling, dt)
-    g.sky.step(mut w, f.head.pos, if g.mode == .Owl && g.stage == .Flying { unit(g.clock / DAWN) } else { 0.0 })
+    // The owl hunts until the day comes, and the last moths fly in its first light.
+    let dawn = if g.stage == .Over { g.dawn } else if g.stage != .Flying { 0.0f32 } else if g.mode == .Owl { unit(g.clock / DAWN) } else if g.mode == .Hunt && g.begun { 0.72 * unit(1.0 - g.clock / LAST_LIGHT) } else { 0.0 }
+    g.dawn = ease_to(g.dawn, dawn, 1.2, dt)
+    g.sky.step(mut w, f.head.pos, g.dawn)
+    g.air.step(mut w, g.plan, f.head.pos, bxr.input.heading(f.head), g.city.funnel(), g.time, dt, g.dawn)
     g.city.step(mut w, g.plan, f.head.pos, g.time, dt, f.choices.plenty())
+    if g.city.folk.step(mut w, g.plan.land, f.head.pos, if aloft { speed } else { 0.0 }, g.time, dt) is .Some(at) { say(mut g, mut w, S_GASP, at, 0.9, if g.turn % 2 == 0 { 0.86 } else { 1.22 }) }
     g.owl_shape.step(mut w, g.owl, f.head.pos, if g.paused { 0.0 } else { dt })
     // Fewer of them for whoever asked for calm: they are what makes speed felt.
     g.feel.specks(mut w, f.head.pos, g.flight.velocity, if aloft { [0.35f32, 0.75, 1.0][g.set.comfort.to_u64()] * smaller(f.choices.plenty(), 1.0) } else { 0.12 })
@@ -288,6 +304,7 @@ priv fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) -> f32 {
     let k = pace(g.set.comfort.to_u64())
     // Warm from a sip, it is a little faster, except for those who asked for calm.
     if g.prey.warm > 0.0 && g.set.comfort > 0 { k.cruise *= 1.18; k.dive *= 1.1 }
+    g.flight.draught = if g.flight.flying && (g.mode == .Bells || g.mode == .River) { g.run.draught(here, k.cruise) } else { math.Vec3.ZERO }
     g.flight.step(g.plan.land, g.plan.solids, k, wish, dt, if g.flight.flying { g.plan.warmth(here) * k.climb * 1.35 } else { 0.0 })
     w.rig.turn_about(here, wrap(g.flight.heading - turn))
     w.rig.pos = w.rig.pos.add(g.flight.pos.sub(here))
@@ -539,6 +556,10 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
         g.words.tell(mut w, 70, "Caught it", .Find, 2.0)
         deed(mut g, mut w, DEED_HAWK)
     }
+    // Who holds back behind it is told what wings are for.
+    if g.prey.hawk.live && g.prey.hawk.age > 7.0 && g.flight.speed < pace(g.set.comfort.to_u64()).cruise * 0.9 && g.prey.hawk.at.sub(mouth).length() < 45.0 {
+        g.words.tell(mut w, 73, "Beat your wings to catch up", .Lesson, 3.0)
+    }
     if g.bowls.step(g.plan, mouth, dt) is .Some(i) { sip(mut g, mut w, i) }
     match g.mode {
         // Now and then one shows itself to somebody who only flies about.
@@ -572,7 +593,7 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
                 }
                 // So close that the air it pushes is felt.
                 .Passes => {
-                    answer(mut g, mut w, S_AIR, now, g.owl.at, 1.0, 1.7)
+                    answer(mut g, mut w, S_RUSH, now, g.owl.at, 1.0, 1.7)
                     answer(mut g, mut w, S_FLAP, now, g.owl.at, 0.9, 0.5)
                     let side: u32 = if g.owl.at.sub(now).dot(v3(-way.z, 0.0, way.x)) > 0.0 { 1 } else { 0 }
                     w.haptic(side, 0.9, 160.0)
@@ -705,7 +726,7 @@ priv fn roam(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, spee
     if g.feel.gone_by(g.flight.near, speed, dt) {
         let at = now.sub(g.flight.aside.scale(g.flight.near))
         let close = 1.0 - unit((g.flight.near - 0.6) / 2.4)
-        say(mut g, mut w, S_AIR, at, (0.35 + 0.6 * close) * unit(speed / 14.0), 1.35 + 0.3 * close)
+        say(mut g, mut w, S_RUSH, at, (0.35 + 0.6 * close) * unit(speed / 14.0), 1.35 + 0.3 * close)
         let off = g.flight.aside.dot(right)
         // On the side it goes by, or in both hands when it is below.
         if off > -0.5 { w.haptic(0, 0.2 + 0.5 * close, 50.0) }
@@ -722,7 +743,7 @@ priv fn roam(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, spee
                 color: math.Vec4.new(0.42, 0.55, 0.72, 1.0), color_end: math.Vec4.new(0.05, 0.08, 0.14, 1.0),
             })
         }
-        if due(mut g.feel.hiss, 0.20, dt) { say_near(mut g, mut w, S_AIR, 0.30, 1.95) }
+        if due(mut g.feel.hiss, 0.20, dt) { say_near(mut g, mut w, S_RUSH, 0.30, 1.95) }
         if g.feel.wet > 4.0 { deed(mut g, mut w, DEED_RIVER) }
     } else { g.feel.wet = larger(g.feel.wet - 2.0 * dt, 0.0) }
     // Smoke is warm.
@@ -1039,11 +1060,11 @@ priv fn listen(mut g: Game, mut w: bxr.World, speed: f32, dt: f32) {
     let fast = unit(speed / 24.0)
     let wish = g.arms.wish
     let flying = g.stage == .Flying && !g.paused && !g.perched
-    if due(mut g.feel.wind, 0.23, dt) {
-        say_near(mut g, mut w, S_AIR, 0.045 + 0.62 * fast * std.f32.sqrt(fast), 0.60 + 1.0 * fast)
+    if due(mut g.feel.wind, 0.45, dt) {
+        say_near(mut g, mut w, S_AIR, 0.05 + 0.66 * fast * std.f32.sqrt(fast), 0.70 + 0.85 * fast)
         // Folded wings, and stone close by, whistle over it.
         let edge = unit(larger(wish.tuck * fast * 1.3, (1.0 - g.flight.near / 3.5) * fast * 1.2))
-        if flying && edge > 0.08 { say_near(mut g, mut w, S_AIR, 0.42 * edge, 1.75 + 0.45 * fast) }
+        if flying && edge > 0.08 { say_near(mut g, mut w, S_RUSH, 0.34 * edge, 1.75 + 0.45 * fast) }
     }
     if wish.flap > 0.0 && (flying || g.arms.by_arm) {
         say_near(mut g, mut w, S_FLAP, 0.34 + 0.32 * smaller(wish.flap, 1.4), 1.12 - 0.20 * smaller(wish.flap, 1.4))
@@ -1058,10 +1079,21 @@ priv fn listen(mut g: Game, mut w: bxr.World, speed: f32, dt: f32) {
             if push + shake > 0.03 { w.haptic(i.to_u32(), push + shake, 50.0) }
         }
     }
+    // The town, to whoever comes down to it: talk in the market, the river against its quays, and a dog somewhere.
+    let here = g.flight.pos
+    if !g.paused && due(mut g.town_due[0], 3.3, dt) && MARKET.sub(here).length() < 80.0 { say(mut g, mut w, S_MURMUR, MARKET.add(v3(0.0, 3.0, 0.0)), 1.0, 1.0) }
+    let off = here.x - river(here.z)
+    if !g.paused && due(mut g.town_due[1], 2.0, dt) && here.y < 18.0 && off.abs() < 30.0 {
+        say(mut g, mut w, S_LAP, v3(river(here.z) + if off > 0.0 { RIVER_HALF } else { -RIVER_HALF }, 0.4, here.z), 0.8, 1.0)
+    }
+    if !g.paused && due(mut g.town_due[2], 24.0 + (g.turn % 23).to_f32(), dt) && here.y < 90.0 {
+        let h = g.plan.houses[g.turn * 37 % g.plan.houses.len()].at.sub(here)
+        say(mut g, mut w, S_DOG, here.add(h.normalize_or_zero().scale(std.f32.clamp(h.length(), 12.0, 26.0))), 0.6, 1.0)
+    }
     // The night train, over the river.
     let train = g.city.funnel()
     let far = train.sub(g.flight.pos).length()
-    if due(mut g.chuff_due, 0.36, dt) && far < 130.0 { say(mut g, mut w, S_AIR, train, 0.9, 0.55) }
+    if due(mut g.chuff_due, 0.36, dt) && far < 130.0 { say(mut g, mut w, S_RUSH, train, 0.9, 0.55) }
 }
 
 fn play_music(mut g: Game, mut w: bxr.World) {

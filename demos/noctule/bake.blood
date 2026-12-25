@@ -1,0 +1,151 @@
+/// What bake.mjs asks for: the town seen from straight above, one row of the picture at a time.
+namespace noctule
+
+/// Texels across the picture, which shows [`MAP`] metres to every side.
+const TEXELS: u64 = 1024
+/// How high above the ground light is looked at.
+const KNEE: f32 = 0.35
+
+/// Where something can stand: the ground, or the deck of a bridge. `None` inside of a building.
+priv fn Plan.stand(p: Plan, x: f32, z: f32) -> Option<math.Vec3> {
+    let y = p.land.floor(x, z)
+    if (x - river(z)).abs() < 36.0 {
+        // The decks lie at 11 metres, and the ways up to them slope.
+        for k in 0..18u64 {
+            let top = 11.2 - 0.5 * k.to_f32()
+            if top <= y + 0.5 { break }
+            if p.solids.clear(p.land, v3(x, top - 0.5, z)).far < 0.0 {
+                if p.solids.clear(p.land, v3(x, top + 0.6, z)).far > 0.0 { return .Some(v3(x, top, z)) }
+                return .None
+            }
+        }
+    }
+    if p.solids.clear(p.land, v3(x, y + 1.2, z)).far < 0.0 { return .None }
+    .Some(v3(x, y, z))
+}
+
+/// How much of a light at `to` reaches `from`, with a soft edge that is `wide` metres after one metre.
+priv fn Plan.reaches(p: Plan, from: math.Vec3, way: math.Vec3, far: f32, wide: f32) -> f32 {
+    let at: f32 = 0.5
+    let left: f32 = 1.0
+    for _ in 0..70u64 {
+        if at >= far { break }
+        let q = from.add(way.scale(at))
+        let c = p.solids.clear(p.land, q).far
+        left = smaller(left, unit(0.5 + 0.5 * c / (wide * at + 0.05)))
+        if left <= 0.0 { return 0.0 }
+        at += std.f32.clamp(c, 0.25, 5.5)
+    }
+    left
+}
+
+/// The shadows of firs, which stand in for themselves as cones.
+priv fn Plan.under_firs(p: Plan, at: math.Vec3) -> f32 {
+    let left: f32 = 1.0
+    let (mx, mz, up) = (MOON.x, MOON.z, MOON.y)
+    let flat = std.f32.hypot(mx, mz)
+    for f in p.firs {
+        let (dx, dz) = (f.x - at.x, f.z - at.z)
+        if dx.abs() > 24.0 || dz.abs() > 24.0 { continue }
+        // How far along the ray it is passed, and how far beside.
+        let along = (dx * mx + dz * mz) / flat
+        let beside = (dx * mz - dz * mx).abs() / flat
+        let tall = 11.5 * f.w
+        let near = std.f32.hypot(dx, dz)
+        left *= 0.35 + 0.65 * std.f32.smoothstep(0.4, 3.2 * f.w, near)
+        if along < 0.0 { continue }
+        let y = at.y + along * up / flat - f.y
+        let r = 2.6 * f.w * unit(1.0 - (y - 1.0) / tall)
+        left *= 1.0 - 0.85 * (1.0 - std.f32.smoothstep(r - 0.5, r + 0.6, beside)) * unit((tall - y) * 0.5)
+    }
+    left
+}
+
+/// Metres to a line through `list`.
+priv fn off_road(list: [math.Vec2], x: f32, z: f32) -> f32 {
+    let best: f32 = 999.0
+    for i in 1..list.len() {
+        let (a, b) = (list[i - 1], list[i])
+        let (dx, dz) = (b.x - a.x, b.y - a.y)
+        let t = unit(((x - a.x) * dx + (z - a.y) * dz) / (dx * dx + dz * dz))
+        best = smaller(best, std.f32.hypot(x - a.x - t * dx, z - a.y - t * dz))
+    }
+    best
+}
+
+/// How paved it is: 1 in a street, and below 0.3 the tone of a field, with dark hedges round it.
+priv fn Plan.way(p: Plan, x: f32, z: f32) -> f32 {
+    let wobble = 2.5 * bxr.geo.fbm2(61, x * 0.05, z * 0.05, 2)
+    let castle = off_road([math.Vec2.new(-114.0, -56.0), math.Vec2.new(-141.0, -76.0), math.Vec2.new(-126.0, -102.0), math.Vec2.new(-164.0, -118.0), math.Vec2.new(-150.0, -140.0), math.Vec2.new(-130.0, -146.0)], x + wobble, z + wobble)
+    let south = off_road([math.Vec2.new(60.0, 120.0), math.Vec2.new(72.0, 166.0), math.Vec2.new(96.0, 214.0), math.Vec2.new(78.0, 262.0), math.Vec2.new(104.0, 330.0)], x + wobble, z + wobble)
+    let east = off_road([math.Vec2.new(212.0, 40.0), math.Vec2.new(252.0, 58.0), math.Vec2.new(270.0, 104.0), math.Vec2.new(330.0, 128.0)], x + wobble, z + wobble)
+    let road = 0.62 - 0.62 * std.f32.smoothstep(1.5, 2.6, smaller(castle, smaller(south, east)))
+    let town = std.f32.smoothstep(0.02, 0.10, paved(x, z) + 0.05 * bxr.geo.fbm2(62, x * 0.06, z * 0.06, 2))
+    // Fields: the nearest of points strewn about.
+    let (fx, fz) = ((x + 0.35 * z) / 46.0, (z - 0.35 * x) / 31.0)
+    let first: f32 = 9.0
+    let second: f32 = 9.0
+    let tone: f32 = 0.0
+    for i in 0..9u64 {
+        let (cx, cz) = (std.f32.floor(fx) + (i % 3).to_f32() - 1.0, std.f32.floor(fz) + (i / 3).to_f32() - 1.0)
+        let h = bxr.geo.hash2(63, cx.to_i32(), cz.to_i32())
+        let (jx, jz) = (std.f32.fract(h.to_f32() * 0.000013), std.f32.fract(h.to_f32() * 0.0000071))
+        let d = (cx + 0.2 + 0.6 * jx - fx).abs() + (cz + 0.2 + 0.6 * jz - fz).abs()
+        if d < first { second = first; first = d; tone = jx } else if d < second { second = d }
+    }
+    let hedge = std.f32.smoothstep(0.015, 0.05, second - first)
+    larger(larger(road, town), (0.04 + 0.22 * tone) * hedge)
+}
+
+fn hex(mut out: Vec<u8>, x: f32) {
+    let digits: [u8] = "0123456789abcdef"
+    let n = (unit(x) * 255.0 + 0.5).to_u64()
+    out.push(digits[n / 16])
+    out.push(digits[n % 16])
+}
+
+/// Lamplight, moonlight, paving, and whether there is a building instead, for every texel of a row.
+pub fn Plan.map_row(p: Plan, row: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(TEXELS * 8)
+    let step = 2.0 * MAP / TEXELS.to_f32()
+    let z = (row.to_f32() + 0.5) * step - MAP
+    let moon = MOON.normalize_or_zero()
+    for i in 0..TEXELS {
+        let x = (i.to_f32() + 0.5) * step - MAP
+        let .Some(foot) = p.stand(x, z) else {
+            for k in 0..4u64 { hex(mut out, if k == 3 { 1.0 } else { 0.0 }) }
+            continue
+        }
+        let at = v3(x, foot.y + KNEE, z)
+        let lamps: f32 = 0.0
+        for i in 0..p.lamps.len() + p.glows.len() {
+            let hung = i >= p.lamps.len()
+            let l = if hung { p.glows[i - p.lamps.len()] } else { p.lamps[i] }
+            let d = l.sub(at)
+            let far2 = d.x * d.x + d.z * d.z
+            if far2 > 900.0 || d.y < 0.2 { continue }
+            let far = d.length()
+            let near = 3.2 / larger(far, 2.6)
+            let shine = near * near * near * 0.85 + 0.085 * unit(1.0 - far / 30.0)
+            if shine < 0.004 { continue }
+            // A stall's own table and roof are no wall round its lamp.
+            lamps += shine * if hung { 0.75 * unit((7.0 - far) * 0.5) } else { p.reaches(at, d.scale(1.0 / far), far - 0.4, 0.10) }
+        }
+        // Windows spill in patches along the foot of a wall.
+        let wall = p.solids.clear(p.land, v3(x, foot.y + 5.0, z)).far
+        let patch = std.f32.smoothstep(-0.05, 0.35, bxr.geo.fbm2(71, x * 0.21, z * 0.21, 2))
+        if paved(x, z) > 0.1 { lamps += 0.42 * patch * std.f32.exp(-larger(wall, 0.0) / 1.7) }
+        let seen = p.reaches(at, moon, 110.0, 0.035) * p.under_firs(at)
+        // How much of the sky there is between the roofs.
+        let sky: f32 = 0.0
+        for k in 0..8u64 {
+            let (sn, cs) = std.f32.sin_cos(k.to_f32() * 0.7854)
+            sky += p.reaches(at, v3(sn * 0.76, 0.65, cs * 0.76), 22.0, 0.5)
+        }
+        hex(mut out, lamps * 0.6)
+        hex(mut out, 0.72 * seen + 0.28 * sky / 8.0)
+        hex(mut out, p.way(x, z))
+        hex(mut out, 0.0)
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
