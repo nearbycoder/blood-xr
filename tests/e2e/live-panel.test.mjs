@@ -36,7 +36,8 @@ test('asked by voice, done by an agent, and taken back on the panel', { timeout:
   const { pointing, pointing_at_start: start } = heard.all[1];
   assert.equal((start ?? pointing).best, '1:2');
   assert.equal((start ?? pointing).pointed_at_just_before.id, '1:2');
-  assert.equal((await state()).phase, 'thinking');
+  // The agent can have the words a moment before the page is told so.
+  await page.waitForFunction(() => app.live.state.phase === 'thinking', null, { timeout: 5000 });
   const edit = await agent.call('world_edit', { operations: [{ op: 'set', entity: '1:2', color: 'gold', grow: 1.5 }] });
   assert.ok(!edit.error, edit.text);
   await agent.call('say', { text: 'It is gold now, and half as big again.' });
