@@ -61,6 +61,13 @@ pub struct Bow {
     touch: f32 = 9.0
     priv parts: BowParts
     priv beads: Vec<bxr.Entity> = []
+    /// Marks along the limbs that light up one after another as it is drawn.
+    priv marks: Vec<bxr.Entity> = []
+    /// How bright they are. They go out slowly after a shot.
+    priv ember: f32 = 0.0
+    /// Where the handle and the middle of the string were last drawn.
+    priv held_at: math.Vec3 = math.Vec3.ZERO
+    priv string_at: math.Vec3 = math.Vec3.ZERO
 }
 
 @derive(Copy)
@@ -71,10 +78,11 @@ priv struct BowParts {
     strings: [bxr.Entity; 2]
     arrow: bxr.Entity
     coal: bxr.Entity
-    gilt: bxr.Entity
 }
 
 priv const BEADS: u64 = 16
+/// Marks on each limb.
+priv const MARKS: u64 = 6
 /// Beads on show unless a longer line was asked for in the settings.
 priv const FEW: u64 = 11
 /// Metres the string hand moves from rest to full draw.
@@ -91,23 +99,24 @@ pub const LEAST: f32 = 0.14
 priv const SHELF: f32 = 0.035
 
 pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
-    let limb = w.mesh(bow_limb())
-    let grip = w.mesh(bow_grip())
+    let limb = w.mesh(bow_limb(looks.stuff))
+    let grip = w.mesh(bow_grip(looks.stuff))
     let cord = w.mesh(rod())
-    let shaft = w.mesh(arrow())
+    let shaft = w.mesh(arrow(looks.stuff))
     let coal = w.mesh(bxr.geo.soft_disc())
     let bead = w.mesh(bxr.geo.icosphere(1.0, 1))
     let o = math.Vec3.ZERO
     let b = Bow {
         parts: BowParts {
-            upper: w.spawn(limb, looks.wood, o), lower: w.spawn(limb, looks.wood, o), grip: w.spawn(grip, looks.shadow, o)
+            upper: w.spawn(limb, looks.stuff.all, o), lower: w.spawn(limb, looks.stuff.all, o), grip: w.spawn(grip, looks.stuff.all, o)
             strings: [w.spawn(cord, looks.bone, o), w.spawn(cord, looks.bone, o)]
-            gilt: w.spawn(w.mesh(bow_gilt()), looks.bone, o)
-            arrow: w.spawn(shaft, looks.bone, o), coal: w.spawn(coal, looks.halo, o)
+            arrow: w.spawn(shaft, looks.stuff.all, o), coal: w.spawn(coal, looks.halo, o)
         }
     }
     w.set_name(b.parts.grip, "the bow")
     for _ in 0..BEADS { b.beads.push(w.spawn(bead, looks.wash, o)) }
+    let mark = w.mesh(bow_mark())
+    for _ in 0..MARKS * 2 { b.marks.push(w.spawn(mark, looks.fire, o)) }
     b
 }
 
@@ -435,14 +444,16 @@ priv fn tied(bend: f32) -> math.Vec3 {
 
 pub fn Bow.show(b: Bow, mut w: bxr.World, on: bool) {
     let p = b.parts
-    for e in [p.upper, p.lower, p.grip, p.strings[0], p.strings[1], p.arrow, p.coal, p.gilt] { w.set_shown(e, on) }
+    for e in [p.upper, p.lower, p.grip, p.strings[0], p.strings[1], p.arrow, p.coal] { w.set_shown(e, on) }
+    for e in b.marks { w.set_shown(e, on) }
 }
 
-pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye: math.Vec3, long: bool, time: f32) {
+pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye: math.Vec3, long: bool, time: f32, dt: f32) {
     let p = b.parts
     let k = b.scale
     let shiver = if b.full > 0.0 { std.f32.min(0.0007 + 0.0006 * b.full, 0.0026) * std.f32.sin(time * 140.0) } else { 0.0 }
     let base = b.pos.add(b.rot.mul_vec3(math.Vec3.new(shiver, 0.0, b.kick.value * 0.25)))
+    b.held_at = base
     let bend = REST_BEND + 0.36 * b.draw + b.twang.value * 0.10
     let tip = tied(bend)
     // Mid-string: on the line between the ends at rest, and in the fingers when drawn.
@@ -450,10 +461,6 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     w.set_pos(p.grip, base)
     w.set_rot(p.grip, b.rot)
     w.set_scale(p.grip, math.Vec3.splat(k))
-    w.set_pos(p.gilt, base)
-    w.set_rot(p.gilt, b.rot)
-    w.set_scale(p.gilt, math.Vec3.splat(k))
-    w.set_param(p.gilt, -0.35)
     w.set_pos(p.upper, base.add(b.rot.mul_vec3(math.Vec3.new(0.0, ROOT_Y * k, 0.0))))
     w.set_rot(p.upper, b.rot.mul(turn_x(bend)))
     w.set_scale(p.upper, math.Vec3.splat(k))
@@ -468,6 +475,8 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
         w.set_scale(p.strings[i], math.Vec3.new(0.0042 * k, 0.0042 * k, end.distance(middle)))
         w.set_param(p.strings[i], 0.5 + 0.8 * b.draw)
     }
+    b.light_up(mut w, base, bend, time, dt)
+    b.string_at = middle
     // The next arrow slides on to the string.
     let slide = bxr.anim.ease(.OutCubic, b.ready)
     let tail = base.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, mid.z).scale(k)))
@@ -479,7 +488,7 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     w.set_param(p.arrow, 0.2)
     if b.point != b.dressed {
         b.dressed = b.point
-        w.set_material(p.arrow, if b.point == .Silver { looks.silver } else { looks.bone })
+        w.set_material(p.arrow, if b.point == .Silver { looks.silver } else { looks.stuff.all })
     }
     w.set_shown(p.coal, b.point != .Plain && b.ready > 0.15)
     if b.point != .Plain {
@@ -504,6 +513,32 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
         w.set_color(b.beads[i], bxr.rgba(1.0, 0.80, 0.66, seen * (1.0 - u) * 0.95))
     }
 }
+
+/// Lights as many of the marks as the draw has reached, from the handle outward. At full draw all of them
+/// burn, so that nobody has to guess whether there is more to pull.
+priv fn Bow.light_up(mut b: Bow, mut w: bxr.World, base: math.Vec3, bend: f32, time: f32, dt: f32) {
+    b.ember = if b.draw > b.ember { b.draw } else { bxr.anim.damp(b.ember, b.draw, 5.0, dt) }
+    let full = if b.full > 0.0 { 1.0 + 0.35 * std.f32.sin(time * 9.0) } else { 0.0 }
+    for i in 0..MARKS * 2 {
+        let up: f32 = if i < MARKS { 1.0 } else { -1.0 }
+        let n = (i % MARKS).to_f32()
+        let (at, run) = on_limb(0.115 + 0.088 * n + (if n > 2.5 { 0.045 } else { 0.0 }))
+        let (_, deep) = limb_size(0.3)
+        let q = b.rot.mul(turn_x(bend * up)).mul(if up > 0.0 { math.Quat.IDENTITY } else { turn_z(std.f32.PI) })
+        let root = base.add(b.rot.mul_vec3(math.Vec3.new(0.0, ROOT_Y * up * b.scale, 0.0)))
+        let out = math.Vec3.new(0.0, -run.y, run.x)
+        w.set_pos(b.marks[i], root.add(q.mul_vec3(math.Vec3.new(0.0, at.x, at.y).add(out.scale(deep + 0.0012)).scale(b.scale))))
+        w.set_rot(b.marks[i], q.mul(bxr.anim.look_rotation(out.neg(), math.Vec3.new(0.0, run.x, run.y))))
+        w.set_scale(b.marks[i], math.Vec3.splat(b.scale * (1.0 - 0.07 * n)))
+        let lit = std.f32.clamp(b.ember * MARKS.to_f32() * 1.02 - n, 0.0, 1.0)
+        let c = math.Vec3.new(0.012, 0.0025, 0.002).lerp(math.Vec3.new(0.62, 0.085, 0.012), lit).lerp(math.Vec3.new(1.0, 0.36, 0.09), std.f32.clamp(full, 0.0, 1.0))
+        w.set_color(b.marks[i], tint(c))
+    }
+}
+
+/// Where the handle is drawn, with its kick, and the middle of the string.
+fn Bow.base(b: Bow) -> math.Vec3 { b.held_at }
+fn Bow.string(b: Bow) -> math.Vec3 { b.string_at }
 
 /// Bends a shot a little towards what it nearly hits, by at most `most` radians. Bare hands shake more
 /// than controllers, and need more of it.

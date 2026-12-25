@@ -1,0 +1,265 @@
+/// What the player holds: bow, arrows, and what is worn on the arms. All of it is lit by the moon, and each
+/// piece is one mesh of many stuffs.
+namespace nightwatch
+
+/// The stuffs. Meshes name them for each vertex, and wear `all`.
+@derive(Copy)
+pub struct Stuff {
+    pub all: bxr.MaterialId
+    pub wood: bxr.MaterialId
+    pub horn: bxr.MaterialId
+    pub gold: bxr.MaterialId
+    pub leather: bxr.MaterialId
+    pub steel: bxr.MaterialId
+    pub red: bxr.MaterialId
+    pub cloth: bxr.MaterialId
+}
+
+pub fn Stuff.new(mut w: bxr.World) -> Stuff {
+    Stuff {
+        all: w.material(bxr.Material { flags: bxr.abi.MATF_LOOKS })
+        wood: w.material(bxr.Material { color: math.Vec3.new(0.19, 0.050, 0.026), roughness: 0.36 })
+        horn: w.material(bxr.Material { color: math.Vec3.new(0.62, 0.49, 0.33), roughness: 0.42, emissive: math.Vec3.new(0.030, 0.022, 0.014) })
+        gold: w.material(bxr.Material { color: math.Vec3.new(0.95, 0.60, 0.22), roughness: 0.34, metallic: 1.0, emissive: math.Vec3.new(0.050, 0.026, 0.007) })
+        leather: w.material(bxr.Material { color: math.Vec3.new(0.070, 0.026, 0.017), roughness: 0.58 })
+        steel: w.material(bxr.Material { color: math.Vec3.new(0.60, 0.62, 0.68), roughness: 0.30, metallic: 1.0, emissive: math.Vec3.new(0.018, 0.018, 0.022) })
+        red: w.material(bxr.Material { color: math.Vec3.new(0.20, 0.010, 0.010), roughness: 0.6, emissive: math.Vec3.new(0.014, 0.0, 0.0) })
+        cloth: w.material(bxr.Material { color: math.Vec3.new(0.060, 0.012, 0.016), roughness: 0.9 })
+    }
+}
+
+/// Adds `part`, made of `of`.
+priv fn made(mut m: bxr.geo.Mesh, move part: bxr.geo.Mesh, of: bxr.MaterialId, where_: math.Transform = math.Transform.IDENTITY) {
+    part.look(of.raw)
+    m.append(part, where_)
+}
+
+// ── The bow ────────────────────────────────────────────────────────────────────────────────────
+
+/// Where a limb is fixed to the handle, in the bow's space.
+pub const ROOT_Y: f32 = 0.10
+/// Where the string is tied, in the limb's space.
+pub const NOCK: math.Vec3 = math.Vec3 { x: 0.0, y: 0.475, z: 0.088 }
+
+/// The curve of a limb from where it bends, as y and z. A recurve: away, back, and away again at the tip.
+priv const CURVE: [math.Vec2; 9] = [
+    math.Vec2 { x: 0.0, y: 0.0 }, math.Vec2 { x: 0.10, y: -0.022 }, math.Vec2 { x: 0.20, y: -0.020 }, math.Vec2 { x: 0.29, y: 0.012 }, math.Vec2 { x: 0.36, y: 0.060 }
+    math.Vec2 { x: 0.42, y: 0.108 }, math.Vec2 { x: 0.455, y: 0.112 }, math.Vec2 { x: 0.48, y: 0.090 }, math.Vec2 { x: 0.485, y: 0.060 },
+]
+
+/// A point on it, `t` from 0 at the root to 1 at the tip, and which way it runs there.
+fn on_limb(t: f32) -> (math.Vec2, math.Vec2) {
+    let s = std.f32.clamp(t, 0.0, 1.0) * 8.0
+    let i = std.num.min(s.to_u64(), 7)
+    let u = s - i.to_f32()
+    let (b, c) = (CURVE[i], CURVE[i + 1])
+    let a = if i > 0 { CURVE[i - 1] } else { b.scale(2.0).sub(c) }
+    let d = if i < 7 { CURVE[i + 2] } else { c.scale(2.0).sub(b) }
+    let m0 = c.sub(a).scale(0.5)
+    let m1 = d.sub(b).scale(0.5)
+    let p = b.scale(1.0 - u * u * (3.0 - 2.0 * u)).add(c.scale(u * u * (3.0 - 2.0 * u))).add(m0.scale(u * (1.0 - u) * (1.0 - u))).sub(m1.scale(u * u * (1.0 - u)))
+    let run = m0.lerp(m1, u).add(c.sub(b)).normalize_or_zero()
+    (p, run)
+}
+
+/// Half the width of a limb, and half its depth.
+fn limb_size(t: f32) -> (f32, f32) { (0.0165 * (1.0 - 0.60 * t), 0.0092 * (1.0 - 0.42 * t)) }
+
+/// The upper limb: dark wood with a strip of horn let into the side that faces the archer, bound three times,
+/// and tipped with horn. The arrow flies along -Z.
+pub fn bow_limb(g: Stuff) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rings: u64 = 20
+    // Corners of the section, from the archer's side round. The first edge is the strip.
+    let across: [math.Vec2; 8] = [
+        math.Vec2.new(0.36, 1.0), math.Vec2.new(-0.36, 1.0), math.Vec2.new(-0.86, 0.66), math.Vec2.new(-1.0, -0.15)
+        math.Vec2.new(-0.62, -0.92), math.Vec2.new(0.62, -0.92), math.Vec2.new(1.0, -0.15), math.Vec2.new(0.86, 0.66)
+    ]
+    for s in 0..8u64 {
+        let part = bxr.geo.Mesh.new()
+        for i in 0..=rings {
+            let t = i.to_f32() / rings.to_f32()
+            let (p, run) = on_limb(t)
+            let out = math.Vec3.new(0.0, -run.y, run.x)
+            let (wide, deep) = limb_size(t)
+            for k in 0..2u64 {
+                let c = across[(s + k) % 8]
+                // The strip is flat, and all else is rounded.
+                let n = if s == 0 { out } else { math.Vec3.X.scale(c.x * 0.8).add(out.scale(c.y)).normalize_or_zero() }
+                let _ = part.vertex(math.Vec3.new(c.x * wide, p.x, p.y).add(out.scale(c.y * deep)), n, 0.0, 0.0)
+            }
+            if i == 0 { continue }
+            let b = (i * 2).to_u32()
+            part.triangle(b - 2, b + 1, b - 1)
+            part.triangle(b - 2, b, b + 1)
+        }
+        made(mut m, part, if s == 0 { g.horn } else { g.wood })
+    }
+    for t in [0.03f32, 0.055, 0.40, 0.425, 0.735, 0.76] {
+        let (p, run) = on_limb(t)
+        let (wide, deep) = limb_size(t)
+        let q = turn_to(math.Vec3.new(0.0, run.x, run.y))
+        made(mut m, bxr.geo.torus(1.0, 0.16, 14, 5).transformed(math.Transform.from_scale_rotation_translation(math.Vec3.new(wide * 1.02, 0.018, deep * 1.10), turn_x(std.f32.HALF_PI), math.Vec3.ZERO)), g.gold, math.Transform.from_rotation_translation(q, math.Vec3.new(0.0, p.x, p.y)))
+    }
+    // The tip, where the string is tied.
+    let path: Vec<math.Vec3> = []
+    for t in [0.80f32, 0.86, 0.92, 0.97, 1.0] { let (p, _) = on_limb(t); path.push(math.Vec3.new(0.0, p.x, p.y)) }
+    let (last, run) = on_limb(1.0)
+    path.push(math.Vec3.new(0.0, last.x + run.x * 0.02 - 0.004, last.y + run.y * 0.02))
+    made(mut m, bxr.geo.tube(path, 0.0082, 7), g.horn)
+    m
+}
+
+/// The handle: a leather thong wound round it, collars of gold, a shelf for the arrow, and at each end a bat
+/// with its wings spread.
+pub fn bow_grip(g: Stuff) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let line: Vec<math.Vec2> = [math.Vec2.new(0.0, -0.092)]
+    let winds: u64 = 13
+    for i in 0..winds * 2 + 1 {
+        let y = -0.09 + 0.18 * i.to_f32() / (winds * 2).to_f32()
+        // It swells where the fingers close, and is a little thinner for the thumb.
+        let r = 0.0155 + 0.0022 * std.f32.cos(y * 52.0 + 0.7)
+        line.push(math.Vec2.new(r - (if i % 2 == 0 { 0.0015 } else { 0.0 }), y))
+    }
+    line.push(math.Vec2.new(0.0, 0.092))
+    made(mut m, bxr.geo.lathe(line, 12, 1.2), g.leather)
+    let collar: [math.Vec2; 8] = [
+        math.Vec2.new(0.0, -0.013), math.Vec2.new(0.0175, -0.012), math.Vec2.new(0.0205, -0.007), math.Vec2.new(0.0170, -0.002)
+        math.Vec2.new(0.0185, 0.004), math.Vec2.new(0.0215, 0.008), math.Vec2.new(0.0180, 0.013), math.Vec2.new(0.0, 0.013)
+    ]
+    let ring = bxr.geo.lathe(collar, 14, 0.6)
+    let crest = crest()
+    for up in [1.0f32, -1.0] {
+        made(mut m, ring.clone(), g.gold, at(math.Vec3.new(0.0, 0.098 * up, 0.0)))
+        made(mut m, crest.clone(), g.gold, sized(math.Vec3.new(1.0, 1.0, 1.0), if up > 0.0 { math.Quat.IDENTITY } else { turn_z(std.f32.PI) }, math.Vec3.new(0.0, 0.104 * up, 0.012)))
+    }
+    let shelf = bxr.geo.Mesh.new()
+    spike(mut shelf, math.Vec3.new(-0.006, 0.026, -0.004), math.Vec3.new(-0.006, 0.030, -0.034), 0.0075, 0.003)
+    spike(mut shelf, math.Vec3.new(0.006, 0.026, -0.004), math.Vec3.new(0.006, 0.030, -0.034), 0.0075, 0.003)
+    made(mut m, shelf, g.horn)
+    m
+}
+
+/// A bat with its wings spread, 8 cm across, in XY and facing the archer.
+priv fn crest() -> bxr.geo.Mesh {
+    let half: [math.Vec2; 9] = [
+        math.Vec2.new(0.0, -0.012), math.Vec2.new(0.007, -0.004), math.Vec2.new(0.014, -0.008), math.Vec2.new(0.021, 0.001), math.Vec2.new(0.029, -0.001)
+        math.Vec2.new(0.041, 0.017), math.Vec2.new(0.026, 0.013), math.Vec2.new(0.012, 0.012), math.Vec2.new(0.006, 0.019)
+    ]
+    let line: Vec<math.Vec2> = []
+    for p in half { line.push(p) }
+    line.push(math.Vec2.new(0.0, 0.012))
+    for i in 0..8u64 { line.push(math.Vec2.new(-half[8 - i].x, half[8 - i].y)) }
+    bxr.geo.extrude(line, 0.004)
+}
+
+/// One of the marks along a limb that light up as it bends: a tongue of fire, 16 mm tall, facing +Z.
+pub fn bow_mark() -> bxr.geo.Mesh {
+    let line: [math.Vec2; 6] = [math.Vec2.new(0.0, -0.007), math.Vec2.new(0.0034, -0.001), math.Vec2.new(0.0022, 0.003), math.Vec2.new(0.0, 0.009), math.Vec2.new(-0.0022, 0.003), math.Vec2.new(-0.0034, -0.001)]
+    let m = bxr.geo.Mesh.new()
+    for p in line { let _ = m.vertex(math.Vec3.new(p.x, p.y, 0.0), math.Vec3.Z, 0.0, 0.0) }
+    for i in 1..5u32 { m.triangle(0, i, i + 1) }
+    m
+}
+
+/// One metre of string along -Z, one metre thick, to be scaled.
+pub fn rod() -> bxr.geo.Mesh {
+    bxr.geo.cylinder(0.5, 1.0, 5).transformed(math.Transform.from_rotation_x(-std.f32.PI * 0.5))
+}
+
+// ── Arrows ─────────────────────────────────────────────────────────────────────────────────────
+
+pub const ARROW: f32 = 0.74
+
+/// An arrow whose point is at the origin and which flies along -Z.
+pub fn arrow(g: Stuff) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    made(mut m, stick(0.055, ARROW - 0.012, 0.0038, 0.0038), g.horn)
+    made(mut m, stick(ARROW - 0.022, ARROW, 0.0046, 0.0054), g.red)
+    made(mut m, stick(0.050, 0.078, 0.0062, 0.0046), g.gold)
+    // A leaf-shaped head, and three feathers, each seen from both sides.
+    let head = bxr.geo.Mesh.new()
+    for i in 0..2u64 {
+        blade(mut head, turn_z(i.to_f32() * std.f32.HALF_PI), [math.Vec2.new(0.0, 0.0), math.Vec2.new(0.0075, 0.016), math.Vec2.new(0.0135, 0.042), math.Vec2.new(0.0, 0.060), math.Vec2.new(-0.0135, 0.042), math.Vec2.new(-0.0075, 0.016)])
+    }
+    made(mut m, head, g.steel)
+    for i in 0..3u64 {
+        let vane = bxr.geo.Mesh.new()
+        let z = ARROW - 0.030
+        blade(mut vane, turn_z(i.to_f32() * std.f32.TAU / 3.0 + std.f32.HALF_PI), [
+            math.Vec2.new(0.003, z - 0.125), math.Vec2.new(0.0135, z - 0.085), math.Vec2.new(0.021, z - 0.038), math.Vec2.new(0.023, z - 0.006), math.Vec2.new(0.0175, z + 0.006), math.Vec2.new(0.003, z - 0.008)
+        ])
+        // The odd one stands away from the bow, so that a hand knows how it goes on.
+        made(mut m, vane, if i == 0 { g.horn } else { g.red })
+    }
+    m
+}
+
+/// A length of the shaft, along +Z.
+priv fn stick(from: f32, to: f32, r: f32, r2: f32) -> bxr.geo.Mesh {
+    let line: [math.Vec2; 4] = [math.Vec2.new(0.0, from), math.Vec2.new(r, from), math.Vec2.new(r2, to), math.Vec2.new(0.0, to)]
+    bxr.geo.lathe(line, 6, 0.7).transformed(math.Transform.from_rotation_x(std.f32.HALF_PI))
+}
+
+/// A thin piece, shaded on both sides, from its outline round the first point.
+priv fn blade(mut m: bxr.geo.Mesh, q: math.Quat, points: [math.Vec2; 6]) {
+    for side in [1.0f32, -1.0] {
+        let first = m.vertex_count().to_u32()
+        for p in points { let _ = m.vertex(q.mul_vec3(math.Vec3.new(p.x, 0.0, p.y)), q.mul_vec3(math.Vec3.new(0.25, side, 0.0)).normalize_or_zero(), 0.0, 0.0) }
+        for i in 1..5u32 {
+            if side > 0.0 { m.triangle(first, first + i + 1, first + i) } else { m.triangle(first, first + i, first + i + 1) }
+        }
+    }
+}
+
+// ── On the arms ────────────────────────────────────────────────────────────────────────────────
+
+/// How long it is, from the wrist to the elbow.
+pub const SLEEVE: f32 = 0.27
+
+/// From round Y to round an arm along +Z, which is wider than it is deep.
+priv fn round_arm() -> math.Transform { math.Transform.from_scale_rotation_translation(math.Vec3.new(1.0, 1.0, 0.86), turn_x(std.f32.HALF_PI), math.Vec3.ZERO) }
+
+priv fn turned(line: [math.Vec2], sides: u64) -> bxr.geo.Mesh { bxr.geo.lathe(line, sides, 0.8).transformed(round_arm()) }
+
+/// A guard of leather with a plate of steel on it, over a red sleeve: from the wrist at the origin along +Z, the
+/// back of the arm along +Y.
+pub fn sleeve(g: Stuff) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    made(mut m, turned([
+        math.Vec2.new(0.0, 0.004), math.Vec2.new(0.0265, -0.004), math.Vec2.new(0.0315, -0.014), math.Vec2.new(0.0335, -0.012), math.Vec2.new(0.0315, 0.010), math.Vec2.new(0.0325, 0.050)
+        math.Vec2.new(0.0370, 0.110), math.Vec2.new(0.0425, 0.158), math.Vec2.new(0.0455, 0.162), math.Vec2.new(0.0450, 0.166), math.Vec2.new(0.040, 0.166)
+    ], 18), g.leather)
+    // Cloth that has slid into folds behind the guard.
+    let folds: Vec<math.Vec2> = [math.Vec2.new(0.036, 0.155)]
+    for i in 0..=9u64 { folds.push(math.Vec2.new(0.0445 + 0.010 * i.to_f32() / 9.0 + (if i % 2 == 0 { 0.0 } else { 0.0035 }), 0.160 + 0.0118 * i.to_f32())) }
+    folds.push(math.Vec2.new(0.046, SLEEVE))
+    folds.push(math.Vec2.new(0.0, SLEEVE - 0.02))
+    made(mut m, turned(folds, 16), g.cloth)
+    for (z, r) in [(-0.0125f32, 0.0328f32), (0.163, 0.0450)] {
+        made(mut m, bxr.geo.torus(r, 0.0019, 20, 5).transformed(round_arm()), g.gold, at(math.Vec3.new(0.0, 0.0, z)))
+    }
+    for (z, r) in [(0.030f32, 0.0325f32), (0.078, 0.0352), (0.126, 0.0395)] {
+        // A strap, its buckle, and the pin through it.
+        let strap: [math.Vec2; 4] = [math.Vec2.new(r - 0.002, -0.007), math.Vec2.new(r + 0.0018, -0.006), math.Vec2.new(r + 0.0018, 0.006), math.Vec2.new(r - 0.002, 0.007)]
+        made(mut m, turned(strap, 18), g.red, at(math.Vec3.new(0.0, 0.0, z)))
+        for side in [1.0f32, -1.0] {
+            let there = math.Transform.from_rotation_translation(turn_z(side * 0.95), turn_z(side * 0.95).mul_vec3(math.Vec3.new(0.0, r * 0.93 + 0.0022, 0.0)).add(math.Vec3.Z.scale(z)))
+            made(mut m, bxr.geo.torus(0.0078, 0.0015, 4, 4), g.gold, there.mul(math.Transform.from_rotation_y(std.f32.PI * 0.25)))
+        }
+    }
+    // The plate, ridged down its middle.
+    let plate = bxr.geo.Mesh.new()
+    let rows: [math.Vec3; 5] = [math.Vec3.new(0.008, 0.0292, 0.010), math.Vec3.new(0.019, 0.0305, 0.028), math.Vec3.new(0.022, 0.0335, 0.080), math.Vec3.new(0.019, 0.0375, 0.130), math.Vec3.new(0.003, 0.0405, 0.152)]
+    for r in rows {
+        for (x, lift) in [(-1.0f32, -0.0045f32), (0.0, 0.0065), (1.0, -0.0045)] { let _ = plate.vertex(math.Vec3.new(r.x * x, r.y + lift - r.x * x.abs() * 0.16, r.z), math.Vec3.Y, 0.0, 0.0) }
+    }
+    for i in 0..4u32 { for k in 0..2u32 {
+        let a = i * 3 + k
+        plate.triangle(a, a + 3, a + 4)
+        plate.triangle(a, a + 4, a + 1)
+    } }
+    made(mut m, plate.flat_shaded(), g.steel)
+    m
+}
