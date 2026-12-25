@@ -128,6 +128,89 @@ test "a small beat is enough, and hands that only shake beat nothing" {
     assert p.g.arms.beats == m
 }
 
+test "a short, even downstroke leaves the perch at different frame rates" {
+    for hz in [30u64, 72, 90] {
+        for sitting in [false, true] {
+            let p = player(bxr.abi.MODE_VR, if sitting { bxr.abi.HAND_CONTROLLER } else { bxr.abi.HAND_TRACKED_HAND })
+            p.g.set.sitting = sitting
+            begin(mut p.g, mut p.w, .Free)
+            let wide: f32 = if sitting { 0.32 } else { 0.58 }
+            let depth: f32 = if sitting { 0.06 } else { 0.075 }
+            arms(mut p, wide, 0.0, 0.0)
+            fly_on(mut p, 45)
+            p.f.dt = 1.0 / hz.to_f32()
+            let frames = hz / 4
+            for i in 1..=frames {
+                let t = i.to_f32() / frames.to_f32()
+                arms(mut p, wide, -depth * t, 0.003 * std.f32.sin(t * 35.0))
+                frame(mut p)
+            }
+            assert p.g.begun && !p.g.perched && p.g.arms.beats == 1
+            fly_on(mut p, 90)
+            assert p.g.flight.pos.y > p.g.plan.perches[0].at.y + 0.5
+        }
+    }
+}
+
+test "one deep stroke in the menu is still only one beat" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    beat(mut p, 0.32)
+    assert p.g.stage == .Ledge && p.g.arms.beats == 1
+    beat(mut p, 0.12)
+    assert p.g.stage == .Flying && !p.g.perched
+}
+
+test "sitting up over motionless wrists never launches the bat" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    p.g.set.sitting = true
+    begin(mut p.g, mut p.w, .Free)
+    fly_on(mut p, 45)
+    for _ in 0..20u64 {
+        p.f.head.pos.y += 0.006
+        fly_on(mut p, 1)
+    }
+    assert p.g.perched && p.g.arms.beats == 0
+    beat(mut p, 0.08)
+    assert !p.g.perched
+}
+
+test "resting on uneven armrests and lowering just one arm give no lift" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.set.sitting = true
+    let n = p.g.arms.beats
+    for i in 0..18u64 {
+        let drop = 0.23 * i.to_f32() / 17.0
+        arms(mut p, 0.32, -drop * 0.5, drop)
+        fly_on(mut p, 1)
+    }
+    assert p.g.arms.beats == n
+    arms(mut p, 0.32, -0.46, 0.15)
+    fly_on(mut p, 120)
+    assert p.g.arms.wish.bank == 0.0 && p.g.arms.wish.tuck == 0.0
+    assert p.g.arms.beats == n
+}
+
+test "a connected controller without its grip cannot bank or beat" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let n = p.g.arms.beats
+    arms(mut p, 0.48, 0.0, 0.40)
+    fly_on(mut p, 24)
+    assert p.g.arms.wish.bank > 0.4
+    for tracked in [0u32, bxr.abi.TRACKED_AIM] {
+        p.f.hands[1].tracked = tracked
+        arms(mut p, 0.48, 0.0, 0.34)
+        fly_on(mut p, 60)
+        assert p.g.arms.wish.bank == 0.0 && p.g.arms.wish.tuck == 0.0
+        assert p.g.flight.turning.abs() < 0.055
+    }
+    p.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    arms(mut p, 0.48, -0.24, 0.0)
+    fly_on(mut p, 10)
+    assert p.g.arms.beats == n && p.g.arms.wish.bank == 0.0
+    beat(mut p, 0.13)
+    assert p.g.arms.beats == n + 1
+}
+
 test "sticks fly by themselves" {
     let p = launched(bxr.abi.HAND_CONTROLLER)
     let was = p.g.flight.heading
@@ -163,6 +246,7 @@ test "it can rest and go on, and pausing holds it still" {
     fly_on(mut p, 72)
     assert p.g.perched
     let at = p.g.flight.pos
+    assert p.g.words.tip.block.lines == 2 && p.g.words.shows == .Beat
     let near: f32 = 1e9
     for q in p.g.plan.perches { near = smaller(near, q.at.sub(at).length()) }
     assert near < 0.1
@@ -184,6 +268,24 @@ test "it can rest and go on, and pausing holds it still" {
     set_paused(mut p.g, mut p.w, false)
     fly_on(mut p, 90)
     assert !p.g.paused && p.g.flight.pos.sub(here).length() > 1.0
+}
+
+test "low flight picks up lamplight and landing leaves the last wall behind" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let f = p.f
+    p.w.rig.apply(mut f)
+    let at = v3(river(-150.0), 2.8, -150.0)
+    bring(mut p.g, mut p.w, f, Perch { at, yaw: 0.0 })
+    fly_on(mut p, 72)
+    assert p.g.flight.below < 4.0 && p.g.wings.low > 0.8
+    p.g.flight.blocked = 1.6
+    p.g.flight.gale = 1.0
+    p.g.leap = .Some(p.g.plan.perches[0])
+    p.g.perched = true
+    fly_on(mut p, 110)
+    assert p.g.flight.blocked == 0.0 && p.g.flight.gale == 0.0
+    assert p.g.flight.near == SIGHT && p.g.wings.low < 0.01
+    assert p.g.flight.pos.sub(p.g.plan.perches[0].at).length() < 0.02
 }
 
 test "a hunt ends by itself, and its best is kept" {
@@ -328,6 +430,31 @@ test "the tap that presses a button beats no wings" {
     trigger(mut p, false)
     fly_on(mut p, 6)
     assert !p.g.perched
+}
+
+test "the corner buttons never steer or launch a perched bat" {
+    for device in [0u32, bxr.abi.DEVICE_PHONE] {
+        let p = player(bxr.abi.MODE_FLAT, bxr.abi.HAND_CONTROLLER)
+        p.f.device = device
+        begin(mut p.g, mut p.w, .Free)
+        fly_on(mut p, 50)
+        let (wide, tall) = p.f.half_view()
+        let key = p.g.menu.corner.rect(p.g.menu.corner_ids[0])
+        p.f.desktop.cursor = math.Vec2.new((0.18 + key.x / 1.2) / wide - 1.0, 1.0 - (0.075 - key.y / 1.2) / tall)
+        fly_on(mut p, 20)
+        trigger(mut p, true)
+        fly_on(mut p, 8)
+        trigger(mut p, false)
+        fly_on(mut p, 10)
+        assert p.g.echo.age < 0.4 && p.g.perched && p.g.arms.beats == 0
+        assert p.g.arms.wish.bank == 0.0 && p.g.arms.wish.climb == 0.0
+        p.f.desktop.cursor = math.Vec2.ZERO
+        trigger(mut p, true)
+        fly_on(mut p, 6)
+        trigger(mut p, false)
+        fly_on(mut p, 10)
+        assert !p.g.perched && p.g.arms.beats == 1
+    }
 }
 
 fn trigger(mut p: Player, on: bool) {

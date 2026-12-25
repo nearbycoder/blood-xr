@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -183,6 +183,56 @@ async function enter(page) {
   await page.waitForFunction(() => window.app.session && window.app.frames > 60);
   await page.waitForTimeout(900);
 }
+
+test('a short seated stroke launches, and a controller that loses its pose stops banking', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  const seated = -0.35;
+  await page.evaluate(() => window.headset.position.set(0, 1.25, 0));
+  await spread(page, 'controllers', { wide: 0.32, up: seated });
+  await enter(page);
+  await page.evaluate(() => {
+    window.ask('setting', { name: 'sitting', to: 'on' });
+    window.ask('flight', { action: 'start', mode: 'free' });
+  });
+  await until(page, 'Perched');
+  await page.waitForTimeout(wait(600));
+  // Six centimetres in a fifth of a second. Hold the bottom so it is seen even on a slow frame.
+  await page.evaluate(() => new Promise((done) => {
+    const from = performance.now();
+    const step = () => {
+      const down = Math.min(1, (performance.now() - from) / 200);
+      for (const side of ['left', 'right']) window.headset.controllers[side].position.y = 1.03 - 0.06 * down;
+      if (down < 1) requestAnimationFrame(step); else done();
+    };
+    step();
+  }));
+  await until(page, 'Flying');
+  const ledge = await at(page);
+  await spread(page, 'controllers', { wide: 0.32, up: seated - 0.46, tilt: 0.15 });
+  await gets(page, ledge, 18);
+  assert.ok(Math.abs((await at(page))[2] - ledge[2]) <= 1, 'hands in the lap glide due west');
+  await spread(page, 'controllers', { wide: 0.48, up: seated, tilt: 0.4 });
+  await page.waitForTimeout(wait(400));
+  // WebXR may continue reporting the buttons of a controller whose grip is out of sight.
+  await page.evaluate(() => {
+    const getPose = XRFrame.prototype.getPose;
+    const right = [...window.app.session.inputSources].find((s) => s.handedness === 'right');
+    XRFrame.prototype.getPose = function (space, ...args) {
+      if (space === right.gripSpace || space === right.targetRaySpace) return null;
+      return getPose.call(this, space, ...args);
+    };
+  });
+  await spread(page, 'controllers', { wide: 0.48, up: seated });
+  const heading = () => page.evaluate((at) => {
+    const input = window.app.x.input;
+    return 2 * Math.atan2(input[at + 4], input[at + 6]);
+  }, abi.IN_HEAD);
+  await gets(page, await at(page), 10);
+  const straight = await heading();
+  await gets(page, await at(page), 12);
+  assert.ok(Math.abs(await heading() - straight) < 0.045, 'turn has eased out');
+  assert.deepEqual(errors, []);
+});
 
 for (const [kind, name] of [['controllers', 'controllers'], ['hands', 'bare hands']]) {
   test(`in a headset, arms are wings with ${name}`, { timeout: 90_000 }, async (t) => {
