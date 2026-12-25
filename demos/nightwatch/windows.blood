@@ -1,0 +1,201 @@
+/// The portals of a real room: three round holes in its walls, framed in stone, with the whole town behind them.
+/// The walls themselves are a solid that draws nothing, see `bxr.abi.MATF_ROOM`, so the town and whatever flies
+/// there is seen through the holes only, from wherever the player stands.
+namespace nightwatch
+
+/// Points round each hole.
+priv const HOLE: u64 = 40
+/// Each hole with the wall round it, and the three walls that close the night off behind the player.
+priv const CORNERS: u64 = 300
+priv const TIPS: u64 = 810
+/// How far the walls go on past what can be seen.
+priv const PAST: f32 = 9.0
+priv const HIGH: f32 = 45.0
+
+pub struct Doors {
+    priv wall: bxr.Entity
+    priv skin: bxr.MeshId
+    priv frames: Vec<bxr.Entity> = []
+    priv rims: Vec<bxr.Entity> = []
+    priv open: [f32; 3] = [0.0; 3]
+    priv shown: bool = true
+    /// What the wall was made for, so that it is only made again when that changes.
+    priv made: [Portal; 3] = [Portal {}; 3]
+    priv made_open: [f32; 3] = [-1.0; 3]
+}
+
+pub fn Doors.new(mut w: bxr.World, looks: Looks) -> Doors {
+    let skin = w.stream_mesh(CORNERS, TIPS, 60.0)
+    let clear = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_ROOM | bxr.abi.MATF_TWO_SIDED })
+    let d = Doors { wall: w.spawn(skin, clear, math.Vec3.ZERO), skin }
+    let frame = w.mesh(hoop())
+    let rim = w.mesh(bxr.geo.soft_ring(0.10))
+    for k in 0..ENTRIES {
+        d.frames.push(w.spawn(frame, looks.stone, math.Vec3.ZERO))
+        d.rims.push(w.spawn(rim, looks.soft, math.Vec3.ZERO))
+        w.set_color(d.rims[k], bxr.rgba(0.30, 0.022, 0.015, 1.0))
+    }
+    d
+}
+
+/// Wedges of stone round a hole of radius 1, which reach into the wall. Faces +Z.
+fn hoop() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let stones: u64 = 18
+    for i in 0..stones {
+        let a = i.to_f32() / stones.to_f32() * std.f32.TAU
+        let step = std.f32.TAU / stones.to_f32()
+        let odd = (i % 2).to_f32()
+        // No two alike, and every other one stands out a little.
+        let out = 1.15 + 0.030 * odd + 0.022 * std.f32.sin(i.to_f32() * 7.3)
+        let near = 0.050 + 0.022 * odd + 0.010 * std.f32.sin(i.to_f32() * 4.1)
+        let slip = i.to_f32() * 0.37
+        let bits: u64 = 3
+        for b in 0..bits {
+            let from = a + step * (0.012 + 0.976 * b.to_f32() / bits.to_f32())
+            let to = a + step * (0.012 + 0.976 * (b + 1).to_f32() / bits.to_f32())
+            // The way into the wall, a worn edge, the face, another edge, and the outside.
+            let line: [math.Vec2; 6] = [math.Vec2.new(1.0, -0.30), math.Vec2.new(1.0, near - 0.022), math.Vec2.new(1.022, near), math.Vec2.new(out - 0.022, near), math.Vec2.new(out, near - 0.022), math.Vec2.new(out, -0.02)]
+            let along: f32 = 0.0
+            for k in 0..5u64 {
+                let (p, q) = (line[k], line[k + 1])
+                let long = p.distance(q)
+                let c: [math.Vec3; 4] = [on_hoop(from, p), on_hoop(to, p), on_hoop(to, q), on_hoop(from, q)]
+                let n = c[3].sub(c[0]).cross(c[1].sub(c[0])).normalize_or_zero()
+                let first = m.vertex_count().to_u32()
+                for j in 0..4u64 {
+                    let uv = on_top((if j == 0 || j == 3 { from } else { to }) * 0.62 + slip, 0.12 + (along + (if j < 2 { 0.0 } else { long })) * 0.62)
+                    let _ = m.vertex(c[j], n, uv.x, uv.y)
+                }
+                m.triangle(first, first + 2, first + 1)
+                m.triangle(first, first + 3, first + 2)
+                along += long
+            }
+        }
+    }
+    // What is between them: a dark ring a little deeper.
+    let dark: [math.Vec2; 4] = [math.Vec2.new(1.008, -0.30), math.Vec2.new(1.008, 0.018), math.Vec2.new(1.135, 0.018), math.Vec2.new(1.135, -0.02)]
+    let first = m.vertex_count().to_u32()
+    let sides: u32 = 36
+    for i in 0..=sides {
+        for p in dark { let _ = m.vertex(on_hoop(i.to_f32() / sides.to_f32() * std.f32.TAU, p), math.Vec3.Z, 0.5, 0.995) }
+        if i == 0 { continue }
+        for k in 0..3u32 {
+            let (a, b) = (first + (i - 1) * 4 + k, first + i * 4 + k)
+            m.triangle(a, b + 1, b)
+            m.triangle(a, a + 1, b + 1)
+        }
+    }
+    m
+}
+
+/// `p.x` from the middle of the hole, `p.y` out of the wall.
+priv fn on_hoop(a: f32, p: math.Vec2) -> math.Vec3 {
+    let (sn, cs) = std.f32.sin_cos(a)
+    math.Vec3.new(cs * p.x, sn * p.x, p.y)
+}
+
+/// Where the wall of window `k` ends on one side: in the corner with the next, or halfway to it if both are on one
+/// wall. It goes on a little, so that no gap opens for somebody who walks about.
+priv fn edge(s: Stage, k: u64, side: f32) -> math.Vec3 {
+    let p = s.portals[k]
+    let right = math.Vec3.Y.cross(p.normal).normalize_or_zero().scale(side)
+    if k == (if side < 0.0 { 0 } else { ENTRIES - 1 }) { return p.pos.add(right.scale(PAST)) }
+    let o = s.portals[if side < 0.0 { k - 1 } else { k + 1 }]
+    let turn = right.dot(o.normal)
+    // The farther of two that are side by side goes on behind the nearer.
+    let halfway = o.pos.sub(p.pos).dot(right) * 0.5 + if o.pos.sub(p.pos).dot(p.normal) > 0.05 { 1.5 } else { 0.05 }
+    let far = if turn < -0.15 { o.pos.sub(p.pos).dot(o.normal) / turn + 0.05 } else { halfway }
+    p.pos.add(right.scale(std.f32.clamp(far, p.radius * 1.1, PAST)))
+}
+
+/// A flat piece with four corners. `n` counts corners and pieces of three so far.
+priv fn piece(mut verts: [f32], mut tris: [u32], mut n: (u64, u64), c: [math.Vec3; 4]) {
+    let first = n.0.to_u32()
+    for p in c { corner(mut verts, mut n, p) }
+    for i in [0u32, 1, 2, 0, 2, 3] {
+        tris[n.1] = first + i
+        n.1 += 1
+    }
+}
+
+priv fn corner(mut verts: [f32], mut n: (u64, u64), p: math.Vec3) {
+    let o = n.0 * bxr.abi.VERTEX_STRIDE
+    let all: [f32; 8] = [p.x, p.y, p.z, 0.0, 0.0, 1.0, 0.5, 0.5]
+    for i in 0..8u64 { verts[o + i] = all[i] }
+    n.0 += 1
+}
+
+priv fn Doors.build(d: Doors, mut w: bxr.World, s: Stage) {
+    let open = d.open
+    w.write_stream(d.skin) { mut verts, mut tris =>
+        let n: (u64, u64) = (0, 0)
+        let up = math.Vec3.Y
+        for k in 0..ENTRIES {
+            let p = s.portals[k]
+            let (left, right) = (edge(s, k, -1.0), edge(s, k, 1.0))
+            let across = right.sub(left).normalize_or_zero()
+            let first = n.0.to_u32()
+            // Just outside the inner edge of the stones, in a square that is always there.
+            let r = p.radius * open[k] * 1.03
+            let square = p.radius * 1.06
+            for i in 0..HOLE {
+                let (sn, cs) = std.f32.sin_cos(i.to_f32() / HOLE.to_f32() * std.f32.TAU)
+                corner(mut verts, mut n, p.pos.add(across.scale(cs * r)).add(up.scale(sn * r)))
+                let out = square / std.f32.max(cs.abs(), sn.abs())
+                corner(mut verts, mut n, p.pos.add(across.scale(cs * out)).add(up.scale(sn * out)))
+                let (a, b) = (first + i.to_u32() * 2, first + ((i + 1) % HOLE).to_u32() * 2)
+                for j in [a, a + 1, b + 1, a, b + 1, b] {
+                    tris[n.1] = j
+                    n.1 += 1
+                }
+            }
+            // The rest of the wall, a hair over the square so that nothing shines through between them.
+            let near = square - 0.01
+            let (a, b) = (p.pos.add(across.scale(-near)), p.pos.add(across.scale(near)))
+            let (high, step) = (up.scale(HIGH), up.scale(near))
+            piece(mut verts, mut tris, mut n, [left.sub(high), a.sub(high), a.add(high), left.add(high)])
+            piece(mut verts, mut tris, mut n, [b.sub(high), right.sub(high), right.add(high), b.add(high)])
+            piece(mut verts, mut tris, mut n, [a.add(step), b.add(step), b.add(high), a.add(high)])
+            piece(mut verts, mut tris, mut n, [a.sub(high), b.sub(high), b.sub(step), a.sub(step)])
+        }
+        // Behind the player.
+        let turn = turn_y(s.yaw)
+        let high = up.scale(HIGH)
+        let line: [math.Vec3; 4] = [edge(s, 0, -1.0), s.center.add(turn.mul_vec3(math.Vec3.new(-PAST - 2.0, 1.0, PAST))), s.center.add(turn.mul_vec3(math.Vec3.new(PAST + 2.0, 1.0, PAST))), edge(s, ENTRIES - 1, 1.0)]
+        for i in 0..3u64 { piece(mut verts, mut tris, mut n, [line[i].sub(high), line[i + 1].sub(high), line[i + 1].add(high), line[i].add(high)]) }
+        n
+    }
+}
+
+/// `wanted` says how far each door should be open, 0 to 1.
+pub fn Doors.step(mut d: Doors, mut w: bxr.World, s: Stage, wanted: [f32; 3], time: f32, dt: f32) {
+    if s.room != d.shown {
+        d.shown = s.room
+        w.set_shown(d.wall, s.room)
+        for k in 0..ENTRIES { for e in [d.frames[k], d.rims[k]] { w.set_shown(e, s.room) } }
+    }
+    if !s.room { return }
+    let same = true
+    for k in 0..ENTRIES {
+        d.open[k] = bxr.anim.damp(d.open[k], wanted[k], 2.5, dt)
+        if (d.open[k] - wanted[k]).abs() < 0.0005 { d.open[k] = wanted[k] }
+        let p = s.portals[k]
+        let q = turn_to(p.normal.neg())
+        let size = std.f32.max(p.radius * d.open[k], 0.0001)
+        for e in [d.frames[k], d.rims[k]] {
+            w.set_pos(e, p.pos)
+            w.set_rot(e, q)
+            w.set_scale(e, math.Vec3.splat(size))
+        }
+        // The night's light on the wall about it.
+        w.set_pos(d.rims[k], p.pos.add(p.normal.scale(0.012)))
+        w.set_scale(d.rims[k], math.Vec3.splat(size * (1.30 + 0.02 * std.f32.sin(time * 1.7 + k.to_f32() * 2.0))))
+        let was = d.made[k]
+        if d.open[k] != d.made_open[k] || p.pos.distance(was.pos) > 0.001 || p.normal.distance(was.normal) > 0.001 || p.radius != was.radius { same = false }
+    }
+    if same { return }
+    d.build(mut w, s)
+    d.made = s.portals
+    d.made_open = d.open
+}

@@ -3,8 +3,13 @@
 namespace nightwatch
 
 pub struct Town {
-    /// Hiding this hides all of it, for a real room.
+    /// All of it hangs from this, which stands where the player does.
     pub root: bxr.Entity
+    /// The balcony, the castle and its door: a real room has walls of its own.
+    priv home: [bxr.Entity; 4]
+    /// The sky where the host paints none.
+    priv sky: bxr.Entity
+    priv turn: math.Quat = math.Quat.IDENTITY
     priv bricks: bxr.MaterialId
     priv hills: bxr.Entity
     priv moon: bxr.Entity
@@ -24,7 +29,7 @@ pub struct Town {
     pub moonward: math.Vec3 = math.Vec3.NEG_Z
     /// The light there is now. It goes over into that of the next night by itself.
     priv mood: Mood
-    priv shown: bool = true
+    priv room: bool = false
     /// Less of the lightning, for those who asked for calm.
     pub calm: bool = false
     priv flash: f32 = 0.0
@@ -92,6 +97,14 @@ priv fn curb(mut b: Mason, from: f32, to: f32, inner: f32, outer: f32, low: f32,
     }
 }
 
+/// Places in stone.webp: on the inside of the wall, which it shows from end to end, and in the plain stone below
+/// that, where it doesn't matter which part, in metres.
+priv fn on_wall(a: f32, y: f32) -> math.Vec2 { math.Vec2.new((a + ENDS) / (2.0 * ENDS), std.f32.clamp((0.96 - y) / 0.98, 0.006, 0.985) * 0.5) }
+priv fn on_top(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x / 4.97, 0.515 + std.f32.clamp(y, 0.0, 1.15) / 2.5) }
+
+/// How far the balcony reaches to each side, in radians.
+priv const ENDS: f32 = 1.75
+
 /// A stone with worn edges between radii `near` and `far` or heights `low` and `high`, bent round the balcony. `lying`
 /// ones are trodden on, and measure from the middle; others face the player.
 priv fn block(mut b: Mason, from: f32, to: f32, low: f32, high: f32, at: f32, lying: bool) {
@@ -99,6 +112,7 @@ priv fn block(mut b: Mason, from: f32, to: f32, low: f32, high: f32, at: f32, ly
     // No two lie quite even, so each takes the light its own way.
     let tilt = math.Vec3.new(b.r.range(-1.0, 1.0), b.r.range(-1.0, 1.0), b.r.range(-1.0, 1.0)).scale(0.085)
     let worn: f32 = 0.009
+    let slip = math.Vec2.new(b.r.range(0.0, 5.0), b.r.range(0.02, 0.60))
     let first = b.m.vertex_count().to_u32()
     // Each end has two columns, one at the rim and one on the face.
     for column in 0..steps + 3 {
@@ -117,7 +131,8 @@ priv fn block(mut b: Mason, from: f32, to: f32, low: f32, high: f32, at: f32, ly
             let spot = if lying { around(a, h, at - sink) } else { around(a, at + sink, h) }
             let p = if out { spot } else { spot.sub(along.scale(edge * worn)) }
             let n = face.add(tilt).add(rise.scale(up * 0.9)).add(along.scale(if out { edge * 0.9 } else { 0.0 })).normalize_or_zero()
-            let _ = b.m.vertex(p, n, 0.5, 0.5)
+            let uv = if lying { on_top(a * high + slip.x, h - low + slip.y) } else { on_wall(a, if h > WALL_TOP { h - 0.62 } else { h }) }
+            let _ = b.m.vertex(p, n, uv.x, uv.y)
         }
         if column == 0 { continue }
         let k = first + (column * 4).to_u32()
@@ -129,10 +144,11 @@ priv fn block(mut b: Mason, from: f32, to: f32, low: f32, high: f32, at: f32, ly
 }
 
 /// What the player stands on and leans over, stone by stone.
-priv fn balcony() -> bxr.geo.Mesh {
+fn balcony() -> bxr.geo.Mesh {
     let b = Mason.new(5)
-    let end: f32 = 1.75
+    let end = ENDS
     curb(mut b, -end, end, WALL + 0.008, WALL + 0.24, -0.6, WALL_TOP, 3.0)
+    let joints = b.m.vertex_count()
     curb(mut b, -end, end, WALL - 0.04, WALL + 0.29, WALL_TOP, WALL_TOP + 0.052, 7.0)
     for course in 0..3u64 {
         let low = -0.02 + course.to_f32() * 0.32
@@ -161,7 +177,14 @@ priv fn balcony() -> bxr.geo.Mesh {
     let far = WALL + 0.1
     for i in 0..28u64 {
         let a = i.to_f32() / 28.0 * std.f32.TAU
-        b.gable(around(a, far, -0.012), math.Vec3.new(0.0, -0.012, 0.0), around(a + std.f32.TAU / 28.0, far, -0.012), WALLS, 2.0)
+        b.gable(around(a, far, -0.012), math.Vec3.new(0.0, -0.012, 0.0), around(a + std.f32.TAU / 28.0, far, -0.012), WALLS, 1.0)
+    }
+    // The masons' sides know nothing of the picture.
+    for i in 0..b.m.vertex_count() {
+        if b.m.uv(i).y < 2.0 { continue }
+        let p = b.m.position(i)
+        let deep = i < joints || p.y < 0.0
+        b.m.set_uv(i, if deep { math.Vec2.new(0.5, 0.995) } else { on_top((p.x + p.z) * 1.3, std.f32.clamp(p.y - 0.8, 0.0, 0.6) + 0.3 * std.f32.hypot(p.x, p.z)) })
     }
     let edges: [f32; 5] = [0.02f32, 0.36, 0.72, 1.08, far]
     let counts: [u64; 4] = [4u64, 8, 13, 18]
@@ -292,7 +315,7 @@ pub fn Town.new(mut w: bxr.World, looks: Looks) -> Town {
     let castle_mesh = w.mesh(grounded(seen_from_balcony(back), ALOFT))
     let walls = put(mut w, root, castle_mesh, stone)
     w.set_pos(walls, math.Vec3.new(0.0, -ALOFT, 0.0))
-    let _ = put(mut w, root, w.mesh(stand), looks.stone)
+    let stones = put(mut w, root, w.mesh(stand), looks.stone)
     let door = w.mesh(doorway())
     let inside = put(mut w, root, door, looks.ink)
     w.set_color(inside, bxr.rgba(0.42, 0.15, 0.035, 1.0))
@@ -308,9 +331,11 @@ pub fn Town.new(mut w: bxr.World, looks: Looks) -> Town {
     let round = w.mesh(bxr.geo.soft_disc())
     let face = w.material(light(0.94, 1.0))
     let coin = w.mesh(plain_disc())
+    let sky = put(mut w, root, w.mesh(backdrop()), looks.moon)
+    w.set_shown(sky, false)
     let puff = w.mesh(cloud(3))
     let puff2 = w.mesh(cloud(8))
-    let halo = put(mut w, root, round, w.material(light(0.0, 5.0)))
+    let halo = put(mut w, root, round, w.material(light(0.0, 3.8)))
     let moon = put(mut w, root, disc, looks.moon)
     w.set_name(moon, "the moon")
     let cover = put(mut w, root, coin, looks.ink)
@@ -343,7 +368,28 @@ pub fn Town.new(mut w: bxr.World, looks: Looks) -> Town {
     w.set_scale(minute, math.Vec3.new(1.0, 1.0, 1.0))
     for e in [hour, minute] { w.set_color(e, bxr.rgba(0.02, 0.005, 0.005, 1.0)) }
 
-    Town { root, bricks: stone, hills, moon, cover, halo, sun, glare, clouds, stars, hour, minute, clock: clock_at, clock_turn, solid, mood: mood_of(0), rng: bxr.anim.Rng.new(3) }
+    Town { root, home: [walls, stones, inside, glow], sky, bricks: stone, hills, moon, cover, halo, sun, glare, clouds, stars, hour, minute, clock: clock_at, clock_turn, solid, mood: mood_of(0), rng: bxr.anim.Rng.new(3) }
+}
+
+/// The sky from the horizon up, brightest there, for a real room.
+priv fn backdrop() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let (across, rows): (u32, u32) = (24, 8)
+    for i in 0..=across {
+        let a = (i.to_f32() / across.to_f32() * 2.0 - 1.0) * 1.9
+        for j in 0..=rows {
+            let y = j.to_f32() / rows.to_f32()
+            let up = std.f32.lerp(-0.12, 1.25, y * y)
+            let (sn, cs) = std.f32.sin_cos(up)
+            let left = 1.0 - std.f32.max(sn, 0.0)
+            let _ = m.vertex(around(a, cs * 150.0, sn * 150.0), math.Vec3.Z, 1.0 - std.f32.lerp(0.10, 1.0, left * left * left), 0.0)
+            if i == 0 || j == 0 { continue }
+            let k = i * (rows + 1) + j
+            m.triangle(k, k - rows - 2, k - 1)
+            m.triangle(k, k - rows - 1, k - rows - 2)
+        }
+    }
+    m
 }
 
 priv fn plain_disc() -> bxr.geo.Mesh {
@@ -439,11 +485,16 @@ pub fn Town.sweep(mut t: Town, from: math.Vec3, color: math.Vec3, speed: f32) {
     t.ring_age = 0.0
 }
 
-/// Puts the town away while the player's own room is the stage.
-pub fn Town.show(mut t: Town, mut w: bxr.World, shown: bool) {
-    if t.shown == shown { return }
-    t.shown = shown
-    w.set_shown(t.root, shown)
+/// Where the town is: round the balcony, or beyond the walls of the player's own room.
+pub fn Town.stand(mut t: Town, mut w: bxr.World, s: Stage) {
+    if t.room != s.room {
+        t.room = s.room
+        for e in t.home { w.set_shown(e, !s.room) }
+        w.set_shown(t.sky, s.room)
+    }
+    t.turn = turn_y(s.yaw)
+    w.set_pos(t.root, s.center)
+    w.set_rot(t.root, t.turn)
 }
 
 /// `look` is which night's sky it is. `night` runs from 0 at midnight to 1 at dawn. `day` is how far the sun
@@ -454,21 +505,24 @@ pub fn Town.step(mut t: Town, mut w: bxr.World, look: u64, time: f32, night: f32
     let gone = std.f32.smoothstep(0.0, 0.6, day)
     let light = (1.0 - gone) * (1.0 - 0.7 * dim)
     t.strike(mut w, m.storm * light, dt)
-    let azimuth = std.f32.lerp(0.13, -0.05, night)
-    let rise = std.f32.lerp(0.300, 0.21, night) - gone * 0.62
+    // In a room it stands lower and a little smaller, where the window in the middle shows it.
+    let azimuth = std.f32.lerp(0.13, -0.05, night) * (if t.room { 0.5 } else { 1.0 })
+    let rise = (if t.room { std.f32.lerp(0.165, 0.125, night) } else { std.f32.lerp(0.300, 0.21, night) }) - gone * 0.62
+    let large: f32 = if t.room { 0.66 } else { 1.0 }
     let (up, level) = std.f32.sin_cos(rise)
-    t.moonward = math.Vec3.new(std.f32.sin(azimuth) * level, up, -std.f32.cos(azimuth) * level)
-    hang(mut w, t.moon, t.moonward, 116.0, 19.5)
+    let moonward = math.Vec3.new(std.f32.sin(azimuth) * level, up, -std.f32.cos(azimuth) * level)
+    t.moonward = t.turn.mul_vec3(moonward)
+    hang(mut w, t.moon, moonward, 116.0, 19.5 * large)
     w.set_color(t.moon, tint(m.moon.scale(0.35 + 0.65 * light)))
     // What stands before it leaves a rim, thicker on one side.
     let hidden = m.cover > 0.01
     w.set_shown(t.cover, hidden)
     if hidden {
         let off = math.Vec3.new(-0.006 - 0.36 * (1.0 - m.cover), -0.007, 0.0)
-        hang(mut w, t.cover, t.moonward.add(off).normalize_or_zero(), 115.0, 18.9)
+        hang(mut w, t.cover, moonward.add(off).normalize_or_zero(), 115.0, 18.9 * large)
         w.set_color(t.cover, tint(m.top.lerp(m.horizon, 0.12).lerp(math.Vec3.new(0.4, 0.3, 0.3), gone)))
     }
-    hang(mut w, t.halo, t.moonward, 119.0, 62.0 + 14.0 * m.cover + 1.5 * std.f32.sin(time * 0.4))
+    hang(mut w, t.halo, moonward, 119.0, (50.0 + 11.0 * m.cover + 1.5 * std.f32.sin(time * 0.4)) * large)
     w.set_color(t.halo, tint(m.halo.scale(light * 2.0)))
     w.set_shown(t.stars, day < 0.3)
     w.set_color(t.stars, tint(math.Vec3.new(0.70, 0.62, 0.66).scale((1.0 - day * 3.0) * (1.0 - 0.6 * dim) * (0.8 + 0.6 * m.cover))))
@@ -490,6 +544,8 @@ pub fn Town.step(mut t: Town, mut w: bxr.World, look: u64, time: f32, night: f32
     e.sky_top = m.top.add(flash.scale(0.5)).lerp(math.Vec3.new(0.10, 0.125, 0.27), day)
     e.sky_horizon = edge.lerp(math.Vec3.new(1.05, 0.50, 0.25), day)
     e.sky_ground = m.walls.scale(bright).add(flash.scale(2.0)).lerp(math.Vec3.new(0.95, 0.68, 0.62), day)
+    // White is three times as bright in this material.
+    w.set_color(t.sky, tint(e.sky_horizon.scale(1.0 / 3.0)))
     w.set_color(t.hills, tint(m.top.lerp(edge, 0.62).lerp(math.Vec3.new(0.52, 0.27, 0.24), day)))
     let lamps = (1.0 - 0.75 * day) * (1.0 - 0.75 * dim)
     if (lamps - t.lamps).abs() > 0.012 {
@@ -506,7 +562,7 @@ pub fn Town.step(mut t: Town, mut w: bxr.World, look: u64, time: f32, night: f32
         w.set_pos(c.entity, EYE.add(dir.scale(c.far)))
         w.set_rot(c.entity, turn_to(dir))
         w.set_scale(c.entity, c.size)
-        let close = std.f32.clamp(1.0 - std.f32.acos(std.f32.clamp(dir.dot(t.moonward), -1.0, 1.0)) * 1.6, 0.0, 1.0)
+        let close = std.f32.clamp(1.0 - std.f32.acos(std.f32.clamp(dir.dot(moonward), -1.0, 1.0)) * 1.6, 0.0, 1.0)
         let dark = m.top.lerp(edge, if c.front { 0.22 } else { 0.55 })
         let lit = dark.add(m.halo.scale(0.5 * close * light))
         w.set_color(c.entity, tint(lit.lerp(math.Vec3.new(0.85, 0.40, 0.27), day * 0.8)))
@@ -523,18 +579,19 @@ pub fn Town.step(mut t: Town, mut w: bxr.World, look: u64, time: f32, night: f32
     e.fog_end = 0.0
     // Higher and farther to the side than the moon stands, or every wall that faces the balcony would be black.
     e.sun_dir = math.Vec3.new(0.62, 0.62, -0.34).lerp(math.Vec3.new(0.58, 0.40, -0.46), gone).neg()
+    e.sun_dir = t.turn.mul_vec3(e.sun_dir)
     e.sun_color = m.light.scale(light).add(flash.scale(9.0)).lerp(math.Vec3.new(8.0, 4.3, 1.9), gone)
     e.exposure = 1.0
     t.ring_age += dt
     let reach = 1.0 + t.ring_age * t.ring_speed
-    e.lamp = if t.shown && reach < 170.0 { bxr.Lamp { pos: t.ring, reach, color: t.ring_color.scale(1.0 - std.f32.smoothstep(70.0, 170.0, reach)) } } else { bxr.Lamp {} }
+    e.lamp = if reach < 170.0 { bxr.Lamp { pos: t.ring, reach, color: t.ring_color.scale(1.0 - std.f32.smoothstep(70.0, 170.0, reach)) } } else { bxr.Lamp {} }
     w.env = e
 }
 
 /// Lightning beyond the hills, and its thunder a while after.
 priv fn Town.strike(mut t: Town, mut w: bxr.World, storm: f32, dt: f32) {
     t.flash = std.f32.max(t.flash - dt * (if t.flash > 0.5 { 7.0 } else { 1.6 }), 0.0)
-    if storm < 0.5 || !t.shown { return }
+    if storm < 0.5 { return }
     let before = t.next_flash
     t.next_flash -= dt
     let much: f32 = if t.calm { 0.12 } else { 1.0 }

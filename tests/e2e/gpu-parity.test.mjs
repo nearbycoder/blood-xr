@@ -65,3 +65,19 @@ for (const [kind, path, create] of [['WebGL2', '/host/gl/renderer.js', 'createGL
     assert.ok(mean < 0.02 && far < 0.0005, `mean difference ${mean} of 255, ${far} of values further than 8`);
   });
 }
+
+for (const [kind, path, create] of [['WebGL2', '/host/gl/renderer.js', 'createGLRenderer'], ['WebGPU', '/host/gpu/renderer.js', 'createGPURenderer']]) {
+  test(`where a thing says so the real room shows, and nothing behind it, in ${kind}`, async (t) => {
+    const { page, png } = await picture(t, 1, path, create, '?room');
+    const [left, right] = await page.evaluate(async (url) => {
+      const image = await createImageBitmap(await (await fetch(url)).blob());
+      const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      const [x, y] = [image.width / 2, image.height / 2];
+      return [-30, 30].map((dx) => [...ctx.getImageData(x + dx, y, 1, 1).data]);
+    }, `data:image/png;base64,${png.toString('base64')}`);
+    // Neither its own white, nor the ball and the light behind it.
+    assert.deepEqual(left, [0, 0, 0, 255]);
+    assert.ok(right[0] > 120, `the ball beside it: ${right}`);
+  });
+}

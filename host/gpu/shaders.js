@@ -85,6 +85,8 @@ const TEXT = 3u;
 const GRID = 4u;
 // A material's flag: beyond the air of the place, see MATF_FAR.
 const FAR = 16384u;
+// Nothing is drawn there, see MATF_ROOM.
+const ROOM = 262144u;
 const WET = 20u;
 const LIQUID = 6u;
 
@@ -633,6 +635,7 @@ fn finish(linear: real3, cover: real, away: f32, v: real3) -> vec4f {
     let fog = real(smoothstep(0.0, 1.0, (away - view.fog_start) * view.fog_rate));
     if (ADDITIVE || view.dissolve > 0.0) { alpha *= 1.0 - fog; } else { c = mix(c, sky(max(-v.y, 0.0), 0.0), fog); }
   }
+  if (SHADE == UNLIT && !BLEND && (u32(material.flags) & ROOM) != 0u) { return vec4f(0.0); }
   // Premultiplied, so a display that ignores alpha and only adds light still dims what is faint.
   return vec4f(vec4<real>(encode(c) * alpha, alpha));
 }

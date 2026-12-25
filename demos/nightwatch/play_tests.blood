@@ -317,6 +317,27 @@ test "the Count only falls when his three stones are broken" {
     assert s.g.hits.pace.flow > 0.95
 }
 
+test "his stones never go down behind the wall while he hangs there" {
+    for door in 0..2u64 {
+        let s = quiet_night(4)
+        assert s.g.send_swarm(18, door, true)
+        let seen: u64 = 0
+        for _ in 0..300u64 {
+            run(mut s, 0.1)
+            if s.g.creatures.count.doing != .Gliding { continue }
+            seen += 1
+            for i in 0..3u64 {
+                // Where the line from the eye to the stone goes over the raised stones of the wall.
+                let way = s.g.creatures.count.seal_at[i].sub(EYE)
+                let far = std.f32.sqrt(way.x * way.x + way.z * way.z)
+                if far < 4.0 { continue }
+                assert EYE.y + way.y / far * WALL > WALL_TOP + 0.272
+            }
+        }
+        assert seen > 40
+    }
+}
+
 test "on the long night he has five stones" {
     let s = quiet_night(6)
     s.g.lord = true
@@ -514,6 +535,48 @@ test "the watch without a dawn ends by itself, and its stars are for time" {
     assert s.g.earned(false) == STAR_DAWN
     s.g.night.time = ENDURED.y + 1.0
     assert s.g.earned(false) == STAR_DAWN | STAR_LIT
+}
+
+test "a bat that is left alone doesn't hold up the watch without a dawn" {
+    let s = quiet_night(ENDLESS)
+    s.g.night.rate = 1.0
+    for k in 0..SWARMS {
+        assert s.g.send_swarm(4, k, false)
+        for i in 1..4u64 { s.g.creatures.swarms[k].kill(i) }
+    }
+    let came = s.g.night.came
+    for _ in 0..40u64 {
+        run(mut s, 1.0)
+        for i in 0..LANTERNS { s.g.lanterns.all[i].kindle() }
+        for i in 0..DIVERS { s.g.creatures.divers[i].doing = .Away }
+        for i in 0..THIEVES { s.g.creatures.thieves[i].doing = .Away }
+        for i in 0..STONES { s.g.creatures.stones[i].doing = .Away }
+    }
+    assert s.g.night.came >= came + 5
+}
+
+test "without a dawn a lantern lights again three times and no more, and on other nights always" {
+    for which in [ENDLESS, 0] {
+        let s = quiet_night(which)
+        run(mut s, 3.0)
+        for turn in 0..5u64 {
+            s.g.put_out(mut s.w, 1, math.Vec3.ZERO)
+            run(mut s, 0.2)
+            aimed(mut s, s.g.lanterns.all[1].at, math.Vec3.new(0.0, 0.0, 2.0), .Plain)
+            run(mut s, 0.3)
+            assert s.g.lanterns.all[1].lit == (which == 0 || turn < OIL)
+        }
+        assert s.g.lanterns.all[1].spent() == (which == ENDLESS)
+        if which == 0 { continue }
+        // The last of it, and the lantern in the middle begins another watch all the same.
+        for i in 0..LANTERNS { s.g.lanterns.all[i].oil = 0; s.g.put_out(mut s.w, i, math.Vec3.ZERO) }
+        run(mut s, 2.0)
+        assert s.g.night.phase == .Dark
+        run(mut s, 7.0)
+        assert s.g.night.phase == .Waiting
+        shoot(mut s, 0.5, 1.0, 0.0)
+        assert s.g.night.phase == .Night && s.g.lanterns.all[MIDDLE].oil == OIL
+    }
 }
 
 test "the script is in order, and each night is as long as its last cue needs" {
@@ -836,6 +899,96 @@ test "in a room the bats come through the walls that are there" {
     assert s.g.night.phase == .Night
     for _ in 0..40u64 { draw_and_loose(mut s, false) }
     assert s.g.night.score > 100
+}
+
+/// The walls round a room as they are now, for rays.
+priv fn walls_of(s: Sim) -> bxr.geo.Bvh {
+    let info: [u32; 8] = [0; 8]
+    let id = s.g.doors.skin.raw
+    s.w.mesh_info(id, mut info)
+    assert info[0].to_u64() == CORNERS && info[1].to_u64() == TIPS
+    let verts: Vec<f32> = []
+    let tips: Vec<u32> = []
+    for _ in 0..CORNERS * bxr.abi.VERTEX_STRIDE { verts.push(0.0) }
+    for _ in 0..TIPS { tips.push(0) }
+    s.w.copy_mesh(id, mut verts, mut tips)
+    let m = bxr.geo.Mesh.new()
+    for i in 0..CORNERS { let _ = m.vertex(math.Vec3.new(verts[i * 8], verts[i * 8 + 1], verts[i * 8 + 2]), math.Vec3.Z, 0.0, 0.0) }
+    for t in 0..TIPS / 3 { m.triangle(tips[t * 3], tips[t * 3 + 1], tips[t * 3 + 2]) }
+    bxr.geo.Bvh.build(m)
+}
+
+test "in a room the town is seen through the windows and nowhere else" (seed: u64) {
+    let r = bxr.anim.Rng.new(seed)
+    for blend in [bxr.abi.BLEND_ALPHA, bxr.abi.BLEND_ADDITIVE] {
+        for rooms in 0..3u64 {
+            let s = start(bxr.abi.MODE_AR, blend)
+            if rooms == 1 {
+                put_wall(mut s, 0, math.Vec3.new(0.0, 1.3, r.range(-3.6, -2.0)), 0.0, math.Vec2.new(2.4, 1.3))
+                put_wall(mut s, 1, math.Vec3.new(r.range(-2.6, -1.8), 1.3, 0.0), std.f32.HALF_PI, math.Vec2.new(3.8, 1.3))
+                put_wall(mut s, 2, math.Vec3.new(r.range(1.8, 2.6), 1.3, 0.0), -std.f32.HALF_PI, math.Vec2.new(3.8, 1.3))
+            }
+            // A room that somebody stands askew in, and a corner of it that comes forward.
+            if rooms == 2 {
+                let turn = r.range(-0.5, 0.5)
+                for i in 0..3u64 {
+                    let a = turn + (i.to_f32() - 1.0) * std.f32.HALF_PI
+                    put_wall(mut s, i, turn_y(-a).mul_vec3(math.Vec3.new(0.0, 1.3, -r.range(2.0, 3.0))), -a, math.Vec2.new(3.2, 1.3))
+                }
+            }
+            assert tool(mut s.g, mut s.w, "begin", "{}") != ""
+            run(mut s, 0.2)
+            // Wide open, without waiting for it.
+            s.g.doors.open = [1.0; 3]
+            run(mut s, 0.05)
+            // No window hangs over a corner.
+            for p in s.g.stage.portals { for o in s.g.stage.portals { assert o.normal.dot(p.normal) > 0.9 || !p.on_wall || !o.on_wall || p.pos.sub(o.pos).dot(o.normal) > p.radius * 1.2 } }
+            let walls = walls_of(s)
+            for _ in 0..400u64 {
+                let eye = math.Vec3.new(r.range(-0.8, 0.8), r.range(1.1, 1.9), r.range(-0.8, 0.8))
+                let up = r.range(-1.0, 1.2)
+                let (sn, cs) = std.f32.sin_cos(up)
+                let way = turn_y(r.range(-std.f32.PI, std.f32.PI)).mul_vec3(math.Vec3.new(0.0, sn, -cs))
+                let through = false
+                for p in s.g.stage.portals {
+                    let down = way.dot(p.normal)
+                    if down > -0.01 { continue }
+                    let there = eye.add(way.scale(p.pos.sub(eye).dot(p.normal) / down))
+                    if there.distance(p.pos) < p.radius * 1.04 { through = true }
+                }
+                if !through { assert walls.raycast(math.Ray.new(eye, way), 60.0) is .Some(_) }
+            }
+            // From where they stand, all three are open to the middle.
+            for p in s.g.stage.portals { assert walls.raycast(math.Ray.new(s.g.eye, p.pos.sub(s.g.eye).normalize_or_zero()), 60.0) is .None }
+        }
+    }
+}
+
+test "what the night does in a room stays before its walls" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    put_wall(mut s, 0, math.Vec3.new(0.0, 1.3, -1.9), 0.0, math.Vec2.new(2.4, 1.3))
+    run(mut s, 1.5)
+    assert s.g.stage.portals[1].on_wall
+    for l in s.g.lanterns.all { assert l.at.z > -1.75 }
+}
+
+test "a lantern lights the top of the wall before it for as long as it burns" {
+    let stone = balcony()
+    let near = around(-0.5, 3.4, 2.0)
+    let m = lit_by(stone, near)
+    assert m.triangle_count() > 40 && m.triangle_count() < 1500
+    let (best, at) = (1.0f32, math.Vec3.ZERO)
+    for i in 0..m.vertex_count() {
+        assert m.position(i).y > WALL_TOP - 0.1
+        if m.uv(i).x < best { best = m.uv(i).x; at = m.position(i) }
+    }
+    assert best < 0.6 && at.distance(near) < 2.4
+    let s = quiet_night()
+    run(mut s, 3.0)
+    for e in s.g.pools.lights { assert s.w.shown(e) }
+    s.g.put_out(mut s.w, 3, math.Vec3.ZERO)
+    run(mut s, 1.5)
+    for i in 0..LANTERNS { assert s.w.shown(s.g.pools.lights[i]) == (i != 3) }
 }
 
 test "on clear lenses the night stays in the middle of the view" {

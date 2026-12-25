@@ -179,3 +179,43 @@ for (const [kind, holds] of [['controllers', 'left'], ['hands', 'left'], ['contr
     assert.deepEqual(errors, []);
   });
 }
+
+/** The middle brightness, out of 255, of a square 24 pixels wide round each place in a picture of the page. */
+const brightness = async (page, path, places) => {
+  const picture = (await page.screenshot({ path })).toString('base64');
+  return page.evaluate(async ([picture, places]) => {
+    const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${picture}`)).blob());
+    const c = new OffscreenCanvas(image.width, image.height).getContext('2d');
+    c.drawImage(image, 0, 0);
+    return places.map(([x, y]) => {
+      const { data } = c.getImageData(x - 12, y - 12, 24, 24);
+      const all = Array.from({ length: 576 }, (_, i) => Math.max(...data.slice(i * 4, i * 4 + 3)));
+      return all.sort((a, b) => a - b)[288];
+    });
+  }, [picture, places]);
+};
+
+// Clear lenses see less to the sides, so there the windows are smaller and nearer to each other.
+for (const [blend, windows] of [['alpha-blend', [[270, 330], [1000, 330]]], ['additive', [[650, 305], [788, 305]]]]) {
+  test(`nightwatch: in a real room (${blend}) the town is seen through the windows and nowhere else`, async (t) => {
+    const { page, errors, close } = await open('/demos/nightwatch/', { headset: true });
+    t.after(close);
+    await page.addInitScript({ content: `
+      window.headset = new IWER.XRDevice({ ...IWER.metaQuest3, environmentBlendModes: { 'immersive-vr': 'opaque', 'immersive-ar': '${blend}' } });
+      window.headset.installRuntime({ forceInstall: true });
+      window.headset.position.set(0, 1.6, 0.3);` });
+    await page.reload();
+    await ready(page);
+    await page.getByRole('button', { name: 'Enter AR' }).click();
+    await page.waitForFunction(() => document.querySelector('blood-xr').app.session);
+    await page.waitForTimeout(500);
+    await tool(page, 'begin', { night: 0 });
+    await page.waitForTimeout(1500);
+    // What is lit in two of the windows, then the room: over the windows, in the corners, and by the floor.
+    const seen = await brightness(page, `dist/shots/nightwatch-ar-${blend}.png`,
+      [...windows, [640, 120], [40, 40], [1240, 40], [540, 640], [780, 640]]);
+    assert.ok(seen.slice(0, 2).every((v) => v > 20), `the town is lit in both windows: ${seen}`);
+    assert.ok(seen.slice(2).every((v) => v <= 2), `nothing hangs over the room: ${seen}`);
+    assert.deepEqual(errors, []);
+  });
+}

@@ -239,7 +239,8 @@ browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
 because `param` starts at 0. With `MATF_SOFT` its uv says how bright each point is, so a soft light is a flat
 piece of a few triangles, and `MATF_CARD` turns that to the eye. Without it the third parameter fades it where it turns
-away from the eye. `TEXT` and `GRID` always blend and never write depth.
+away from the eye. A solid `UNLIT` with `MATF_ROOM` draws nothing and hides what is behind it, so in AR the real room
+shows there: a wall of it with a hole is a window into another place. `TEXT` and `GRID` always blend and never write depth.
 
 Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
 its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.

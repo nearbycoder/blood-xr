@@ -1,0 +1,114 @@
+/// The nights against somebody with a person's faults. What a machine that never misses can hold says little.
+namespace nightwatch
+
+/// It takes them a moment to see who is next, the bow turns only so fast, they misjudge how far ahead to aim, and
+/// the arrow never goes quite where they think.
+struct Archer {
+    /// How far off they aim, in degrees, seconds until they act on somebody new, and seconds from the string to the shot.
+    spread: f32
+    react: f32
+    pull: f32
+    /// Where the bow points.
+    way: math.Vec3 = math.Vec3.NEG_Z
+    rng: bxr.anim.Rng
+}
+
+fn Archer.new(spread: f32, react: f32, pull: f32, seed: u64) -> Archer { Archer { spread, react, pull, rng: bxr.anim.Rng.new(seed * 77 + 5) } }
+
+/// Three throws added up come near to the bell curve, with a spread of one.
+fn Archer.miss(mut h: Archer) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for _ in 0..3u64 { sum = sum.add(math.Vec3.new(h.rng.range(-1.0, 1.0), h.rng.range(-1.0, 1.0), h.rng.range(-1.0, 1.0))) }
+    sum.scale(h.spread * 0.01745)
+}
+
+/// What they go for: a lantern that is out while nothing dives, then whatever is most urgent.
+fn urgent(g: Game) -> Option<Foe> {
+    let best: Option<Foe> = .None
+    let least = std.f32.INFINITY
+    let lit = g.lanterns.lit()
+    for foe in g.creatures.foes {
+        let far = foe.pos.distance(g.eye)
+        let cost = match foe.kind {
+            .Lantern => if g.lanterns.all[foe.group].lit { continue } else if lit < 2 { 0.0 } else { 14.0 }
+            .Diver => far
+            .Thief => 3.0 + far
+            .Stone => 5.0 + far
+            .Seal => 6.0 + far
+            .Bat => 9.0 + far
+            .Cloak => continue
+        }
+        if cost < least { least = cost; best = .Some(foe) }
+    }
+    best
+}
+
+/// One shot with two controllers, from looking for somebody to the arrow in the air.
+fn Archer.shoot(mut h: Archer, mut s: Sim) {
+    let bow = s.f.head.pos.add(math.Vec3.new(-0.06, -0.12, -0.52))
+    let world = s.w.rig.point_to_world(bow)
+    let wait = (h.react * h.rng.range(0.8, 1.3) * HZ).to_u64()
+    let pull = (h.pull * h.rng.range(0.85, 1.2) * HZ).to_u64()
+    let off = h.miss()
+    let lead = h.rng.range(0.65, 1.25)
+    for i in 0..wait + pull + 8 {
+        let want = math.Vec3.new(0.0, 0.1, -1.0).normalize_or_zero()
+        if urgent(s.g) is .Some(foe) { want = solve(world, foe.pos, foe.vel.scale(lead), speed_at(1.0, s.g.stage)).normalize_or_zero() }
+        if i >= wait {
+            let angle = std.f32.acos(std.f32.clamp(want.dot(h.way), -1.0, 1.0))
+            let turn = std.f32.min(3.0, angle * 8.0 + 0.1) / HZ
+            h.way = h.way.lerp(want, if angle > turn { turn / angle } else { 1.0 }).normalize_or_zero()
+        }
+        let drawn = std.f32.clamp((i.to_f32() - wait.to_f32() - 6.0) / (pull.to_f32() * 0.62), 0.0, 1.0)
+        let hand = s.g.bow.pos.sub(h.way.add(off).normalize_or_zero().scale(0.21 + 0.42 * drawn))
+        controller(mut s, 0, bow, math.Quat.IDENTITY, false)
+        controller(mut s, 1, s.w.rig.point_to_room(hand), math.Quat.IDENTITY, i > wait && i < wait + pull)
+        tick(mut s)
+    }
+}
+
+/// Plays `which` night until it ends. Returns how long it lasted and the lanterns that were lit then.
+fn stand(which: u64, spread: f32, react: f32, pull: f32, seed: u64) -> (f32, u64) {
+    let s = start(bxr.abi.MODE_VR, 0, seed)
+    controller(mut s, 0, math.Vec3.new(-0.06, 1.48, -0.52), math.Quat.IDENTITY, false)
+    controller(mut s, 1, math.Vec3.new(0.2, 1.2, -0.2), math.Quat.IDENTITY, false)
+    for _ in 0..HZ.to_u64() + seed * 7 { tick(mut s) }
+    s.g.night.which = which
+    s.g.start(mut s.w)
+    let h = Archer.new(spread, react, pull, seed)
+    let t0 = s.f.time
+    while s.g.night.phase == .Night && s.f.time - t0 < 900.0 { h.shoot(mut s) }
+    (s.f.time - t0, if s.g.night.phase == .Dawn { s.g.lanterns.lit() } else { 0 })
+}
+
+/// The seconds two watches without a dawn last on average.
+fn endured(spread: f32, react: f32, pull: f32) -> f32 {
+    let (a, _) = stand(ENDLESS, spread, react, pull, 0)
+    let (b, _) = stand(ENDLESS, spread, react, pull, 1)
+    (a + b) * 0.5
+}
+
+test "the watch without a dawn ends for somebody new after a minute or so" {
+    let t = endured(3.0, 0.55, 1.25)
+    assert t > 60.0 && t < 125.0
+}
+
+test "with ordinary aim it lasts long enough for its first star" {
+    let t = endured(1.9, 0.35, 1.0)
+    assert t > ENDURED.x && t < 220.0
+}
+
+test "with good aim it lasts for the second, and ends all the same" {
+    let t = endured(1.1, 0.22, 0.8)
+    assert t > ENDURED.y && t < 420.0
+}
+
+test "somebody new holds the first watch" {
+    for seed in 0..3u64 { let (_, lit) = stand(0, 3.0, 0.55, 1.25, seed); assert lit > 0 }
+}
+
+test "somebody new has a chance in the watches after it" {
+    let held: u64 = 0
+    for n in 1..4u64 { let (_, lit) = stand(n, 3.0, 0.55, 1.25, 1); if lit > 0 { held += 1 } }
+    assert held >= 2
+}

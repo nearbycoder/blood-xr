@@ -1,0 +1,159 @@
+/// The player's own hands, in an archer's gloves. One closes round the bow and the other's fingers hook the
+/// string, whatever the controllers say of them, and bare hands are followed joint by joint.
+namespace nightwatch
+
+pub struct Gloves {
+    priv skins: (bxr.interact.Skin, bxr.interact.Skin)
+    priv sleeves: [bxr.Entity; 2]
+    priv picture: u32
+    priv seen: [bool; 2] = [false; 2]
+    priv curl: [bxr.interact.Curl; 2] = [bxr.interact.Curl {}; 2]
+    /// The fingers that the glove was last put on.
+    priv worn: [bxr.interact.Curl; 2] = [bxr.interact.Curl { index: -1.0 }; 2]
+    /// And how the wrist was bent then.
+    priv bent: [math.Quat; 2] = [math.Quat.IDENTITY; 2]
+    /// Which way each forearm runs, from the wrist.
+    priv arm: [math.Vec3; 2] = [math.Vec3.Z; 2]
+    /// How far the string hand is on the string, 0 to 1.
+    priv hooked: f32 = 0.0
+}
+
+/// How each joint is covered, for the picture that the gloves are cut from: 0 is a bare fingertip and 1 the
+/// cuff. The hem lies along the middle of a finger.
+const COVER: [f32; 25] = [
+    0.95f32, 0.86, 0.66, 0.14, 0.0
+    0.86, 0.68, 0.42, 0.06, 0.0
+    0.86, 0.68, 0.42, 0.06, 0.0
+    0.86, 0.68, 0.42, 0.06, 0.0
+    0.86, 0.68, 0.42, 0.06, 0.0,
+]
+
+/// Fingers round the bow, and on the string.
+const ROUND: bxr.interact.Curl = bxr.interact.Curl { index: 0.84, rest: 0.90, thumb: 0.62, spread: 0.0 }
+const HOOK: bxr.interact.Curl = bxr.interact.Curl { index: 0.56, rest: 0.60, thumb: 0.50, spread: 0.0 }
+/// Where the bow is in a closed hand, and where the string is in a hooked one, with -Z along the back of the hand
+/// to the knuckles and +Y out of it.
+const IN_FIST: math.Vec3 = math.Vec3 { x: 0.0, y: -0.030, z: -0.026 }
+const IN_HOOK: math.Vec3 = math.Vec3 { x: 0.0, y: -0.036, z: -0.058 }
+
+pub fn Gloves.new(mut w: bxr.World, stuff: Stuff) -> Gloves {
+    let picture = w.load_texture("glove.png")
+    let skin = w.material(bxr.Material { texture: picture, roughness: 0.55 })
+    w.name_material(skin, "hands")
+    let arm = w.mesh(sleeve(stuff))
+    let sleeves = [w.spawn_hidden(arm, stuff.all), w.spawn_hidden(arm, stuff.all)]
+    Gloves { skins: bxr.interact.skins(mut w, skin, 0.005), sleeves, picture }
+}
+
+/// Turns a hand whose back looks up, so that the thumb is up and its back looks outward: how a fist stands round
+/// an upright handle.
+priv fn upright(side: f32) -> math.Quat { turn_z(-side * std.f32.HALF_PI) }
+
+/// Where the elbow is, from the shoulder and the wrist. `out` is which way it points.
+priv fn elbow(shoulder: math.Vec3, wrist: math.Vec3, out: math.Vec3) -> math.Vec3 {
+    let (upper, fore) = (0.29f32, 0.265f32)
+    let line = wrist.sub(shoulder)
+    let far = std.f32.clamp(line.length(), 0.06, upper + fore - 0.002)
+    let way = line.normalize_or_zero()
+    let along = (upper * upper - fore * fore + far * far) / (2.0 * far)
+    let off = std.f32.sqrt(std.f32.max(upper * upper - along * along, 0.0))
+    let aside = out.sub(way.scale(out.dot(way))).normalize_or_zero()
+    // An arm that is too short for the reach still ends at the wrist.
+    wrist.sub(way.scale(far)).add(way.scale(along)).add(aside.scale(off))
+}
+
+/// `string` is the middle of the string and `drawn` whether the hand is on it. `points` is whether there is
+/// something to press.
+pub fn Gloves.draw(mut g: Gloves, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame, bow: Bow, points: bool) {
+    let two = bow.hold == .Two
+    g.hooked = bxr.anim.damp(g.hooked, if bow.drawing && two { 1.0 } else { 0.0 }, 30.0, f.dt)
+    let ready = w.texture_ready(g.picture)
+    for i in 0..2u64 {
+        let s = t.hands[i]
+        let bare = s.source == .Hand && f.has_joints(i)
+        let show = f.mode == bxr.abi.MODE_VR && s.live && ready && (bare || s.source == .Controller)
+        if show != g.seen[i] {
+            g.seen[i] = show
+            w.set_shown(if i == 0 { g.skins.0.entity } else { g.skins.1.entity }, show)
+            w.set_shown(g.sleeves[i], show)
+        }
+        if !show { continue }
+        let side = bxr.input.side(i)
+        let has_bow = i == bow.hand && two || bow.hold == .One
+        let palm = if bare { bxr.input.Pose { pos: f.joint_pos(i, 0), rot: math.Quat.IDENTITY } } else { g.hand_at(s, bow, side, has_bow) }
+        let wrist = if bare { f.joint(i, 0) } else { palm.compose(bxr.input.Pose { pos: math.Vec3.new(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY }) }
+        // The arm comes from a shoulder. Whoever draws lifts that elbow.
+        let turn = turn_y(bxr.input.heading(f.head))
+        let shoulder = f.head.pos.add(turn.mul_vec3(math.Vec3.new(side * 0.18, -0.24, 0.05)))
+        let lifts = if i != bow.hand { g.hooked } else { 0.0 }
+        let out = turn.mul_vec3(math.Vec3.new(side * (0.5 + 0.8 * lifts), -1.0 + 0.7 * lifts, 0.25))
+        let own = wrist.rot.mul_vec3(math.Vec3.Z)
+        let way = elbow(shoulder, wrist.pos, out).sub(wrist.pos).normalize_or_zero()
+        // No wrist bends further than this.
+        let least: f32 = 0.66
+        let is = way.dot(own)
+        if is < least { way = own.scale(least).add(way.sub(own.scale(is)).normalize_or_zero().scale(std.f32.sqrt(1.0 - least * least))) }
+        g.arm[i] = bxr.anim.damp_vec3(g.arm[i], way, 24.0, f.dt)
+        let arm = bxr.anim.look_rotation(g.arm[i].neg(), wrist.rot.mul_vec3(math.Vec3.Y))
+        // The end of the skin goes with the arm, so that it bends at the wrist inside the guard.
+        let bend = palm.rot.conjugate().mul(arm)
+        let size: f32 = 1.0
+        if bare {
+            // In the hand's own space, so that a rounding far from the middle can't shake the fingers.
+            let b = bxr.interact.tracked(f, i)
+            for j in 0..25u64 { b.at[j].pos = b.at[j].pos.sub(palm.pos) }
+            b.at[0].rot = bend
+            if i == 0 { g.skins.0.wear(mut w, b, palm, COVER); size = g.skins.0.size } else { g.skins.1.wear(mut w, b, palm, COVER); size = g.skins.1.size }
+            g.worn[i].index = -1.0
+        } else {
+            let to = if has_bow { ROUND } else { mix(fingers(s, points), HOOK, g.hooked) }
+            g.curl[i] = mix(g.curl[i], to, 1.0 - std.f32.exp(-30.0 * std.f32.min(f.dt, 0.1)))
+            let skin = if i == 0 { g.skins.0.entity } else { g.skins.1.entity }
+            // A hand that is only carried about needs no new skin: it is by far the dearest thing here. The guard hides
+            // the wrist's end of it with a centimetre to spare, so there it may be five degrees out.
+            if apart(g.curl[i], g.worn[i]) > 0.012 || g.bent[i].dot(bend).abs() < 0.9990 {
+                g.worn[i] = g.curl[i]
+                g.bent[i] = bend
+                let b = bxr.interact.made_up(bxr.input.Pose.IDENTITY, side, g.curl[i])
+                b.at[0].rot = bend
+                if i == 0 { g.skins.0.wear(mut w, b, palm, COVER) } else { g.skins.1.wear(mut w, b, palm, COVER) }
+            }
+            w.set_pos(skin, palm.pos)
+            w.set_rot(skin, palm.rot)
+        }
+        w.set_pos(g.sleeves[i], wrist.point(math.Vec3.new(0.0, 0.0, 0.008 * size)))
+        w.set_rot(g.sleeves[i], arm)
+        w.set_scale(g.sleeves[i], math.Vec3.splat(size))
+    }
+}
+
+/// The palm of a hand that holds a controller.
+priv fn Gloves.hand_at(g: Gloves, s: bxr.input.HandState, bow: Bow, side: f32, has_bow: bool) -> bxr.input.Pose {
+    if has_bow {
+        let rot = bow.rot.mul(upright(side))
+        return bxr.input.Pose { pos: bow.base().sub(rot.mul_vec3(IN_FIST)), rot }
+    }
+    let rot = s.aim.rot.mul(turn_z(-side * 1.25))
+    let free = bxr.input.Pose { pos: s.grip.point(math.Vec3.new(0.0, 0.01, 0.0)).sub(rot.mul_vec3(math.Vec3.new(0.0, -0.022, 0.0))), rot }
+    if g.hooked < 0.01 { return free }
+    let turned = bow.rot.mul(upright(side)).mul(turn_y(side * 0.12))
+    // The first finger above the arrow, the others below.
+    let on = bxr.input.Pose { pos: bow.string().sub(turned.mul_vec3(IN_HOOK.add(math.Vec3.X.scale(-side * 0.012)))), rot: turned }
+    bxr.input.Pose { pos: free.pos.lerp(on.pos, g.hooked), rot: free.rot.slerp(on.rot, g.hooked) }
+}
+
+/// Fingers that follow the buttons.
+priv fn fingers(s: bxr.input.HandState, points: bool) -> bxr.interact.Curl {
+    let pull = std.f32.clamp(s.select.value, 0.0, 1.0)
+    let squeeze = std.f32.clamp(s.grab.value, 0.0, 1.0)
+    let index = if points { 0.03 } else { 0.26 }
+    bxr.interact.Curl { index: index + (0.72 - index) * pull, rest: 0.40 + 0.44 * squeeze, thumb: 0.28 + 0.44 * std.f32.max(squeeze, pull * 0.7), spread: 0.03 * (1.0 - squeeze) }
+}
+
+priv fn mix(a: bxr.interact.Curl, b: bxr.interact.Curl, k: f32) -> bxr.interact.Curl {
+    bxr.interact.Curl { index: std.f32.lerp(a.index, b.index, k), rest: std.f32.lerp(a.rest, b.rest, k), thumb: std.f32.lerp(a.thumb, b.thumb, k), spread: std.f32.lerp(a.spread, b.spread, k) }
+}
+
+priv fn apart(a: bxr.interact.Curl, b: bxr.interact.Curl) -> f32 {
+    std.f32.max(std.f32.max((a.index - b.index).abs(), (a.rest - b.rest).abs()), std.f32.max((a.thumb - b.thumb).abs(), (a.spread - b.spread).abs()))
+}
