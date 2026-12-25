@@ -1,6 +1,6 @@
 # Playground
 
-An open plain, and things that are asked for: cars to drive, tracks to drive them on, aircraft, creatures, towers, machines. A first visit starts with a kart, a helicopter and something to blow up; **Clear everything** in the menu empties the plain, and it stays empty. Everything is data sent to the running world, so nothing is built again and nobody waits for a compiler.
+An open plain, and things that are asked for: cars to drive, tracks to drive them on, aircraft, creatures, towers, machines. A first visit starts with a kart, a helicopter and something to blow up; in a room (AR) they are toys, within reach. **Clear everything** in the menu empties the plain, and it stays empty. Everything is data sent to the running world, so nothing is built again and nobody waits for a compiler.
 
 ```sh
 node tools/dev.mjs playground
@@ -22,6 +22,8 @@ Ask for "a fast oval and my car", or open the menu and choose **Lay an oval trac
 | Put it upright | The menu | The menu | `R` |
 
 The menu also has the view (from the seat or from behind) and how dark the edges get at speed. In the seat the car's body stays still around you and the horizon stays level.
+
+The menu and the results are moved by the bar under them, turned with two hands, and pinned with the button on it ([PANELS.md](PANELS.md)). One pinned in a car keeps its place in the car.
 
 ### Racing
 
@@ -73,6 +75,10 @@ A part has a shape or a job (wheel, rotor, wing, jet, seat, gun, lamp, rope ...)
 Tarmac, kerb, grass and gravel hold differently. From 20 m/s the simulated car stops in 19.8, 21.5, 37.2 and 45.6 m.
 
 `powder barrel` and `wreck` are ready-made too: a barrel goes off when it is hit hard or shot, and takes its neighbours along.
+
+## Pictures and sounds
+
+`node demos/playground/pictures.mjs` paints the cracked earth, the tarmac, the grass and the clouds (it needs Chrome), and `sounds.mjs` makes the sounds. The pictures are files beside the demo, so they don't count towards the size of its code.
 
 ## A car of your own
 
