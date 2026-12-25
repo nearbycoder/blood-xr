@@ -1,0 +1,180 @@
+/// Two to four players who take turns with one headset, one table or one page: everybody plays a hole, then all go
+/// on to the next. Each has a card and a ball of a colour. Nothing of it is saved, so whoever plays alone finds
+/// their own round and records as they left them.
+namespace nine_pints
+
+pub const MOST: u64 = 4
+/// What fills each player's ball.
+const DYES: [u64; 4] = [RED, BLUE, MUSTARD, TEAL]
+
+pub struct Party {
+    pub players: u64 = 1
+    pub turn: u64 = 0
+    pub took: [[u32; 9]; 4] = [[0; 9]; 4]
+    /// Who has the club in the left hand, and how often each has putted.
+    left: [bool; 4] = [false; 4]
+    putts: [u32; 4] = [0; 4]
+    /// The rounds of whoever plays alone, put aside.
+    mine: Card = Card {}
+    other: Card = Card {}
+    night: bool = false
+}
+
+pub fn Party.on(p: Party) -> bool { p.players > 1 }
+pub fn Party.full(p: Party) -> bool { p.next(0) is .None }
+
+/// Who hasn't played `hole` yet, the first of them.
+fn Party.waits(p: Party, hole: u64) -> Option<u64> {
+    for i in 0..p.players { if p.took[i][hole] == 0 { return .Some(i) } }
+    .None
+}
+/// The next hole and who plays it: the hole they are at until everybody has, and then on round the course.
+pub fn Party.next(p: Party, at: u64) -> Option<(u64, u64)> {
+    for i in 0..HOLES {
+        let hole = (if at >= HOLES { i } else { at + i }) % HOLES
+        if p.waits(hole) is .Some(who) { return .Some((hole, who)) }
+    }
+    .None
+}
+/// Every player's hole is a share of a pint.
+pub fn Party.pints(p: Party) -> f32 {
+    let n: u32 = 0
+    for i in 0..p.players { n += Card { took: p.took[i] }.played() }
+    n.to_f32() / p.players.to_f32()
+}
+pub fn Party.total(p: Party, i: u64) -> u32 { Card { took: p.took[i] }.total() }
+
+/// Who needed fewest, or nobody when two did.
+pub fn Party.winner(p: Party) -> Option<u64> {
+    let best: u64 = 0
+    for i in 1..p.players { if p.total(i) < p.total(best) { best = i } }
+    for i in 0..p.players { if i != best && p.total(i) == p.total(best) { return .None } }
+    .Some(best)
+}
+
+/// "1: 12   2: 14". On a hole that others still have to play it is that hole alone, for the rounds can't be compared.
+pub fn Party.standing(p: Party, hole: u64) -> str {
+    let here = hole < HOLES && p.waits(hole) is .Some(_)
+    let s = if here { "This hole" } else { "Strokes" }
+    for i in 0..p.players {
+        let n = if here { p.took[i][hole] } else { p.total(i) }
+        s = if here && n == 0 { "$s   ${i + 1}: -" } else { "$s   ${i + 1}: $n" }
+    }
+    s
+}
+
+/// What a rebuild needs of it, to go after the rest.
+pub fn Party.keep(p: Party, night: bool) -> str {
+    if !p.on() { return "" }
+    let s = ",\"players\":${p.players},\"turn\":${p.turn},\"night\":${if night { "1" } else { "0" }},\"mine\":\"${p.mine.pack()}\""
+    for i in 0..MOST { s = "$s,\"player ${i + 1}\":\"${Card { took: p.took[i] }.pack()}\"" }
+    s
+}
+
+// ── In the game ────────────────────────────────────────────────────────────────────────────────
+
+/// The pints he has had, with the shares of a party.
+pub fn Game.filled(g: Game) -> f32 { if g.party.on() { g.party.pints() } else { g.card.played().to_f32() } }
+/// Whether everybody has played all nine.
+pub fn Game.all_in(g: Game) -> bool { if g.party.on() { g.party.full() } else { g.card.full() } }
+
+/// Copies the card of whoever plays into the party.
+fn Game.note(mut g: Game) { if g.party.on() { let i = g.party.turn; g.party.took[i] = g.card.took } }
+
+/// An empty card for everybody.
+fn Game.clear_cards(mut g: Game) {
+    g.card.took = [0; 9]
+    for i in 0..MOST { g.party.took[i] = [0; 9] }
+    g.pints = 0.0
+}
+
+/// Gives the club to player `i`.
+fn Game.seat(mut g: Game, i: u64) {
+    if !g.party.on() { return }
+    g.party.turn = i
+    g.card.took = g.party.took[i]
+    if g.set.left != g.party.left[i] { g.set.left = g.party.left[i]; g.hand = if g.set.left { 0 } else { 1 }; g.club.drop(); g.menu.write_settings(g.set) }
+    // Somebody new has to be told where the ball is.
+    if g.party.putts[i] == 0 { g.looked = false }
+    g.things.dye = DYES[i]
+}
+
+/// Goes to the next hole that somebody still has to play, from `at` on.
+fn go_on(mut g: Game, mut w: bxr.World, at: u64) {
+    if !g.party.on() { let id = g.card.next(at) ?? 0; go_to(mut g, mut w, id); return }
+    let (id, who) = g.party.next(at) ?? (0, 0)
+    if g.party.full() { g.clear_cards() }
+    g.seat(who)
+    go_to(mut g, mut w, id)
+}
+
+/// One more player, or after the fourth only one again. Cards stay until a new round, whoever tries the numbers.
+pub fn more_players(mut g: Game, mut w: bxr.World) { set_players(mut g, mut w, if g.party.players >= MOST { 1 } else { g.party.players + 1 }) }
+
+pub fn set_players(mut g: Game, mut w: bxr.World, n: u64) {
+    let was = g.party.players
+    if n == was { return }
+    if was == 1 {
+        g.party.mine = g.card
+        g.party.other = g.other
+        g.party.night = g.night
+        g.party.left[0] = g.set.left
+        g.other = Card {}
+        g.card = Card {}
+    }
+    g.party.players = n
+    if n == 1 {
+        g.card = g.party.mine
+        g.other = g.party.other
+        g.night = g.party.night
+        g.things.dye = RED
+        g.set.left = g.party.left[0]
+        g.hand = if g.set.left { 0 } else { 1 }
+        g.club.drop()
+        g.menu.write_settings(g.set)
+        g.party.turn = 0
+        g.table.rate = if g.night { HURRY } else { 1.0 }
+    } else { let (_, who) = g.party.next(g.at) ?? (0, 0); g.seat(who) }
+    g.pints = g.filled()
+    g.tell(mut w)
+}
+
+/// What a hint says to a player at the tee.
+fn Game.your_turn(g: Game, mode: u32, bare: bool) -> str {
+    let i = g.party.turn
+    let what = if g.party.putts[i] > 0 { "your turn!" } else if mode == bxr.abi.MODE_FLAT { "press, pull back, let go" } else if mode == bxr.abi.MODE_AR { "pinch, pull back, let go" } else if bare { "pinch, and swing" } else { "swing at your ball" }
+    "Player ${i + 1}: $what"
+}
+
+// ── What the panels say ────────────────────────────────────────────────────────────────────────
+
+pub fn Menu.write_party(mut m: Menu, mut w: bxr.World, p: Party) {
+    let main = index(.Main)
+    m.panels[main].set_text(mut w, m.players, if p.on() { "Players: ${p.players}, taking turns" } else { "Players: 1" })
+    if !p.on() { return }
+    m.panels[main].set_text(mut w, m.best, "Pass it on after every hole.")
+    let (hole, who) = p.next(0) ?? (0, 0)
+    let fresh = p.pints() == 0.0 || p.full()
+    m.panels[main].set_text(mut w, m.play, if fresh { "Play nine holes" } else { "Player ${who + 1}: go on at hole ${hole + 1}" })
+}
+
+pub fn Menu.write_turn(mut m: Menu, mut w: bxr.World, p: Party, hole: u64) {
+    let k = index(.Done)
+    let n = p.took[p.turn][hole]
+    m.panels[k].set_text(mut w, m.done[1], "Player ${p.turn + 1}: ${if n == 1 { "1 stroke" } else { "$n strokes" }}, par ${about(hole).par}")
+    m.panels[k].set_text(mut w, m.done[2], p.standing(hole))
+    if p.next(hole) is .Some(q) {
+        m.panels[k].set_text(mut w, m.done[3], if q.0 == hole { "Player ${q.1 + 1}: your turn" } else { "Next: ${about(q.0).name}, Player ${q.1 + 1}" })
+        if q.0 == hole { m.panels[k].set_text(mut w, m.done[4], "Pass it on. He waits for the rest of his pint.") }
+    }
+}
+
+pub fn Menu.write_winner(mut m: Menu, mut w: bxr.World, p: Party) {
+    let k = index(.Result)
+    let won = p.winner()
+    m.panels[k].set_text(mut w, m.result[0], if won is .Some(i) { "Player ${i + 1} wins!" } else { "A draw!" })
+    let least = p.total(0)
+    for i in 1..p.players { least = std.num.min(least, p.total(i)) }
+    m.panels[k].set_text(mut w, m.result[1], "$least strokes, ${against(least.to_i64() - course_par().to_i64())} par")
+    m.panels[k].set_text(mut w, m.result[2], p.standing(PALM))
+}

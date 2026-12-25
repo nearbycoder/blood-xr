@@ -10,6 +10,10 @@ pub const TOOLS: str = r#"[{
     "description": "Begin a new round, go to the round after midnight in which everything hurries or back to the one by day, pause, go on, begin this hole again, show the last putt again, or ask for the score.",
     "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["new", "midnight", "day", "pause", "resume", "restart hole", "replay", "score"]}}, "required": ["action"]}
 }, {
+    "name": "players",
+    "description": "How many people take turns, 1 to 4. Each plays a hole, then all go on to the next. Rounds of several are not saved.",
+    "params": {"type": "object", "properties": {"number": {"type": "integer", "minimum": 1, "maximum": 4}}, "required": ["number"]}
+}, {
     "name": "putt",
     "description": "Strike the ball for the player. It has to lie still.",
     "params": {"type": "object", "properties": {"speed": {"type": "number", "description": "Metres a second, 0.2 to 6.5. 1.8 rolls about 3.5 m on the level."}, "left": {"type": "number", "description": "Degrees to the left of straight ahead. Below 0 is to the right."}}, "required": ["speed"]}
@@ -37,7 +41,7 @@ pub fn keep(g: Game) -> str {
     let s = g.table.spot
     let still = g.table.state == .Still
     let p = if still { b } else { s }
-    "{\"mode\":${g.mode},\"blend\":${g.blend},\"hole\":${g.at},\"strokes\":${g.strokes},\"x\":${p.x},\"z\":${p.z},\"clock\":${g.table.clock},\"time\":${g.time},\"card\":\"${g.card.pack()}\",\"over\":${g.over},\"long\":${g.club.long},\"hand\":${g.hand}}"
+    "{\"mode\":${g.mode},\"blend\":${g.blend},\"hole\":${g.at},\"strokes\":${g.strokes},\"x\":${p.x},\"z\":${p.z},\"clock\":${g.table.clock},\"time\":${g.time},\"card\":\"${g.card.pack()}\",\"over\":${g.over},\"long\":${g.club.long},\"hand\":${g.hand}${g.party.keep(g.night)}}"
 }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
@@ -59,6 +63,10 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 "score" => g.describe()
                 _ => "\"action\" is \"new\", \"midnight\", \"day\", \"pause\", \"resume\", \"restart hole\", \"replay\" or \"score\"."
             }
+        }
+        "players" => {
+            set_players(mut g, mut w, std.f32.clamp(bxr.live.number_arg(args, "number") ?? 1.0, 1.0, 4.0).to_u64())
+            if g.party.on() { "${g.party.players} take turns. Player ${g.party.turn + 1} is next." } else { "One plays alone, and their round goes on." }
         }
         "putt" => {
             if !g.ready() { return "The ball doesn't lie still, or the hole is over." }
@@ -102,9 +110,10 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 priv fn Game.describe(g: Game) -> str {
     let c = g.card
+    let who = if g.party.on() { " Player ${g.party.turn + 1} of ${g.party.players} plays. ${g.party.standing(PALM)}." } else { "" }
     let best = if c.best_round == 0 { "No full round yet." } else { "Best round ${c.best_round}." }
     let here = if g.at == PALM { "On the practice green." } else { "On hole ${g.at + 1}, ${about(g.at).name}, par ${about(g.at).par}, after ${g.strokes} strokes." }
-    "$here Round so far: ${c.played()} of 9 holes in ${c.total()} strokes, ${against(c.over())} par. $best Holes in one, ever: ${c.aces}. Buttons found: ${count_bits(g.buttons_found)} of 9.${if g.night { " After midnight." } else { "" }}"
+    "$here$who Round so far: ${c.played()} of 9 holes in ${c.total()} strokes, ${against(c.over())} par. $best Holes in one, ever: ${c.aces}. Buttons found: ${count_bits(g.buttons_found)} of 9.${if g.night { " After midnight." } else { "" }}"
 }
 
 priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
@@ -122,7 +131,18 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
     g.table.put(number(args, "x"), number(args, "z"))
     g.strokes = larger(number(args, "strokes"), 0.0).to_u32()
     g.card.took = unpack_nine(bxr.live.text_arg(args, "card") ?? "")
-    g.pints = g.card.played().to_f32()
+    if number(args, "players") > 1.5 {
+        let took = g.card.took
+        g.card.took = unpack_nine(bxr.live.text_arg(args, "mine") ?? "")
+        for i in 0..MOST { g.party.took[i] = unpack_nine(bxr.live.text_arg(args, "player ${i + 1}") ?? "") }
+        set_players(mut g, mut w, std.f32.clamp(number(args, "players"), 1.0, 4.0).to_u64())
+        g.seat(std.f32.clamp(number(args, "turn"), 0.0, 3.0).to_u64() % g.party.players)
+        g.card.took = took
+        g.night = number(args, "night") > 0.5
+        g.table.rate = if g.night { HURRY } else { 1.0 }
+        g.fall(mut w, 0.0, true)
+    }
+    g.pints = g.filled()
     g.giant.level = g.pints
     g.over = number(args, "over")
     g.club.long = std.f32.clamp(number(args, "long"), SHORTEST, LONGEST_CLUB)
@@ -135,6 +155,7 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
     if g.over >= 0.0 && g.at < HOLES {
         g.over = 9.0
         g.menu.write_done(mut w, g.card, g.at, g.card.took[g.at], false, true, g.card.next(g.at), (g.buttons_found >> g.at.to_u32()) & 1 == 1)
+        if g.party.on() { g.menu.write_turn(mut w, g.party, g.at) }
         g.menu.open(mut w, .Done)
     } else if g.at == PALM && g.strokes == 0 { g.menu.open(mut w, .Main) }
 }

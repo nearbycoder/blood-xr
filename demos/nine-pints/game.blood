@@ -69,6 +69,8 @@ pub struct Game {
     pub night: bool
     pub dark: Night
     other: Card
+    /// Those who take turns.
+    pub party: Party
     /// The buttons that were found, a bit for each hole.
     pub buttons_found: u32
     pub tally: Tally
@@ -237,7 +239,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let met: Vec<(u64, Bump)> = []
     met.reserve(MET)
     Game {
-        at: PALM, table: Table.new(PALM), card: Card {}, strokes: 0, set: Settings {}, paused: false, over: -1.0, made: false, better: false, better_round: false, night: false, dark, other: Card {}, buttons_found: 0, tally: Tally {}, grain: 0.0, spin_was: math.Vec3.ZERO, mumbles: 0, next_mumble: 0.0, speaks: 0.0, voice, looked: false, panel_due: 2.0
+        at: PALM, table: Table.new(PALM), card: Card {}, strokes: 0, set: Settings {}, paused: false, over: -1.0, made: false, better: false, better_round: false, night: false, dark, other: Card {}, party: Party {}, buttons_found: 0, tally: Tally {}, grain: 0.0, spin_was: math.Vec3.ZERO, mumbles: 0, next_mumble: 0.0, speaks: 0.0, voice, looked: false, panel_due: 2.0
         finale: 0.0, pints: 0.0, owing: 0.0, joy: 0.0, next_rocket: 0.0, papered: 0, seen: math.Vec3.ZERO, next_ha: 0.0, has: 0, was: .Still, wish: .None, wish_hole: .None
         tracker: bxr.input.Tracker.new(), loco, club: Club {}, hand: 1, holding: false, pull: Pull {}, dir: math.Vec3.NEG_Z, aim: 0.0
         swung: 9.0, swing_way: math.Vec3.NEG_Z, swing_from: math.Vec3.ZERO, tape: Tape { at: Vec.filled(SAMPLES, math.Vec3.ZERO), met }
@@ -454,7 +456,7 @@ priv fn Game.to_ball(mut g: Game) {
 
 /// Begins a hole, or begins it again.
 pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
-    if g.card.full() && id < HOLES { g.card.took = [0; 9]; g.pints = 0.0; g.giant.laugh = 0.0 }
+    if g.all_in() && id < HOLES { g.clear_cards(); g.giant.laugh = 0.0 }
     let other = id != g.at
     if other {
         if g.mode == bxr.abi.MODE_AR { g.organs[g.at].put(mut w, home(g.at), false) }
@@ -467,6 +469,7 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     g.table.set_clock(0.0)
     g.things.wipe()
     g.things.throw_flag(false)
+    g.pops.clear(mut w)
     g.speaks = 0.0
     g.strokes = 0
     g.over = -1.0
@@ -477,7 +480,7 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     g.pull = Pull {}
     g.view = 0
     g.was = .Still
-    if g.owing > 0.0 { g.owing = 0.0; g.pints = g.card.played().to_f32() }
+    if g.owing > 0.0 { g.owing = 0.0; g.pints = g.filled() }
     g.paused = false
     g.menu.open(mut w, .None)
     g.to_ball()
@@ -489,9 +492,10 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
 
 /// Writes the card and what goes with it.
 fn Game.tell(mut g: Game, mut w: bxr.World) {
-    g.menu.write_card(mut w, g.card, g.at, g.strokes)
+    g.menu.write_card(mut w, g.card, g.at, g.strokes, if g.party.on() { "Player ${g.party.turn + 1}   " } else { "" })
     g.menu.enable_card(mut w, g.tape.used > 0)
     g.menu.write_extras(mut w, g.card, g.night, g.unlocked(), count_bits(g.buttons_found))
+    g.menu.write_party(mut w, g.party)
 }
 
 // ── What is kept ───────────────────────────────────────────────────────────────────────────────
@@ -526,11 +530,16 @@ priv fn unfinished(s: str) -> [u32; 9] {
 
 fn keep_settings(mut g: Game, mut w: bxr.World) {
     let s = g.set
-    for x in [("left-handed", s.left), ("little blood", s.little), ("calm light", s.calm), ("sounds", s.sounds), ("music", s.music)] { w.save(x.0, if x.1 { "1" } else { "0" }) }
+    let i = g.party.turn
+    if g.party.on() { g.party.left[i] = s.left }
+    // Only the first player's hand is the one to remember.
+    let left = if g.party.on() { g.party.left[0] } else { s.left }
+    for x in [("left-handed", left), ("little blood", s.little), ("calm light", s.calm), ("sounds", s.sounds), ("music", s.music)] { w.save(x.0, if x.1 { "1" } else { "0" }) }
     g.menu.write_settings(s)
 }
 
 priv fn keep_card(g: Game, mut w: bxr.World) {
+    if g.party.on() { return }
     let (day, dark) = if g.night { (g.other, g.card) } else { (g.card, g.other) }
     w.save("card", day.pack())
     w.save("bests", Card { took: day.best, ..day }.pack())
@@ -556,7 +565,7 @@ fn Game.turn_night(mut g: Game, mut w: bxr.World) {
 }
 
 /// Lets night fall, or the day come back, over the hole that is played.
-priv fn Game.fall(mut g: Game, mut w: bxr.World, dt: f32, now: bool) {
+fn Game.fall(mut g: Game, mut w: bxr.World, dt: f32, now: bool) {
     let h = g.table.hole
     // When everybody looks at the giant it floats over to him, so that his face can be seen.
     let him = g.mode != bxr.abi.MODE_AR && (g.beholds() || g.finale > 0.0 || g.view == 2)
@@ -572,14 +581,13 @@ priv fn Game.gild(mut g: Game) { g.things.gold = g.buttons_found == 511 }
 fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
     match act {
         .Nothing => {}
-        .Play => { let id = g.card.next(PALM) ?? 0; go_to(mut g, mut w, id) }
-        .NewRound => { g.card.took = [0; 9]; g.pints = 0.0; keep_card(g, mut w); go_to(mut g, mut w, 0) }
+        .Play => { go_on(mut g, mut w, PALM) }
+        .Players => { more_players(mut g, mut w); w.sound_near(bxr.abi.SND_CLICK, 0.3 * g.volume(), 0.8 + 0.12 * g.party.players.to_f32()) }
+        .NewRound => { g.clear_cards(); keep_card(g, mut w); go_on(mut g, mut w, PALM) }
         .Midnight => {
             if !g.unlocked() { return }
-            g.turn_night(mut w)
-            keep_card(g, mut w)
-            let id = g.card.next(PALM) ?? 0
-            go_to(mut g, mut w, id)
+            if g.party.on() { g.night = !g.night; g.table.rate = if g.night { HURRY } else { 1.0 }; g.clear_cards() } else { g.turn_night(mut w); keep_card(g, mut w) }
+            go_on(mut g, mut w, PALM)
             g.say(mut w, N_LUB, g.spot.point(g.table.ball.pos), 0.9, 0.7)
         }
         .Course => { g.menu.write_course(mut w, g.card); g.open(mut w, .Course) }
@@ -587,11 +595,11 @@ fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .Help => { g.open(mut w, .Help) }
         .Back => { g.menu.back(mut w); g.paused = g.menu.screen == .Pause }
         .Close => { g.paused = false; g.menu.open(mut w, .None) }
-        .Hole { id } => { go_to(mut g, mut w, id) }
-        .Next => { if g.card.full() { g.end_round(mut w) } else { let id = g.card.next(g.at) ?? 0; go_to(mut g, mut w, id) } }
+        .Hole { id } => { if g.party.on() && id < HOLES { if g.party.waits(id) is .Some(who) { g.seat(who) } }; go_to(mut g, mut w, id) }
+        .Next => { if g.all_in() { g.end_round(mut w) } else { go_on(mut g, mut w, g.at) } }
         .ToBall => { g.jumps += 1; g.to_ball(); w.sound_near(bxr.abi.SND_CLICK, 0.3 * g.volume(), 1.0) }
         .Replay => { g.paused = false; g.play_tape(mut w) }
-        .Restart => { let id = g.at; if id < HOLES && !g.card.full() { g.card.took[id] = 0 }; go_to(mut g, mut w, id) }
+        .Restart => { let id = g.at; if id < HOLES && !g.all_in() { g.card.took[id] = 0; g.note() }; go_to(mut g, mut w, id) }
         .Pause => { if g.menu.screen == .Pause { g.paused = false; g.menu.open(mut w, .None) } else { g.open(mut w, .Pause) } }
         .LeftHanded => { g.set.left = !g.set.left; g.hand = if g.set.left { 0 } else { 1 }; g.club.drop(); keep_settings(mut g, mut w) }
         .LittleBlood => { g.set.little = !g.set.little; if g.set.little { g.gore.wash() }; keep_settings(mut g, mut w) }
@@ -856,6 +864,7 @@ pub fn Game.strike(mut g: Game, mut w: bxr.World, vel: math.Vec3, spin: math.Vec
     g.was = .Rolling
     g.strokes += 1
     g.putts += 1
+    if g.party.on() { let i = g.party.turn; g.party.putts[i] += 1 }
     if g.menu.screen == .Main { g.menu.open(mut w, .None) }
     g.tell(mut w)
     let h = unit(hard / 3.5)
@@ -907,7 +916,7 @@ priv fn Game.replay(mut g: Game, mut w: bxr.World, dt: f32) {
     if i + 1 >= g.tape.used {
         if g.tape.now > g.tape.used.to_f32() * SAMPLE + 0.7 {
             g.stop_tape()
-            if g.over >= 0.0 && g.at < HOLES { g.menu.open(mut w, if g.card.full() && g.finale > 0.0 { .Result } else { .Done }) }
+            if g.over >= 0.0 && g.at < HOLES { g.menu.open(mut w, if g.all_in() && g.finale > 0.0 { .Result } else { .Done }) }
         }
         return
     }
@@ -1090,6 +1099,7 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     g.over += dt
     if before < g.panel_due && g.over >= g.panel_due && g.at < HOLES && g.finale == 0.0 && !g.menu.up() && g.tape.now < 0.0 {
         g.menu.write_done(mut w, g.card, g.at, g.card.took[g.at], g.better, g.made, g.card.next(g.at), (g.buttons_found >> g.at.to_u32()) & 1 == 1)
+        if g.party.on() { g.menu.write_turn(mut w, g.party, g.at) }
         g.menu.open(mut w, .Done)
         w.sound_near(bxr.abi.SND_CHIME, 0.3 * g.volume(), 1.0)
     }
@@ -1107,7 +1117,8 @@ priv fn Game.close_hole(mut g: Game, mut w: bxr.World, made: bool) {
     g.made = made
     g.better = g.card.write(g.at, std.num.min(g.strokes, LIMIT))
     g.over = 0.0
-    if g.card.full() && !was_full { g.better_round = g.card.close(); g.dark.prepare(mut w) }
+    g.note()
+    if g.party.on() { g.better = false; g.better_round = false } else if g.card.full() && !was_full { g.better_round = g.card.close(); g.dark.prepare(mut w) }
     keep_card(g, mut w)
     g.tell(mut w)
     g.menu.write_course(mut w, g.card)
@@ -1177,6 +1188,7 @@ priv fn Game.end_round(mut g: Game, mut w: bxr.World) {
     g.giant.laugh = 6.5
     g.menu.open(mut w, .None)
     g.menu.write_result(mut w, g.card, g.better_round)
+    if g.party.on() { g.menu.write_winner(mut w, g.party) }
     w.sound_near(bxr.abi.SND_CHIME, 0.6 * g.volume(), 0.75)
     // Before the giant, where all of him can be seen.
     if g.mode == bxr.abi.MODE_VR { g.loco.go(v3(0.9, 0.0, 2.6), 0.10); g.club.drop() }
@@ -1192,14 +1204,17 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
         g.owing += dt
         if g.gore.arrived > 0 || g.owing > 2.4 || table {
             g.owing = 0.0
-            g.pints = g.card.played().to_f32()
+            let had = g.pints
+            g.pints = g.filled()
             if !table {
                 g.say(mut w, N_GULP, spout(), 1.0, 0.9)
                 w.sound_near(g.sounds[N_GULP], 0.25 * g.volume(), 0.85)
                 g.giant.swallowed = 0.0
                 g.gore.burst(spout(), v3(0.0, 1.0, 0.3), 2.2, 0.6, 24, 0.022)
                 // He says something in his sleep. The ninth he keeps for when he is awake.
-                if g.card.played() < 9 { g.speaks_up(mut w, g.card.played(), 4.6) }
+                // Of a pint that several players share he says it once it is full.
+                let full = (g.pints + 0.001).to_u32()
+                if full < 9 && full > 0 && (!g.party.on() || full.to_f32() > had + 0.001) { g.speaks_up(mut w, full, 4.6) }
             }
         }
     }
@@ -1262,7 +1277,7 @@ priv fn Game.speaks_up(mut g: Game, mut w: bxr.World, pints: u32, seconds: f32) 
 fn Game.beholds(g: Game) -> bool { g.mode == bxr.abi.MODE_FLAT && g.at < HOLES && g.made && g.tape.now < 0.0 && g.finale == 0.0 && g.over > (if g.strokes == 1 { 3.2 } else { 0.9 }) }
 
 /// There is a round after midnight once somebody has played one before.
-pub fn Game.unlocked(g: Game) -> bool { g.night || g.card.best_round > 0 }
+pub fn Game.unlocked(g: Game) -> bool { g.night || g.card.best_round > 0 || g.party.mine.best_round > 0 }
 
 // ── Drawing ────────────────────────────────────────────────────────────────────────────────────
 
@@ -1379,12 +1394,15 @@ priv fn Game.draw_hint(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, ready:
     let which: u32 = if !ready || g.view != 0 || g.menu.up() && g.menu.screen != .Main { 0 } else if vr {
         if far > 1.7 && g.jumps < 2 && g.putts > 0 { if bare { 5 } else { 4 } } else if g.putts == 0 && far < 1.7 { if bare { if g.holding { 1 } else { 2 } } else { 1 } } else { 0 }
     } else if g.putts < 2 && !g.pull.on && !(g.menu.up() && f.mode == bxr.abi.MODE_FLAT) { 3 } else { 0 }
+    // Whoever takes turns is called by name at the tee, and told how the first time.
+    if g.party.on() && ready && g.at < HOLES && g.strokes == 0 && !g.pull.on && g.view == 0 && !g.menu.up() && (!vr || far < 1.7) { which = 6 }
     // Nobody looks at their feet by themselves, so the first words float ahead until they do.
-    if vr && g.putts == 0 && !g.looked && f.head.forward().y < -0.50 && far < 1.7 { g.looked = true; g.hinting = 77 }
-    let ahead = vr && !g.looked && which == 1
-    if which != g.hinting {
-        g.hinting = which
-        if which > 0 {
+    if vr && (g.putts == 0 || g.party.on()) && !g.looked && f.head.forward().y < -0.50 && far < 1.7 { g.looked = true; g.hinting = 77 }
+    let ahead = vr && !g.looked && (which == 1 || which == 6)
+    let words = which + 10 * g.party.turn.to_u32()
+    if words != g.hinting {
+        g.hinting = words
+        if which == 6 { g.hint.write(mut w, g.your_turn(f.mode, bare)) } else if which > 0 {
             g.hint.write(mut w, match which {
                 1 => if g.looked { "Swing at it" } else { "Your ball is at your feet. Swing!" }
                 2 => "Pinch, point your hand down, and swing"
@@ -1397,9 +1415,10 @@ priv fn Game.draw_hint(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, ready:
     let eye = f.head.pos
     if which == 0 { g.hint.point(mut w, eye.add(math.Vec3.Y), eye, 0.0); return }
     // Its tail points at the ball. It stands away from the club, which comes from the player's side.
-    let right = g.set.left
+    // Ahead that is the side of the other hand, but at first the menu hangs there.
+    let right = if ahead && g.at < HOLES { !g.set.left } else { g.set.left }
     let k = larger(g.spot.k, 0.45)
-    if ahead || which >= 4 {
+    if ahead || which == 4 || which == 5 {
         let on = f.head.forward()
         let way = v3(p.x - eye.x, 0.0, p.z - eye.z).normalize_or_zero()
         if ahead { way = way.add(v3(on.x, 0.0, on.z)).normalize_or_zero() }
