@@ -10,10 +10,11 @@ mouse, a finger or a keyboard.
 
 This is the `game` template, a few seconds after `node tools/new.mjs`.
 
-- **Small.** An experience is one WebAssembly file, from about 95 KB (38 KB compressed), and plain
+- **Small.** An experience is one WebAssembly file, from about 190 KB (80 KB compressed), and plain
   JavaScript modules around it. There are no other dependencies.
 - **Controllers, hands, mouse and touch** through one set of calls.
-- **Included:** physics, grabbing and throwing, panels and text, animation, spatial sound.
+- **Included:** physics, grabbing and throwing, panels and text, animation, spatial sound, and
+  [what most games need](docs/PLAY.md): menus, pauses, scores, sparks, and hits that are felt.
 - **Edit while you are inside.** Saved code appears in the running world, and
   [your AI agent](docs/AGENTS-IN-WORLD.md) can change things while you stand there.
 
@@ -72,6 +73,7 @@ Early. The interfaces will change.
 - [Agents in your world](docs/AGENTS-IN-WORLD.md)
 - [Changing things in a world by hand](docs/CHANGING.md)
 - [Making worlds of your own](docs/WORLDS.md)
+- [Tools for making a world](docs/TOOLS.md): what it costs to draw, to download and to hear
 - [Architecture](docs/ARCHITECTURE.md): the interfaces and the rules for speed
 - `npm install`, then `npm test` and `npm run e2e`, run the tests. The second needs Chrome.
 
