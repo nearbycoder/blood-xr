@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, onPage as placeOnPage, until, visit } from './play-kit.mjs';
+import { wait } from './browser.mjs';
+import { ask, enter, frames, onPage as placeOnPage, until, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -121,6 +122,16 @@ test('red-line: a thumb on a phone looks about and starts the ride', async (t) =
   const seen = async () => { const [x, y] = await onPage(page, button); return x > 60 && x < 330 && y > 120 && y < 780; };
   assert.ok(await seen(), 'the button is on the page before anybody looks about');
   await page.screenshot({ path: 'dist/shots/red-line-phone.png' });
+  // The hook itself starts off the left of this narrow screen.
+  const [hookX] = await onPage(page, LANTERN);
+  assert.ok(hookX < 0);
+  const [lampX, lampY] = await onPage(page, [button[0], 1.54, button[2]]);
+  for (const holder of [1, 2, 1]) {
+    await touch('touchStart', lampX, lampY);
+    await frames(page, 3);
+    await touch('touchEnd');
+    await until(async () => (await ride(page)).lantern === holder, 'the lantern from the panel', wait(3000));
+  }
   // A thumb that drags looks about, there and back, and presses nothing.
   const drag = async (from, by) => {
     await touch('touchStart', from, 640);
@@ -138,6 +149,44 @@ test('red-line: a thumb on a phone looks about and starts the ride', async (t) =
   await page.waitForTimeout(60);
   await touch('touchEnd');
   await until(async () => (await ride(page)).at > 7, 'the carriage rolls', 10000);
+  assert.equal((await ride(page)).lantern, 1);
+  assert.deepEqual(errors, []);
+});
+
+test('red-line: seated hands pass the lantern on release and recover it after tracking loss', async (t) => {
+  const { page, errors, close } = await visit('red-line', { headset: true });
+  t.after(close);
+  await ready(page);
+  await page.evaluate(() => {
+    const { left, right } = window.headset.controllers;
+    window.headset.position.set(0, 1.14, 0);
+    left.position.set(-0.47, 0.93, -0.66);
+    right.position.set(0.05, 0.90, -0.38);
+  });
+  await enter(page);
+  const heldBy = (i) => until(async () => (await ride(page)).lantern === i, `holder ${i}`, wait(3500));
+  await page.evaluate(() => window.headset.controllers.left.updateButtonValue('squeeze', 1));
+  await heldBy(0);
+  await page.evaluate(() => window.headset.controllers.left.position.set(-0.05, 0.90, -0.38));
+  for (const i of [1, 0]) {
+    await page.waitForTimeout(wait(500));
+    await page.evaluate((i) => {
+      const { left, right } = window.headset.controllers;
+      left.updateButtonValue('squeeze', 1 - i);
+      right.updateButtonValue('squeeze', i);
+    }, i);
+    await heldBy(i);
+  }
+  await page.evaluate(() => { window.headset.controllers.left.connected = false; });
+  await frames(page, 2);
+  assert.equal((await ride(page)).lantern, 0, 'a brief occlusion is harmless');
+  await heldBy(2);
+  await page.evaluate(() => {
+    const { right } = window.headset.controllers;
+    right.position.set(-0.47, 0.93, -0.66);
+    right.updateButtonValue('squeeze', 1);
+  });
+  await heldBy(1);
   assert.deepEqual(errors, []);
 });
 
