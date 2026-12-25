@@ -152,11 +152,14 @@ def grid(p, part, round_, up=None, keep=None):
 
 
 far = 1.7 * 1.175 ** np.arange(26)
-for part, x0, x1, step in (('ground', -62.0, 62.0, 3.1), ('side', -160.0, -62.0, 4.2), ('side', 62.0, 115.0, 4.2)):
+# Nobody filmed what is behind the hall. There the left side goes on, mirrored. Where that ends, the hall is before it.
+for part, x0, x1, step in (('ground', -62.0, 62.0, 3.1), ('side', -160.0, -62.0, 4.2), ('side', 62.0, 115.0, 4.2), ('side', 115.0, 200.0, 5.0)):
     n = int(round((x1 - x0) / step))
     a = x0 + (x1 - x0) * np.arange(n + 1) / n
     # The two sides lie next to each other in the picture. Half a dot in, or each shows a little of the other.
     b = np.clip(a, x0 + 0.02, x1 - 0.02) if part == 'side' else a
+    if x0 >= 115:
+        b = 40 - b
     x, z = np.sin(np.radians(a))[None] * far[:, None], -np.cos(np.radians(a))[None] * far[:, None]
     y = land.height(x, z)
     heaped = np.maximum.reduce(land.heaps(x, z)) > 0
