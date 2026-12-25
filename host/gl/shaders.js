@@ -98,7 +98,9 @@ layout(location=8) in vec4 b_normal;
 #endif
 
 flat out mediump vec4 v_color;
-#ifdef LOOKS
+#ifdef PLAIN
+int which;
+#elif defined(LOOKS)
 flat out highp int which;
 #endif
 #ifdef NEEDS_VIEW
@@ -192,6 +194,11 @@ void main() {
 #endif
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
+#ifdef PLAIN
+  // It is solid, so there is room for metal, gloss and MATF_FAR, and no pixel has to look anything up.
+  v_color.a = floor(m_emissive.w * 7.0 + 0.5) + 0.99 * min(m_info.w, 1.0);
+  if ((int(m_info.y) & FAR) != 0) v_color.a = -v_color.a;
+#endif
 #ifdef LAMPLIT
   v_lamp = e_lamp.xyz - world;
 #endif
@@ -277,7 +284,12 @@ vec3 encode(vec3 c) {
 
 const FRAGMENT = `
 flat in mediump vec4 v_color;
-#ifdef LOOKS
+#ifdef PLAIN
+#undef m_info
+#undef m_emissive
+#define m_info vec4(0.0, v_color.a < 0.0 ? float(FAR) : 0.0, 0.0, fract(abs(v_color.a)) / 0.99)
+#define m_emissive vec4(0.0, 0.0, 0.0, floor(abs(v_color.a)) / 7.0)
+#elif defined(LOOKS)
 flat in highp int which;
 #endif
 #ifdef NEEDS_VIEW
@@ -610,7 +622,11 @@ float letter(highp vec2 uv) {
 
 void main() {
   vec3 c = v_color.rgb;
+#ifdef PLAIN
+  float alpha = 1.0;
+#else
   float alpha = v_color.a;
+#endif
 #ifdef NEEDS_VIEW
   highp float dist = length(v_view);
   vec3 v = v_view / dist;
@@ -886,7 +902,9 @@ export function programSource(key) {
   if (on(KEY_SOFT)) defines.push('#define SOFT');
   if (on(KEY_CARD)) defines.push('#define CARD');
   if (on(KEY_LAMP)) defines.push('#define LAMPLIT');
-  if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
+  const pattern = (key >> PATTERN_SHIFT) & PATTERNS;
+  if (made) defines.push('#define MADE', `#define PATTERN ${pattern}`);
+  if (made && pattern === 17 && on(KEY_LOOKS)) defines.push('#define PLAIN');
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'
