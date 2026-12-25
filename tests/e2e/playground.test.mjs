@@ -289,7 +289,7 @@ test('in a headset the menu starts a challenge, and leads back to what they had 
   assert.match(await ask(page, 'things', {}), /They play "Big jump".*comet hopper \(\d+\) at \[[^\]]+\], they ride it/);
   assert.doesNotMatch(await ask(page, 'things', {}), /crane/);
   await press('left', 'y-button');
-  await page.evaluate((y) => aim([0, y + 0.155, -0.785]), head);
+  await page.evaluate((y) => aim([0, y + 0.072, -0.76]), head);
   await page.waitForTimeout(300);
   await shot(page, 'ride-menu');
   await press('right', 'trigger');
