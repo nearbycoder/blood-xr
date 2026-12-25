@@ -5,7 +5,7 @@
 //   node tools/site.mjs --serve     and serve it, at / and at /blood-xr/
 //   node tools/site.mjs --keep      use the worlds it built last time
 //   node tools/site.mjs --pictures  retake the posters and the social card first (needs Chrome)
-//   node tools/site.mjs --pictures atrium heart   retake only these posters
+//   node tools/site.mjs --pictures atrium heart   retake only these posters, and build nothing else
 //   node tools/site.mjs --small     only make the small poster of each that has none yet (needs Chrome)
 //
 // Pages are plain HTML that also works straight from the repository, where they show only `hello`.
@@ -16,7 +16,8 @@ import { availableParallelism } from 'node:os';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { build, MENU } from './build.mjs';
+import { build, buildAll, MENU } from './build.mjs';
+import { serve } from './serve.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
@@ -247,51 +248,79 @@ async function shrink(page, these) {
   }
 }
 
-/** Retakes site/posters and the social card from the worlds themselves. */
-async function pictures(worlds, only) {
+/**
+ * Asks a running world for one thing, as `pictureOf` in site/worlds.json has it: one of its tools with its arguments, or a
+ * word of the world's own, which it finds under `@do`. Worlds are pictured as a developer's build, which answers to
+ * tools. So no world has to carry them to its visitors for the sake of a picture.
+ */
+const request = (page, order) => page.evaluate((order) => {
+  const { x } = document.querySelector('blood-xr').app;
+  const [, name, args] = /^(\S+)(?: (\{.*\}))?$/.exec(order) ?? [];
+  if (args && JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args: JSON.parse(args) }))).ok) return;
+  x.restore('@do', order);
+}, order);
+
+/** Saves what a page shows as a picture of the repository, by its path there. */
+async function save(page, path, type, quality) {
+  const png = (await page.screenshot({ type: 'png' })).toString('base64');
+  const url = await page.evaluate(async ([src, as, q]) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
+    const canvas = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height });
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    return canvas.toDataURL(as, q);
+  }, [png, type, quality]);
+  mkdirSync(join(root, path, '..'), { recursive: true });
+  writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
+  console.log(path);
+}
+
+/** Retakes the posters of `worlds`, large and small, from the worlds themselves. Only these are built. */
+async function posters(worlds) {
+  const failed = (await buildAll([...worlds.map((w) => w.id), MENU])).filter((r) => !r.ok);
+  if (failed.length) throw new Error(failed.map((r) => `${r.diagnostics}\n${r.name} did not compile.`).join('\n'));
+  const { chromium } = await import('playwright-core');
+  const { server, port } = await serve();
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    for (const w of worlds) {
+      await page.goto(`http://localhost:${port}/demos/${w.id}/`);
+      await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(worlds), blood-xr::part(settings), blood-xr::part(site), blood-xr::part(bar) { display: none !important }' });
+      if (w.pictureOf) {
+        // A world that starts empty: what to put in it, and the key that sets it going.
+        await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 20);
+        for (const order of w.pictureOf.ask) {
+          await request(page, order);
+          await page.waitForTimeout(1000);
+        }
+        await page.keyboard.down(w.pictureOf.hold);
+      }
+      await page.waitForTimeout(w.pictureAfter ?? 4000);
+      await save(page, `site/posters/${w.id}.webp`, 'image/webp', 0.8);
+      if (w.pictureOf) await page.keyboard.up(w.pictureOf.hold);
+    }
+    await shrink(page, worlds.map((w) => w.id));
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}
+
+/** Retakes the social card, which is the front page of the site in dist/site once the blood has had time to run. */
+async function socialCard() {
   const { chromium } = await import('playwright-core');
   const { server, port } = await serveSite();
   const browser = await chromium.launch({ channel: 'chrome' });
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-  const save = async (path, type, quality) => {
-    const png = (await page.screenshot({ type: 'png' })).toString('base64');
-    const url = await page.evaluate(async ([src, as, q]) => {
-      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
-      const canvas = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height });
-      canvas.getContext('2d').drawImage(bitmap, 0, 0);
-      return canvas.toDataURL(as, q);
-    }, [png, type, quality]);
-    mkdirSync(join(root, path, '..'), { recursive: true });
-    writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
-    console.log(path);
-  };
-  for (const w of shown(worlds).filter((w) => !only.length || only.includes(w.id))) {
-    await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
-    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(worlds), blood-xr::part(settings), blood-xr::part(site), blood-xr::part(bar) { display: none !important }' });
-    if (w.pictureOf) {
-      // A world that starts empty: what to put in it, and the key that sets it going.
-      await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 20);
-      for (const order of w.pictureOf.ask) {
-        await page.evaluate((order) => document.querySelector('blood-xr').app.x.restore('@do', order), order);
-        await page.waitForTimeout(1000);
-      }
-      await page.keyboard.down(w.pictureOf.hold);
-    }
-    await page.waitForTimeout(w.pictureAfter ?? 4000);
-    await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
-    if (w.pictureOf) await page.keyboard.up(w.pictureOf.hold);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 630 } });
+    await page.goto(`http://localhost:${port}/`);
+    await page.addStyleTag({ content: '.bar *, .lead .act, .lead .no-headset { display: none !important } .pin h1 { font-size: 21vw; top: 84px } .lead { width: 54vw; bottom: 44px } .lead > p:first-child { font-size: 31px }' });
+    await page.waitForTimeout(6500);
+    await save(page, 'assets/brand/card.jpg', 'image/jpeg', 0.88);
+  } finally {
+    await browser.close();
+    server.close();
   }
-  await shrink(page, only.length ? only : shown(worlds).map((w) => w.id));
-  if (only.length) { await browser.close(); server.close(); return; }
-  worlds = await assemble({ keep: true });
-  await page.setViewportSize({ width: 1200, height: 630 });
-  await page.goto(`http://localhost:${port}/`);
-  // The card is the front page itself, once the blood has had time to run.
-  await page.addStyleTag({ content: '.bar *, .lead .act, .lead .no-headset { display: none !important } .pin h1 { font-size: 21vw; top: 84px } .lead { width: 54vw; bottom: 44px } .lead > p:first-child { font-size: 31px }' });
-  await page.waitForTimeout(6500);
-  await save('assets/brand/card.jpg', 'image/jpeg', 0.88);
-  await browser.close();
-  server.close();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -301,9 +330,20 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     try { await shrink(await browser.newPage(), null); } finally { await browser.close(); }
     process.exit();
   }
-  let worlds = await assemble({ keep: wants('--keep') });
+  const only = wants('--pictures') ? process.argv.slice(process.argv.indexOf('--pictures') + 1).filter((a) => !a.startsWith('--')) : [];
   if (wants('--pictures')) {
-    await pictures(worlds, process.argv.slice(process.argv.indexOf('--pictures') + 1).filter((a) => !a.startsWith('--')));
+    const all = shown(allWorlds());
+    const unknown = only.filter((id) => !all.some((w) => w.id === id));
+    if (unknown.length) {
+      console.error(`site/worlds.json has no ${unknown.join(', ')}. There are: ${all.map((w) => w.id).join(', ')}.`);
+      process.exit(2);
+    }
+    await posters(only.length ? all.filter((w) => only.includes(w.id)) : all);
+    if (only.length && !wants('--serve')) process.exit();
+  }
+  let worlds = await assemble({ keep: wants('--keep') });
+  if (wants('--pictures') && !only.length) {
+    await socialCard();
     worlds = await assemble({ keep: true });
   }
   console.log(`dist/site: ${worlds.map((w) => w.id).join(', ')}`);

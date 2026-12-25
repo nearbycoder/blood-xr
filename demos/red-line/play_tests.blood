@@ -1,7 +1,7 @@
 /// Whole rides, with frames made up as a page or a headset would send them.
 namespace red_line
 
-struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32>, most_draws: u32 = 0, most_triangles: u32 = 0, gone: f32 = 0.0 }
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, s: bxr.stage.Stage, gone: f32 = 0.0 }
 
 priv const HZ: f32 = 72.0
 
@@ -9,38 +9,24 @@ priv const HZ: f32 = 72.0
 fn start(mode: u32) -> Sim { visit(mode, []) }
 
 fn visit(mode: u32, saved: [(str, str)]) -> Sim {
-    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
-    let f = bxr.input.Frame.decode(b)
-    f.mode = mode
-    f.dt = 1.0 / HZ
-    f.head = bxr.input.Pose { pos: v3(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
-    f.view_count = 1
-    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.75, 1.05, 0.05, 200.0) }
+    let f = bxr.stage.person(mode, 1.6, HZ)
+    // As wide as a headset shows, because what is drawn is counted.
+    f.views[0].proj = math.Mat4.perspective_rh_no(1.75, 1.05, 0.05, 200.0)
+    // A hand comes into sight where a test holds it up. From beside the rider it would rush there, and push what is in its way.
+    for i in 0..2u64 { f.hands[i].kind = bxr.abi.HAND_NONE }
     let w = bxr.World.new()
     let bakery = Bakery.new()
     bakery.blind = true
     let g = furnish(mut w, move bakery)
     // The host hands these over once the world is set up.
     for s in saved { let (k, v) = s; w.save(k, v) }
-    Sim {
-        w, g, f
-        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
-        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
-        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
-        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
-        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
-    }
+    Sim { w, g, f, s: bxr.stage.Stage.new() }
 }
 
 fn tick(mut s: Sim) {
-    s.f.time += s.f.dt
-    let f = s.f
-    s.w.rig.apply(mut f)
-    s.w.begin()
+    let f = s.s.begin(mut s.w, mut s.f)
     update(mut s.g, mut s.w, f)
-    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
-    if s.out[bxr.abi.OUT_DRAWS] > s.most_draws { s.most_draws = s.out[bxr.abi.OUT_DRAWS] }
-    if s.out[bxr.abi.OUT_TRIANGLES] > s.most_triangles { s.most_triangles = s.out[bxr.abi.OUT_TRIANGLES] }
+    s.s.finish(mut s.w, f)
 }
 
 fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds / s.f.dt).to_u64() { tick(mut s) } }
@@ -111,8 +97,8 @@ test "a whole ride: there and back, comfortably, and never too much to draw" {
             frame += 1
             aside = larger(aside, p.bend.abs() * before * before)
             quickest = larger(quickest, before)
-            if s.out[bxr.abi.OUT_DRAWS] > draws { draws = s.out[bxr.abi.OUT_DRAWS]; where_draws = s.g.ride.at }
-            if s.out[bxr.abi.OUT_TRIANGLES] > triangles { triangles = s.out[bxr.abi.OUT_TRIANGLES]; where_triangles = s.g.ride.at }
+            if s.s.out[bxr.abi.OUT_DRAWS] > draws { draws = s.s.out[bxr.abi.OUT_DRAWS]; where_draws = s.g.ride.at }
+            if s.s.out[bxr.abi.OUT_TRIANGLES] > triangles { triangles = s.s.out[bxr.abi.OUT_TRIANGLES]; where_triangles = s.g.ride.at }
             if s.g.brink.flash > 0.9 { photos += 1 }
         }
     }
@@ -294,8 +280,7 @@ fn click(mut s: Sim, at: math.Vec3) {
     s.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
     s.f.hands[1].buttons = 0
     run(mut s, 0.1)
-    let p = s.f.views[0].proj
-    s.f.desktop.cursor = math.Vec2.new(way.x / -way.z * larger(p.x_axis.x, 0.01), way.y / -way.z * larger(p.y_axis.y, 0.01))
+    bxr.stage.cursor(mut s.f, s.w.rig, at)
     s.f.hands[1].aim = s.w.rig.to_room(bxr.input.Pose { pos: hand, rot: bxr.input.look_along(head.point(way.scale(3.0)).sub(hand).normalize_or_zero()) })
     s.f.hands[1].grip = s.f.hands[1].aim
     // The press comes with the hand's leap to where the pointer is, as it does from a quick mouse.

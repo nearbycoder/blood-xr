@@ -13,6 +13,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import { byPackage } from './wasm.mjs';
 
 export const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -184,49 +185,7 @@ export async function buildAll(names, { jobs = Math.min(8, Math.ceil(availablePa
 }
 
 /** Bytes of code by Blood package, from a build that kept its symbols. */
-export function sizes(wasm) {
-  let at = 8;
-  const number = () => {
-    let value = 0;
-    for (let shift = 0; ; shift += 7) {
-      const byte = wasm[at++];
-      value += (byte & 127) * 2 ** shift;
-      if (byte < 128) return value;
-    }
-  };
-  const text = () => {
-    const length = number();
-    return wasm.toString('utf8', at, (at += length));
-  };
-  const code = [];
-  const names = new Map();
-  let imported = 0;
-  while (at < wasm.length) {
-    const id = wasm[at++];
-    const size = number();
-    const end = at + size;
-    if (id === 2) imported = WebAssembly.Module.imports(new WebAssembly.Module(wasm)).filter((i) => i.kind === 'function').length;
-    if (id === 10) for (let n = number(); n > 0; n--) { const size = number(); code.push(size); at += size; }
-    if (id === 0 && text() === 'name') {
-      while (at < end) {
-        const kind = wasm[at++];
-        const stop = number() + at;
-        if (kind === 1) for (let n = number(); n > 0; n--) names.set(number(), text());
-        at = stop;
-      }
-    }
-    at = end;
-  }
-  const total = new Map();
-  code.forEach((size, i) => {
-    const name = names.get(i + imported) ?? '';
-    // `blood$bxr.geo_bxr.geo.face$<hash>` and `blood$std.hash.blake3_tag$<hash>`.
-    const from = /^blood\$(?:(std)\.|(.+?)_\2\.)/.exec(name);
-    const group = from?.[1] ?? from?.[2] ?? (name.startsWith('bxr_') ? 'exports' : 'runtime');
-    total.set(group, (total.get(group) ?? 0) + size);
-  });
-  return [...total].sort((a, b) => b[1] - a[1]);
-}
+export const sizes = byPackage;
 
 const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
 

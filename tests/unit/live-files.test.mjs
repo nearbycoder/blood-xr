@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { codeId } from '../../tools/live/builder.mjs';
 import { listFiles, readSource, writeSource } from '../../tools/live/files.mjs';
-import { withoutAgent, withoutLive } from '../../tools/live/publish.mjs';
+import { withoutAgent, withoutLive, withoutStage } from '../../tools/live/publish.mjs';
 
 function folder() {
   const root = mkdtempSync(join(tmpdir(), 'bxr-files-'));
@@ -51,6 +51,9 @@ test('a replacement has to match exactly once', () => {
 
 test('publishing drops the marked lines and nothing else', () => {
   assert.equal(withoutLive('a\n  //+live\nb\n  //-live\nc'), 'a\nc');
+  const needs = readFileSync(new URL('../../demos/graveshift/package.blood', import.meta.url), 'utf8');
+  assert.match(needs, /"bxr\.stage"/);
+  assert.deepEqual(needs.split('\n').filter((line) => !withoutStage(needs).split('\n').includes(line)).map((line) => /name: "(.*?)"/.exec(line)[1]), ['bxr.stage']);
   assert.throws(() => withoutLive('//+live\na'));
   assert.throws(() => withoutLive('//-live\na'));
   const exports = readFileSync(new URL('../../demos/hello/exports.blood', import.meta.url), 'utf8');

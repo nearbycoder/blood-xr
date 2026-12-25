@@ -102,7 +102,11 @@ pub fn Game.work_hands(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
         .Support => {
             let k = g.hands[i].gun.to_u64()
             let palm = g.guns[k].pose.relative(still(h.palm.pos)).pos
-            if g.guns[k].arm.action == .Pump { g.guns[k].touch.held[WORK] = true; g.guns[k].touch.to[WORK] = g.guns[k].slip + palm.z }
+            if g.guns[k].arm.action == .Pump {
+                g.guns[k].touch.held[WORK] = true
+                g.guns[k].touch.to[WORK] = g.guns[k].slip + palm.z
+                g.drag(mut w, i, k, WORK)
+            }
             if g.guns[k].arm.action == .Break {
                 let at = along_part(g.guns[k], BARREL, palm)
                 if g.guns[k].works.free { g.guns[k].touch.held[BARREL] = true; g.guns[k].touch.to[BARREL] = g.guns[k].slip + at } else { g.guns[k].slip = g.guns[k].works.at[BARREL] - at }
@@ -127,12 +131,19 @@ pub fn Game.work_hands(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
             g.guns[k].touch.held[role] = true
             g.guns[k].touch.to[role] = g.hands[i].slip + along_part(g.guns[k], role, palm)
             if role == HANDLE { g.guns[k].touch.held[BOLT] = true; g.guns[k].touch.to[BOLT] = g.hands[i].slip_2 + palm.z }
-            // The ratchet of a moving part, felt as it goes.
-            let at = g.guns[k].works.at[role]
-            if (at - g.hands[i].last_tick).abs() > g.guns[k].arm.to(role).abs() * 0.16 { g.hands[i].last_tick = at; g.tap(mut w, i, 0.12, 6.0) }
+            g.drag(mut w, i, k, role)
         }
         _ => {}
     }
+}
+
+/// A moving part scrapes along its rails, and is felt as it goes: more, the further its spring is pressed.
+priv fn Game.drag(mut g: Game, mut w: bxr.World, i: u64, k: u64, role: u64) {
+    let at = g.guns[k].works.at[role]
+    let whole = std.f32.max(g.guns[k].arm.to(role).abs(), 0.0001)
+    if (at - g.hands[i].last_tick).abs() < whole * 0.12 { return }
+    g.hands[i].last_tick = at
+    g.tap(mut w, i, 0.09 + std.f32.min(at.abs() / whole, 1.0) * 0.17, 6.0)
 }
 
 /// The lower button: what lets go.
@@ -217,7 +228,7 @@ pub fn Game.pose_gun(mut g: Game, mut w: bxr.World, k: u64, dt: f32) {
                     g.hands[i].mark = 9.0
                     g.trick(mut w, k, false)
                     g.tap(mut w, i, 0.7, 30.0)
-                    g.noise.play(mut w, g.noise.ear.wood, from.pos, 0.35, 1.7)
+                    g.noise.play(mut w, g.noise.ear.slap, from.pos, 0.7)
                 }
             }
             _ => { g.guns[k].pose = g.hands[i].pose().compose(g.guns[k].off) }
@@ -457,7 +468,7 @@ pub fn Game.feed_round(mut g: Game, mut w: bxr.World, i: u64) {
         let place = g.guns[k].place()
         if !g.guns[k].push_in(place) { return }
         if g.guns[k].main != NOBODY { w.haptic(g.guns[k].main, 0.3, 12.0) }
-        g.noise.play(mut w, g.noise.ear.round, tip, 0.8, if g.guns[k].arm.round.shot > 1 { 0.72 } else { 1.0 })
+        g.noise.play(mut w, if g.guns[k].arm.round.shot > 1 { g.noise.ear.shell } else { g.noise.ear.round }, tip, 0.8)
         if g.guns[k].arm.feed == .Tube { g.noise.play(mut w, g.noise.ear.tick, tip, 0.5, 0.7) }
     } else {
         g.things.all[k].count += 1
@@ -509,7 +520,7 @@ pub fn Game.run_gun(mut g: Game, mut w: bxr.World, k: u64, dt: f32) {
     if g.guns[k].auto.on && g.guns[k].main != NOBODY {
         let place = g.guns[k].place()
         let pushed = g.guns[k].help(place, dt)
-        if pushed { g.noise.play(mut w, g.noise.ear.round, g.guns[k].pose.point(g.guns[k].mouth()), 0.8, if g.guns[k].arm.round.shot > 1 { 0.72 } else { 1.0 }) }
+        if pushed { g.noise.play(mut w, if g.guns[k].arm.round.shot > 1 { g.noise.ear.shell } else { g.noise.ear.round }, g.guns[k].pose.point(g.guns[k].mouth()), 0.8) }
         if g.guns[k].auto.on && g.guns[k].auto.step == .PutIn && g.guns[k].magazine == NOBODY { g.find_magazine(k) }
     }
     if g.guns[k].touch.release || g.guns[k].works.at[RELEASE] > g.guns[k].arm.to(RELEASE) * 0.6 && g.guns[k].arm.feed == .Box && g.guns[k].touch.held[RELEASE] {
@@ -552,7 +563,7 @@ priv fn Game.tell(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
     match e.what {
         .Shot => g.shoot(mut w, k, e)
         .Click => {
-            g.noise.play(mut w, if g.guns[k].arm.action == .Flint { g.noise.ear.wood } else { g.noise.ear.fall }, at, 0.65, low * 1.05)
+            g.noise.play(mut w, g.noise.ear.fall, at, 0.65, if g.guns[k].arm.action == .Flint { 0.8 } else { low * 1.05 })
             if main != NOBODY { w.haptic(main, 0.45, 14.0) }
             if g.guns[k].arm.action == .Flint {
                 let pan = pose.point(g.guns[k].pan())
@@ -565,11 +576,17 @@ priv fn Game.tell(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
             let loud = std.f32.clamp(e.hard * 0.30, 0.12, 0.9)
             match e.role {
                 1 => if !(g.guns[k].arm.action == .Pump || g.guns[k].arm.action == .Lever) {
-                    g.noise.play(mut w, if e.n == 1 { g.noise.ear.back } else { g.noise.ear.shut }, at, if fired { loud * 0.3 } else { loud }, low)
+                    let id = if long { if e.n == 1 { g.noise.ear.draw } else { g.noise.ear.slam } } else if e.n == 1 { g.noise.ear.back } else { g.noise.ear.shut }
+                    g.noise.play(mut w, id, at, if fired { loud * 0.3 } else { loud }, if g.guns[k].arm.id == "smg" { 1.12 } else { 1.0 })
                 }
-                13 => g.noise.play(mut w, g.noise.ear.pump, at, std.f32.clamp(e.hard * (if g.guns[k].arm.action == .Lever { 0.06 } else { 0.4 }) + 0.2, 0.3, 0.95), (if e.n == 1 { 0.93 } else { 1.12 }) * (if g.guns[k].arm.action == .Lever { 1.25 } else { 1.0 }))
-                2 | 10 => g.noise.play(mut w, if e.n == 1 { g.noise.ear.back } else { g.noise.ear.shut }, at, std.f32.clamp(e.hard * 0.12, 0.2, 0.9), if long { 0.78 } else { 1.2 })
-                14 => g.noise.play(mut w, g.noise.ear.back, at, 0.4, 1.2)
+                13 => {
+                    let lever = g.guns[k].arm.action == .Lever
+                    let id = if lever { if e.n == 1 { g.noise.ear.lever_open } else { g.noise.ear.lever_shut } } else if e.n == 1 { g.noise.ear.pump_back } else { g.noise.ear.pump_shut }
+                    g.noise.play(mut w, id, at, std.f32.clamp(e.hard * (if lever { 0.06 } else { 0.4 }) + 0.25, 0.35, 1.0))
+                }
+                2 => g.noise.play(mut w, if e.n == 1 { g.noise.ear.break_open } else { g.noise.ear.break_shut }, at, std.f32.clamp(e.hard * 0.14, 0.3, 1.0))
+                10 => g.noise.play(mut w, g.noise.ear.swing, at, std.f32.clamp(e.hard * 0.14, 0.3, 0.9), if e.n == 1 { 0.94 } else { 1.08 })
+                14 => g.noise.play(mut w, g.noise.ear.lift, at, 0.55, if e.n == 1 { 1.06 } else { 0.94 })
                 4 => {}
                 _ => g.noise.play(mut w, g.noise.ear.tick, at, 0.35, 0.9)
             }
@@ -578,7 +595,7 @@ priv fn Game.tell(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
         }
         .Notch => {
             let loud: f32 = if e.role == TRIGGER { 0.12 } else if e.role == CYLINDER { 0.18 + e.hard * 0.2 } else { 0.42 * e.hard }
-            g.noise.play(mut w, g.noise.ear.tick, at, loud, if e.role == HAMMER { 0.82 } else { 1.05 } * low)
+            g.noise.play(mut w, if e.role == HAMMER { g.noise.ear.cock } else { g.noise.ear.tick }, at, if e.role == HAMMER { std.f32.min(loud * 1.4, 0.8) } else { loud }, if e.role == HAMMER { 1.0 } else { 1.05 } * low)
             // The break of the trigger, which one feels before the shot.
             if main != NOBODY { w.haptic(main, if e.role == TRIGGER { 0.5 } else { 0.28 }, if e.role == TRIGGER { 9.0 } else { 11.0 }) }
             g.feel_part(mut w, k, e.role, 0.4)
@@ -598,7 +615,7 @@ priv fn Game.tell(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
                 let up = pose.rot.mul_vec3(v3(0.35, 2.6, 0.25))
                 g.drop_thing(t, g.guns[k].velocity.add(up), v3(6.0, 3.0, 9.0))
             }
-            g.noise.play(mut w, g.noise.ear.bell, at, 0.8, 1.75)
+            g.noise.play(mut w, g.noise.ear.ping, at, 0.8)
         }
         .Flash => {
             let pan = pose.point(g.guns[k].pan())
@@ -641,7 +658,7 @@ priv fn Game.shoot(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
         g.drill.shot()
     }
     g.show.muzzle(bxr.input.Pose { pos: muzzle, rot: pose.rot }, r, share, carry)
-    g.noise.report(mut w, r, muzzle, share)
+    g.noise.report(mut w, k, r, muzzle, share)
     let two = g.guns[k].other != NOBODY || g.flat
     let luck = math.Vec2.new(g.rng.range(-1.0, 1.0), g.rng.range(-1.0, 1.0))
     g.guns[k].kick(two, luck, if blank { 0.2 } else { share })

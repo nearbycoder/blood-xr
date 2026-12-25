@@ -1,26 +1,9 @@
 // Makes every sound of the ride from arithmetic and writes them beside it: node demos/red-line/sounds.mjs (needs ffmpeg)
 // The instruments are one note each. The waltz in tune.blood plays them higher and lower.
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { biquad, finish, highpass, modes, noise, RATE, seconds, seeded, thump } from '../../host/audio/dsp.js';
+import { biquad, modes, noise, RATE, thump } from '../../host/audio/dsp.js';
+import { bakeFiles, hall, swell, tone } from '../../tools/sounds.mjs';
 
 const TAU = Math.PI * 2;
-
-/** A tone built from overtones, `shape(t)` loud, with its pitch following `hz(t)`. */
-function tone(out, { at = 0, length, hz, overtones, shape, gain = 1, breath = 0, random = Math.random }) {
-  const start = Math.round(at * RATE);
-  let phase = 0;
-  let air = 0;
-  const n = Math.min(out.length - start, Math.floor(length * RATE));
-  for (let i = 0; i < n; i++) {
-    const t = i / RATE;
-    phase += (TAU * (typeof hz === 'function' ? hz(t) : hz)) / RATE;
-    let v = 0;
-    for (let k = 0; k < overtones.length; k++) v += overtones[k] * Math.sin(phase * (k + 1));
-    air += (random() * 2 - 1 - air) * 0.35;
-    out[start + i] += (v + air * breath) * shape(t) * gain;
-  }
-}
 
 /** A buzzing voice through the resonances of a mouth: `mouth` is [hz, narrowness, level] three times. */
 function mouth(out, { at = 0, length, hz, mouth: formants, shape, gain = 1, rough = 0, random }) {
@@ -44,23 +27,6 @@ function mouth(out, { at = 0, length, hz, mouth: formants, shape, gain = 1, roug
   }
 }
 
-/** A room behind the sound: a few echoes that go round and get darker. */
-function hall(out, wet, size = 1) {
-  const dry = out.slice();
-  for (const [ms, back] of [[29.7, 0.77], [37.1, 0.75], [41.1, 0.73], [43.7, 0.72]]) {
-    const d = Math.round((ms * size * RATE) / 1000);
-    const line = new Float32Array(d);
-    let low = 0;
-    for (let i = 0, k = 0; i < out.length; i++, k = (k + 1) % d) {
-      const v = line[k];
-      low += (v - low) * 0.42;
-      line[k] = dry[i] + low * back;
-      out[i] += v * wet * 0.35;
-    }
-  }
-}
-
-const swell = (length, up, down) => (t) => Math.min(t / up, 1) * Math.min(Math.max((length - t) / down, 0), 1);
 const vowel = { ah: [[730, 7, 1], [1090, 9, 0.6], [2440, 12, 0.25]], oo: [[310, 6, 1], [870, 9, 0.35], [2240, 12, 0.08]], eh: [[530, 7, 1], [1840, 10, 0.5], [2480, 12, 0.25]] };
 
 const SOUNDS = {
@@ -109,56 +75,4 @@ const SOUNDS = {
   purr: [1.3, -21, (o, r) => { for (let i = 0; i < 27; i++) { const at = 0.02 + i * 0.044; const g = Math.sin((i / 27) * Math.PI); thump(o, { at, gain: 0.7 * g, from: 150, to: 84, drop: 0.014, decay: 0.022, drive: 1.3 }); noise(o, r, { at, gain: 0.16 * g, decay: 0.012, from: 620, q: 1.2 }); } hall(o, 0.3); }],
 };
 
-/** Half the samples, with what they can't hold taken out first. */
-function halve(x) {
-  const reach = 16;
-  const taps = Array.from({ length: reach * 2 + 1 }, (_, i) => {
-    const d = i - reach;
-    return (d ? Math.sin(Math.PI * d * 0.46) / (Math.PI * d) : 0.46) * (0.5 + 0.5 * Math.cos((Math.PI * d) / (reach + 1)));
-  });
-  return Float32Array.from({ length: x.length >> 1 }, (_, i) => {
-    let sum = 0;
-    for (let k = -reach; k <= reach; k++) sum += (x[i * 2 + k] ?? 0) * taps[k + reach];
-    return sum;
-  });
-}
-
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length * 2);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length * 2, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length * 2, 40);
-  x.forEach((v, i) => b.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), 44 + i * 2));
-  return b;
-}
-
-const here = new URL('./sounds/', import.meta.url);
-mkdirSync(here, { recursive: true });
-const names = Object.keys(SOUNDS);
-let total = 0;
-names.forEach((name, i) => {
-  const [length, level, make] = SOUNDS[name];
-  const out = seconds(length);
-  make(out, seeded(7919 * (i + 1)));
-  highpass(out, 32);
-  // Bit for bit the same each time, so that only a sound that was changed shows up as changed.
-  const file = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '64k', '-fflags', '+bitexact', '-flags:a', '+bitexact', '-map_metadata', '-1', '-f', 'ogg', 'pipe:1'], { input: wav(halve(finish(out, level)), RATE / 2) });
-  total += file.length;
-  writeFileSync(new URL(`${name}.ogg`, here), file);
-});
-writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
-namespace red_line
-
-@derive(Copy)
-pub struct Sounds {
-${names.map((n) => `    pub ${n}: u32`).join('\n')}
-}
-
-pub fn Sounds.load(mut w: bxr.World) -> Sounds {
-    Sounds {
-${names.map((n) => `        ${n}: w.load_sound("sounds/${n}.ogg")`).join('\n')}
-    }
-}
-`);
-console.log(`${names.length} sounds, ${(total / 1024).toFixed(0)} KB`);
+bakeFiles(import.meta.url, 'red_line', SOUNDS, { apart: false });

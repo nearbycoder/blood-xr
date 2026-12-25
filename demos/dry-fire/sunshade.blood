@@ -1,0 +1,228 @@
+/// Shadows that the low sun throws across the bench: of guns, magazines, boxes, cases and hands, as sharp as the
+/// evening sun draws them. Every thing is a few solid pieces. A piece slides down the sunbeams onto the wood, and
+/// the hull of its corners is what it shades.
+///
+/// All of it is one mesh that is written anew only when something moved. Each piece lies a hair lower than the one
+/// before and writes depth, so where two overlap the second is hidden and nothing gets darker twice.
+namespace dry_fire
+
+priv const PIECES: u64 = 420
+/// Most corners that a piece has once it is cut off at the edge of the bench.
+priv const CORNERS: u64 = 24
+priv const HAIR: f32 = 0.000006
+
+@derive(Copy)
+priv struct Spot {
+    x: f32
+    z: f32
+    /// 0 in full shade, 1 where it has faded out.
+    fade: f32 = 0.0
+}
+
+pub struct Sunshade {
+    mesh: bxr.MeshId
+    /// The corners of the pieces one after the other, and how many each has.
+    spots: Vec<Spot> = []
+    counts: Vec<u32> = []
+    /// Room for working one out.
+    raw: Vec<Spot> = []
+    hull: Vec<Spot> = []
+    cut: Vec<Spot> = []
+    /// How a ball one metre across in every direction lies on the wood.
+    ball: Vec<Spot> = []
+    /// A sum over all corners, by which it notices that nothing moved.
+    sum: f32 = 0.0
+    was: f32 = -1.0
+}
+
+/// How far the shadow goes for each metre that a thing is above the wood.
+priv const ALONG_X: f32 = SUN.x / -SUN.y
+priv const ALONG_Z: f32 = SUN.z / -SUN.y
+
+pub fn Sunshade.new(mut w: bxr.World, l: Look) -> Sunshade {
+    let mesh = w.stream_mesh(PIECES * 9, PIECES * 24, 3.0)
+    let dark = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND, texture: l.melt, color: v3(0.020, 0.015, 0.016), opacity: 0.66 })
+    let e = w.spawn(mesh, dark, v3(BENCH.x, BENCH_TOP + 0.0042, BENCH.z))
+    w.set_pickable(e, false)
+    let s = Sunshade { mesh }
+    s.spots.reserve(PIECES * 9)
+    s.counts.reserve(PIECES)
+    s.raw.reserve(CORNERS)
+    s.hull.reserve(CORNERS * 2)
+    s.cut.reserve(CORNERS * 2)
+    // An ellipse: as wide as the ball, and longer the lower the sun is.
+    let flat = std.f32.sqrt(SUN.x * SUN.x + SUN.z * SUN.z)
+    for k in 0..8u64 {
+        let a = k.to_f32() / 8.0 * std.f32.TAU
+        let long = std.f32.cos(a) / -SUN.y
+        let wide = std.f32.sin(a)
+        s.ball.push(Spot { x: (SUN.x * long - SUN.z * wide) / flat, z: (SUN.z * long + SUN.x * wide) / flat })
+    }
+    s
+}
+
+/// Where a point shades the wood, from the middle of the bench.
+priv fn lands(p: math.Vec3) -> Spot {
+    let up = std.f32.max(p.y - BENCH_TOP, 0.0)
+    Spot { x: p.x + ALONG_X * up - BENCH.x, z: p.z + ALONG_Z * up - BENCH.z }
+}
+
+pub fn Sunshade.corner(mut s: Sunshade, p: math.Vec3) { if s.raw.len() < CORNERS { s.raw.push(lands(p)) } }
+
+/// A rod with round ends.
+pub fn Sunshade.rod(mut s: Sunshade, a: math.Vec3, b: math.Vec3, r: f32) {
+    if near_bench(a) || near_bench(b) {
+        for p in [lands(a), lands(b)] { for q in s.ball { s.raw.push(Spot { x: p.x + q.x * r, z: p.z + q.z * r }) } }
+        s.piece()
+    }
+}
+
+/// A box about its own middle.
+pub fn Sunshade.box(mut s: Sunshade, pose: bxr.input.Pose, mid: math.Vec3, half: math.Vec3) {
+    if !near_bench(pose.point(mid)) { return }
+    for x in [-half.x, half.x] { for y in [-half.y, half.y] { for z in [-half.z, half.z] { s.corner(pose.point(mid.add(v3(x, y, z)))) } } }
+    s.piece()
+}
+
+/// Whether something here can shade the bench at all.
+pub fn near_bench(p: math.Vec3) -> bool {
+    let up = p.y - BENCH_TOP
+    if up < -0.05 || up > 0.9 { return false }
+    let q = lands(p)
+    q.x.abs() < BENCH_HALF.x + 0.5 && q.z.abs() < BENCH_HALF.y + 0.5
+}
+
+/// A gun, slice by slice: see bake/shade.py.
+pub fn Sunshade.gun(mut s: Sunshade, pose: bxr.input.Pose, mid: math.Vec3, slices: [f32]) {
+    if !near_bench(pose.point(mid)) { return }
+    let i: u64 = 0
+    while i + 8 <= slices.len() {
+        for (z, a, b) in [(slices[i], slices[i + 2], slices[i + 3]), (slices[i + 1], slices[i + 4], slices[i + 5])] {
+            for x in [slices[i + 6], slices[i + 7]] { for y in [a, b] { s.corner(pose.point(v3(x, y, z))) } }
+        }
+        s.piece()
+        i += 8
+    }
+}
+
+/// What stands still between the bench and the sun: the left post and the end of the wall. They are so far off that
+/// their shade has soft edges. Call it last, or things in that edge would shade nothing.
+pub fn Sunshade.hall(mut s: Sunshade) {
+    let flat = std.f32.sqrt(SUN.x * SUN.x + SUN.z * SUN.z)
+    let ahead = Spot { x: SUN.x / flat, z: SUN.z / flat }
+    // Lines along the sun, by how far each is to the side of the world's middle.
+    let post = 2.45 * ahead.z + (FRONT + 0.07) * ahead.x
+    let wall = -LEFT * ahead.z + FRONT * ahead.x
+    for (a, fade_a, b, fade_b) in [
+        (post - 0.108, 1.0f32, post - 0.076, 0.0f32), (post - 0.076, 0.0, post + 0.076, 0.0), (post + 0.076, 0.0, post + 0.108, 1.0)
+        (wall - 0.018, 1.0, wall + 0.020, 0.0), (wall + 0.020, 0.0, wall + 0.55, 0.0),
+    ] {
+        s.hull.clear()
+        for (side, long, fade) in [(a, -4.0f32, fade_a), (a, 4.0, fade_a), (b, 4.0, fade_b), (b, -4.0, fade_b)] {
+            s.hull.push(Spot { x: ahead.x * long - ahead.z * side - BENCH.x, z: ahead.z * long + ahead.x * side - BENCH.z, fade })
+        }
+        s.lay()
+    }
+}
+
+/// Which side of the line from a to b a point is on.
+priv fn side_of(a: Spot, b: Spot, p: Spot) -> f32 { (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x) }
+
+/// Ends a piece: the hull of its corners, cut off at the edge of the bench.
+pub fn Sunshade.piece(mut s: Sunshade) {
+    let n = s.raw.len()
+    // From left to right. There are never many.
+    for i in 1..n {
+        let p = s.raw[i]
+        let j = i
+        while j > 0 && (s.raw[j - 1].x > p.x || (s.raw[j - 1].x == p.x && s.raw[j - 1].z > p.z)) { s.raw[j] = s.raw[j - 1]; j -= 1 }
+        s.raw[j] = p
+    }
+    s.hull.clear()
+    // Along the bottom to the right, and back along the top.
+    for i in 0..n { s.turn(i, 2) }
+    let low = s.hull.len() + 1
+    if n > 1 { for k in 1..n { s.turn(n - 1 - k, low) } }
+    s.hull.truncate(std.num.max(s.hull.len(), 1) - 1)
+    s.raw.clear()
+    s.lay()
+}
+
+/// Lays the piece in `hull` down, as far as there is wood.
+priv fn Sunshade.lay(mut s: Sunshade) {
+    let half = BENCH_HALF
+    for edge in 0..4u64 {
+        s.cut.clear()
+        let m = s.hull.len()
+        for i in 0..m {
+            let a = s.hull[i]
+            let b = s.hull[(i + 1) % m]
+            let da = inside(a, edge, half)
+            let db = inside(b, edge, half)
+            if da >= 0.0 { s.cut.push(a) }
+            if (da >= 0.0) != (db >= 0.0) { let t = da / (da - db); s.cut.push(Spot { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t, fade: a.fade + (b.fade - a.fade) * t }) }
+        }
+        s.hull.clear()
+        for p in s.cut { s.hull.push(p) }
+    }
+    let m = s.hull.len()
+    if m < 3 || s.counts.len() >= PIECES || s.spots.len() + m > PIECES * 9 { return }
+    for i in 0..m {
+        let p = s.hull[i]
+        s.sum = s.sum * 0.9990234375 + p.x * 3.0 + p.z * 5.0
+        s.spots.push(p)
+    }
+    s.counts.push(m.to_u32())
+}
+
+priv fn inside(p: Spot, edge: u64, half: math.Vec2) -> f32 {
+    if edge == 0 { p.x + half.x } else if edge == 1 { half.x - p.x } else if edge == 2 { p.z + half.y } else { half.y - p.z }
+}
+
+priv fn Sunshade.turn(mut s: Sunshade, i: u64, least: u64) {
+    let p = s.raw[i]
+    while s.hull.len() >= least && side_of(s.hull[s.hull.len() - 2], s.hull[s.hull.len() - 1], p) <= 0.0 { s.hull.truncate(s.hull.len() - 1) }
+    s.hull.push(p)
+}
+
+/// Lays down what was collected since the last time.
+pub fn Sunshade.done(mut s: Sunshade, mut w: bxr.World) {
+    let still = s.sum == s.was
+    s.was = s.sum
+    s.sum = 0.0
+    if still { s.spots.clear(); s.counts.clear(); return }
+    write(mut w, s.mesh, s.spots, s.counts)
+    s.spots.clear()
+    s.counts.clear()
+}
+
+priv fn write(mut w: bxr.World, mesh: bxr.MeshId, spots: [Spot], counts: [u32]) {
+    w.write_stream(mesh) { mut verts, mut tris =>
+        let v: u64 = 0
+        let t: u64 = 0
+        for k in 0..counts.len() {
+            let count = counts[k]
+            let first = v
+            for _ in 0..count {
+                let o = v * bxr.abi.VERTEX_STRIDE
+                verts[o] = spots[v].x
+                verts[o + 1] = -HAIR * k.to_f32()
+                verts[o + 2] = spots[v].z
+                verts[o + 3] = 0.0
+                verts[o + 4] = 1.0
+                verts[o + 5] = 0.0
+                verts[o + 6] = 0.5 + 0.5 * spots[v].fade
+                verts[o + 7] = 0.5
+                v += 1
+            }
+            for i in 2..count.to_u64() {
+                // The hull runs against the clock seen from above, whose +Z looks down.
+                tris[t] = first.to_u32()
+                tris[t + 1] = (first + i).to_u32()
+                tris[t + 2] = (first + i - 1).to_u32()
+                t += 3
+            }
+        }
+        (v, t)
+    }
+}

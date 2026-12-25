@@ -2,8 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { onPage as placeOnPage, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -11,22 +10,8 @@ mkdirSync('dist/shots', { recursive: true });
 const BENCH = [0, 0.92, -0.72];
 const RING = [0.47, 0, 0.205];
 
-/** Opens the demo, with its running app as `window.app`. */
-async function visit(options) {
-  const it = await open('/demos/workbench/', options);
-  const app = () => Object.defineProperty(window, 'app', { get: () => document.querySelector('blood-xr')?.app, configurable: true });
-  await it.page.addInitScript(app);
-  await it.page.evaluate(app);
-  return it;
-}
-
 /** Where a point of the bench is on the page. */
-const onPage = (page, [x, y, z]) => page.evaluate(([p, views]) => {
-  const { input } = window.app.x;
-  const through = (at, v) => [0, 1, 2, 3].map((r) => [0, 1, 2, 3].reduce((n, c) => n + input[at + c * 4 + r] * v[c], 0));
-  const clip = through(views + 16, through(views, [...p, 1]));
-  return { x: (clip[0] / clip[3] * 0.5 + 0.5) * innerWidth, y: (0.5 - clip[1] / clip[3] * 0.5) * innerHeight };
-}, [[x + BENCH[0], y + BENCH[1], z + BENCH[2]], abi.IN_VIEWS]);
+const onPage = (page, [x, y, z]) => placeOnPage(page, [x + BENCH[0], y + BENCH[1], z + BENCH[2]]);
 
 const saved = (page) => page.evaluate(() => {
   const key = Object.keys(localStorage).find((k) => k.endsWith('workbench.wasm:best'));
@@ -47,7 +32,7 @@ async function drag(page, from, to, wait = 500) {
 }
 
 test('a visitor builds a tower with the mouse, and it is remembered', async (t) => {
-  const { page, errors, close } = await visit();
+  const { page, errors, close } = await visit('workbench');
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   await page.screenshot({ path: 'dist/shots/workbench-flat.png' });
@@ -68,7 +53,7 @@ test('a visitor builds a tower with the mouse, and it is remembered', async (t) 
 });
 
 test('clicking the first domino topples the whole chain', async (t) => {
-  const { page, errors, close } = await visit();
+  const { page, errors, close } = await visit('workbench');
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   // Reset calls the opening show off.
@@ -122,7 +107,7 @@ async function carry(page, bench, from, to) {
 const lookDown = (page) => page.evaluate(() => window.headset.quaternion.set(-0.27, 0, 0, 0.963));
 
 test('in VR a controller stacks blocks', async (t) => {
-  const { page, errors, close } = await visit({ headset: true });
+  const { page, errors, close } = await visit('workbench', { headset: true });
   t.after(close);
   await lookDown(page);
   await page.getByRole('button', { name: 'Enter VR' }).click();
@@ -140,7 +125,7 @@ test('in VR a controller stacks blocks', async (t) => {
 
 for (const blend of ['alpha-blend', 'additive']) {
   test(`in a real room (${blend}) the bench lies on the table`, async (t) => {
-    const { page, errors, close } = await visit({ headset: true });
+    const { page, errors, close } = await visit('workbench', { headset: true });
     t.after(close);
     // A display with this blend, and a room with a floor and a table.
     await page.addInitScript({ content: `
@@ -179,7 +164,7 @@ for (const blend of ['alpha-blend', 'additive']) {
 }
 
 test('on a phone the whole bench is in view, and a finger can stack blocks', async (t) => {
-  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
+  const { page, errors, close } = await visit('workbench', { viewport: { width: 390, height: 780 } });
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   const cdp = await page.context().newCDPSession(page);

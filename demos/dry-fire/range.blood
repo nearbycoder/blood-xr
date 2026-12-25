@@ -1,9 +1,10 @@
 /// The range: a concrete hall with its front open to the lanes, a roller door that lets in the evening, a
 /// yard beside it and fifty metres of ground up to a bank of earth.
 ///
-/// Its light is worked out here, once, when the world opens: every corner of a fine grid looks out at the sky,
-/// at the sun and at what the sun has already lit. The room shader reads that back from the mesh. So a wall
-/// can be moved in this file and its light moves too, with nothing to bake beside it.
+/// The hall's light is worked out here, once, when the world opens: every corner of a fine grid looks out at the
+/// sky, at the sun and at what the sun has already lit. The room shader reads that back from the mesh. So a wall
+/// can be moved in this file and its light moves too, with nothing to bake beside it. The ground outside is a
+/// picture filmed from the bench, thrown on simple slopes: bake/yard.py. Move something out there, and film again.
 namespace dry_fire
 
 /// Where the sunlight goes: low, in through the roller door and across the bench.
@@ -23,6 +24,8 @@ pub const BENCH_HALF: math.Vec2 = math.Vec2 { x: 1.75, y: 0.36 }
 pub const DOOR_NEAR: f32 = 2.9
 pub const DOOR_FAR: f32 = -1.35
 pub const DOOR_HIGH: f32 = 2.55
+/// How low the ground outside lies.
+pub const GROUND: f32 = -0.12
 /// Where the bank of earth begins.
 pub const BANK: f32 = -54.0
 /// The plank table with bottles and fruit on it.
@@ -43,23 +46,24 @@ pub enum Stuff { Concrete, Wood, Steel, Earth, Paper, Glass, Fruit }
 
 /// The surfaces that are lit beforehand, each one mesh.
 @derive(Copy, Eq)
-priv enum Coat { Floor, Wall, Paint, Beam, Iron, Door, Gravel, Grass, Bank, Plank, White }
-priv const COATS: u64 = 11
+priv enum Coat { Floor, Wall, Paint, Beam, Iron, Door, Plank, White }
+priv const COATS: u64 = 8
 
 priv struct Shell {
     meshes: Vec<bxr.geo.Mesh> = []
     blocks: Vec<Block> = []
     /// Those that stop light. Small things would cost more than their shade is worth.
     screens: Vec<math.Aabb> = []
+    /// What lies over everything made of wood: the dark of its grain.
+    boards: bxr.geo.Mesh = bxr.geo.Mesh.new()
 }
 
 pub struct Range {
     pub blocks: Vec<Block>
     pub fixed: Vec<bxr.Entity> = []
     pub tail: f32 = 0.0
-    /// The bowl of sky, by its place in `fixed`, and its picture.
-    sky: u64 = 0
-    picture: u32 = 0
+    /// The sky and the ground outside, each with its picture and mesh, for as long as they are on their way.
+    coming: Vec<(bxr.Entity, u32, bxr.MeshId)> = []
 }
 
 /// One side of a box, as a grid of points about `cell` metres apart.
@@ -86,6 +90,7 @@ priv fn side(mut m: bxr.geo.Mesh, at: math.Vec3, u: math.Vec3, v: math.Vec3, n: 
 /// The sides of a box that anybody can see, as bits: left, right, bottom, top, far, near.
 priv const ALL: u32 = 63
 priv const NO_BOTTOM: u32 = 59
+priv const NO_TOP: u32 = 55
 
 priv fn Shell.box(mut s: Shell, coat: Coat, lo: math.Vec3, hi: math.Vec3, cell: f32, sides: u32 = 63) {
     let d = hi.sub(lo)
@@ -99,6 +104,57 @@ priv fn Shell.box(mut s: Shell, coat: Coat, lo: math.Vec3, hi: math.Vec3, cell: 
     if sides & 8 != 0 { side(mut s.meshes[k], v3(lo.x, hi.y, hi.z), x, z.neg(), math.Vec3.Y, cell) }
     if sides & 16 != 0 { side(mut s.meshes[k], v3(hi.x, lo.y, lo.z), x.neg(), y, math.Vec3.Z.neg(), cell) }
     if sides & 32 != 0 { side(mut s.meshes[k], v3(lo.x, lo.y, hi.z), x, y, math.Vec3.Z, cell) }
+}
+
+/// The grain of a box's boards, a hair above its sides. They run `along` x, y or z (0, 1 or 2) and are about `wide`
+/// across, with a gap between them; at 0 the box is one timber. Its ends are left out.
+priv fn Shell.grain(mut s: Shell, lo: math.Vec3, hi: math.Vec3, along: u64, wide: f32, sides: u32 = 63) {
+    let from = [lo.x, lo.y, lo.z]
+    let d = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z]
+    for k in 0..6u64 {
+        let out = k / 2
+        if out == along || sides >> k.to_u32() & 1 == 0 { continue }
+        let over = 3 - out - along
+        let n = [0.0f32, 0.0, 0.0]
+        n[out] = if k % 2 == 1 { 1.0 } else { -1.0 }
+        let level = if k % 2 == 1 { from[out] + d[out] + 0.0015 } else { from[out] - 0.0015 }
+        let boards = if wide > 0.0 { std.f32.max(std.f32.round(d[over] / wide), 1.0).to_u64() } else { 1 }
+        for j in 0..boards {
+            let seed = bxr.geo.hash3(k.to_u32(), (lo.x * 100.0).to_i32() + j.to_i32(), (lo.y * 100.0).to_i32(), (lo.z * 100.0).to_i32())
+            let start: f32 = 0.0
+            // The first piece of every board is as long as no other's, so that the joints don't line up.
+            let end = 0.7 + (seed % 97).to_f32() * 0.0125
+            let piece: u32 = 0
+            while start < d[along] - 0.001 {
+                if end > d[along] - 0.25 { end = d[along] }
+                let strip = ((seed >> 8) + piece * 3) % 4
+                // A strip is 1.17 m of a board. It may be drawn out, but not squeezed.
+                let long = std.f32.min((end - start) / 1.95, 1.0)
+                let inset: f32 = if wide > 0.0 { 0.004 } else { 0.12 }
+                let v0 = (strip.to_f32() + inset) * 0.25
+                let v1 = (strip.to_f32() + 1.0 - inset) * 0.25
+                // Timber goes on where the last piece stopped, mirrored. Boards begin with their gap.
+                let u0: f32 = if wide > 0.0 { 0.001 } else { 0.02 }
+                let u1 = u0 + long * (1.0 - 2.0 * u0)
+                let back = wide <= 0.0 && piece % 2 == 1
+                let turn = seed >> 16 & 1 == 1
+                let first = s.boards.vertex_count().to_u32()
+                for (a, b) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let p = [0.0f32, 0.0, 0.0]
+                    p[out] = level
+                    p[along] = from[along] + start + (end - start) * a
+                    p[over] = from[over] + d[over] * (j.to_f32() + b) / boards.to_f32()
+                    let _ = s.boards.vertex(v3(p[0], p[1], p[2]), v3(n[0], n[1], n[2]), if (a > 0.5) != back { u1 } else { u0 }, if (b > 0.5) != turn { v1 } else { v0 })
+                }
+                // Whether along, over and out are a right-handed frame decides which way round it goes.
+                if (along + 1) % 3 == over == (k % 2 == 1) { s.boards.triangle(first, first + 1, first + 2); s.boards.triangle(first, first + 2, first + 3) }
+                else { s.boards.triangle(first, first + 2, first + 1); s.boards.triangle(first, first + 3, first + 2) }
+                start = end
+                end += if wide > 0.0 { 1.95 } else { 1.8 }
+                piece += 1
+            }
+        }
+    }
 }
 
 /// A box that also stops light, bullets and people.
@@ -116,11 +172,8 @@ priv fn place_of(c: Coat) -> u64 {
         .Beam => 3
         .Iron => 4
         .Door => 5
-        .Gravel => 6
-        .Grass => 7
-        .Bank => 8
-        .Plank => 9
-        .White => 10
+        .Plank => 6
+        .White => 7
     }
 }
 
@@ -128,7 +181,6 @@ priv fn stuff_of(c: Coat) -> Stuff {
     match c {
         .Beam | .Plank => .Wood
         .Iron | .Door => .Steel
-        .Gravel | .Grass | .Bank => .Earth
         _ => .Concrete
     }
 }
@@ -138,14 +190,11 @@ priv fn finish_of(i: u64) -> bxr.model.Finish {
     if i == 0 { return bxr.model.Finish { paint: v3(0.34, 0.325, 0.30), metal: 0.0, rough: 0.52, chips: 0.0, grime: 0.34, scratches: 0.16, wet: 0.05, plates: 2.4 } }
     if i == 1 { return bxr.model.Finish { paint: v3(0.56, 0.54, 0.50), metal: 0.0, rough: 0.86, chips: 0.0, grime: 0.26, scratches: 0.05 } }
     if i == 2 { return bxr.model.Finish { paint: v3(0.085, 0.165, 0.155), metal: 0.0, rough: 0.52, chips: 0.10, grime: 0.22, scratches: 0.10 } }
-    if i == 3 { return bxr.model.Finish { paint: v3(0.25, 0.145, 0.075), metal: 0.0, rough: 0.78, chips: 0.0, grime: 0.40, scratches: 0.10 } }
-    if i == 4 { return bxr.model.Finish { paint: v3(0.055, 0.058, 0.062), metal: 0.5, rough: 0.46, chips: 0.14, rust: 0.12, grime: 0.24, scratches: 0.14 } }
+    if i == 3 { return bxr.model.Finish { paint: v3(0.42, 0.255, 0.142), metal: 0.0, rough: 0.78, chips: 0.0, grime: 0.36, scratches: 0.10 } }
+    if i == 4 { return bxr.model.Finish { paint: v3(0.055, 0.058, 0.062), metal: 0.5, rough: 0.46, chips: 0.22, rust: 0.42, grime: 0.30, scratches: 0.30 } }
     if i == 5 { return bxr.model.Finish { paint: v3(0.33, 0.34, 0.33), metal: 0.35, rough: 0.5, chips: 0.10, rust: 0.10, grime: 0.34, scratches: 0.12 } }
-    if i == 6 { return bxr.model.Finish { paint: v3(0.30, 0.255, 0.20), metal: 0.0, rough: 0.95, chips: 0.0, grime: 0.55, scratches: 0.35 } }
-    if i == 7 { return bxr.model.Finish { paint: v3(0.115, 0.135, 0.045), metal: 0.0, rough: 0.95, chips: 0.0, grime: 0.62, scratches: 0.45 } }
-    if i == 8 { return bxr.model.Finish { paint: v3(0.235, 0.165, 0.095), metal: 0.0, rough: 0.95, chips: 0.0, grime: 0.60, scratches: 0.45 } }
-    if i == 9 { return bxr.model.Finish { paint: v3(0.40, 0.255, 0.135), metal: 0.0, rough: 0.70, chips: 0.0, grime: 0.36, scratches: 0.20 } }
-    if i == 10 { return bxr.model.Finish { paint: v3(0.72, 0.70, 0.64), metal: 0.0, rough: 0.8, chips: 0.0, grime: 0.42, scratches: 0.2 } }
+    if i == 6 { return bxr.model.Finish { paint: v3(0.58, 0.385, 0.215), metal: 0.0, rough: 0.70, chips: 0.0, grime: 0.36, scratches: 0.20 } }
+    if i == 7 { return bxr.model.Finish { paint: v3(0.72, 0.70, 0.64), metal: 0.0, rough: 0.8, chips: 0.0, grime: 0.42, scratches: 0.2 } }
     f
 }
 
@@ -165,24 +214,28 @@ pub fn Range.new(mut w: bxr.World, look: Look) -> Range {
     ])
     let sky = directions()
     let r = Range { blocks: s.blocks }
+    r.around(mut w)
+    r.yard(mut w)
     for i in 0..COATS {
         if s.meshes[i].vertex_count() == 0 { continue }
-        light(mut s.meshes[i], s.screens, sky, i == 6 || i == 7 || i == 8)
+        light(mut s.meshes[i], s.screens, sky)
         let m = std.mem.replace(mut s.meshes[i], bxr.geo.Mesh.new())
         let e = w.spawn(w.mesh(move m), w.material(finish_of(i).material(picture)), math.Vec3.ZERO)
         w.set_name(e, COAT_NAMES[i])
         r.fixed.push(e)
     }
-    r.around(mut w)
-    r.grass(mut w, picture)
-    for far in LINES { for x in [-3.3f32, 4.7] { r.cast(mut w, look, v3(x, 0.0, -far), 1.0, 0.10) } }
-    for x in [-1.2f32, 1.2] { r.cast(mut w, look, v3(TABLE.x + x, 0.0, TABLE.z), 0.9, 0.34) }
-    for far in [14.0f32, 26.0, 38.0, 52.0] { for x in [-0.9f32, 0.9] { r.cast(mut w, look, v3(x, 0.0, -far), 2.4, 0.07) } }
+    let grain = w.load_texture("grain.webp")
+    let mesh = w.mesh(std.mem.replace(mut s.boards, bxr.geo.Mesh.new()))
+    let e = w.spawn(mesh, w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, texture: grain, color: math.Vec3.ZERO }), math.Vec3.ZERO)
+    w.set_name(e, "grain")
+    w.set_pickable(e, false)
+    w.set_shown(e, false)
+    r.coming.push((e, grain, mesh))
     r.shafts(mut w, look)
     r
 }
 
-priv const COAT_NAMES: [str; 11] = ["floor", "walls", "wall paint", "beams", "ironwork", "roller door", "gravel", "grass", "bank", "planks", "markings"]
+priv const COAT_NAMES: [str; 8] = ["floor", "walls", "wall paint", "beams", "ironwork", "roller door", "planks", "markings"]
 
 priv fn hall(mut s: Shell) {
     let t: f32 = 0.22
@@ -196,10 +249,10 @@ priv fn hall(mut s: Shell) {
     s.solid(.Wall, v3(RIGHT, band, FRONT), v3(RIGHT + t, HIGH, BACK), 0.26, 1 | 16)
     // Left wall, on both sides of the door and over it.
     for (a, b) in [(FRONT, DOOR_FAR), (DOOR_NEAR, BACK)] {
-        s.solid(.Paint, v3(LEFT - t, 0.0, a), v3(LEFT, band, b), 0.26, ALL)
-        s.solid(.Wall, v3(LEFT - t, band, a), v3(LEFT, HIGH, b), 0.26, ALL)
+        s.solid(.Paint, v3(LEFT - t, 0.0, a), v3(LEFT, band, b), 0.26, 1 | 2 | 16 | 32)
+        s.solid(.Wall, v3(LEFT - t, band, a), v3(LEFT, HIGH, b), 0.26, 1 | 2 | 16 | 32)
     }
-    s.solid(.Wall, v3(LEFT - t, DOOR_HIGH, DOOR_FAR), v3(LEFT, HIGH, DOOR_NEAR), 0.26, ALL)
+    s.solid(.Wall, v3(LEFT - t, DOOR_HIGH, DOOR_FAR), v3(LEFT, HIGH, DOOR_NEAR), 0.26, 1 | 2 | 4)
     // The roller door: its rolled-up curtain, the last few slats hanging, and the rails.
     s.solid(.Door, v3(LEFT - 0.02, DOOR_HIGH - 0.06, DOOR_FAR - 0.05), v3(LEFT + 0.34, DOOR_HIGH + 0.36, DOOR_NEAR + 0.05), 0.5, ALL)
     for i in 0..4u64 {
@@ -209,7 +262,7 @@ priv fn hall(mut s: Shell) {
     s.screens.push(math.Aabb.new(v3(LEFT - 0.12, DOOR_HIGH - 0.40, DOOR_FAR), v3(LEFT - 0.085, DOOR_HIGH, DOOR_NEAR)))
     for z in [DOOR_FAR, DOOR_NEAR] { s.box(.Iron, v3(LEFT - 0.14, 0.0, z - 0.05), v3(LEFT + 0.03, DOOR_HIGH, z + 0.05), 0.6) }
     // Roof, with steel across and timber along.
-    s.solid(.Wall, v3(LEFT - t, HIGH, FRONT - 0.7), v3(RIGHT + t, HIGH + 0.2, BACK + t), 0.4, ALL)
+    s.solid(.Wall, v3(LEFT - t, HIGH, FRONT - 0.7), v3(RIGHT + t, HIGH + 0.2, BACK + t), 0.4, NO_TOP)
     for i in 0..4u64 {
         let z = FRONT + 0.35 + i.to_f32() * 2.05
         s.solid(.Iron, v3(LEFT, HIGH - 0.24, z - 0.07), v3(RIGHT, HIGH - 0.21, z + 0.07), 0.4)
@@ -217,13 +270,23 @@ priv fn hall(mut s: Shell) {
     }
     for i in 0..7u64 {
         let x = LEFT + 0.6 + i.to_f32() * 1.2
-        s.box(.Beam, v3(x - 0.04, HIGH - 0.12, FRONT - 0.65), v3(x + 0.04, HIGH, BACK), 0.4, 1 | 2 | 4 | 16)
+        s.box(.Beam, v3(x - 0.04, HIGH - 0.12, FRONT - 0.65), v3(x + 0.04, HIGH, BACK), 0.8, 1 | 2 | 4 | 16)
+        s.grain(v3(x - 0.04, HIGH - 0.12, FRONT - 0.65), v3(x + 0.04, HIGH, BACK), 2, 0.0, 1 | 2 | 4)
     }
     // The front: a sill that the bench stands against, and two posts.
     s.solid(.Paint, v3(LEFT, 0.0, FRONT), v3(RIGHT, 0.62, FRONT + 0.14), 0.24, NO_BOTTOM)
     s.solid(.Beam, v3(LEFT, 0.62, FRONT - 0.03), v3(RIGHT, 0.665, FRONT + 0.19), 0.24)
-    for x in [-2.45f32, 2.45] { s.solid(.Iron, v3(x - 0.07, 0.665, FRONT + 0.0), v3(x + 0.07, HIGH, FRONT + 0.14), 0.3) }
-    s.solid(.Iron, v3(LEFT, HIGH - 0.42, FRONT - 0.02), v3(RIGHT, HIGH - 0.2, FRONT + 0.16), 0.3)
+    s.grain(v3(LEFT, 0.62, FRONT - 0.03), v3(RIGHT, 0.665, FRONT + 0.19), 0, 0.0, 16 | 8 | 32)
+    for x in [-2.45f32, 2.45] {
+        s.solid(.Beam, v3(x - 0.07, 0.665, FRONT + 0.0), v3(x + 0.07, HIGH, FRONT + 0.14), 0.3)
+        s.grain(v3(x - 0.07, 0.665, FRONT + 0.0), v3(x + 0.07, HIGH - 0.42, FRONT + 0.14), 1, 0.0)
+        // Where they meet the beam and the sill, iron holds them.
+        for (y, h) in [(HIGH - 0.56, 0.26f32), (0.665, 0.10)] {
+            s.box(.Iron, v3(x - 0.05, y, FRONT + 0.14), v3(x + 0.05, y + h, FRONT + (if h > 0.2 { 0.166 } else { 0.145 })), 0.3)
+        }
+    }
+    s.solid(.Beam, v3(LEFT, HIGH - 0.42, FRONT - 0.02), v3(RIGHT, HIGH - 0.2, FRONT + 0.16), 0.5)
+    s.grain(v3(LEFT, HIGH - 0.42, FRONT - 0.02), v3(RIGHT, HIGH - 0.2, FRONT + 0.16), 0, 0.0)
 
     // The bench's legs and shelf. Its top is drawn apart, with real grain.
     let y = BENCH_TOP - 0.05
@@ -231,6 +294,7 @@ priv fn hall(mut s: Shell) {
         for z in [-0.29f32, 0.29] { s.solid(.Iron, v3(BENCH.x + x - 0.03, 0.0, BENCH.z + z - 0.03), v3(BENCH.x + x + 0.03, y, BENCH.z + z + 0.03), 0.25) }
     }
     s.solid(.Plank, v3(BENCH.x - 1.66, 0.30, BENCH.z - 0.32), v3(BENCH.x + 1.66, 0.335, BENCH.z + 0.32), 0.2)
+    s.grain(v3(BENCH.x - 1.66, 0.30, BENCH.z - 0.32), v3(BENCH.x + 1.66, 0.335, BENCH.z + 0.32), 0, 0.16, 8 | 32)
     // Its top is made of boards that move no light, but it carries everything.
     s.blocks.push(Block { lo: v3(BENCH.x - BENCH_HALF.x, y, BENCH.z - BENCH_HALF.y), hi: v3(BENCH.x + BENCH_HALF.x, BENCH_TOP, BENCH.z + BENCH_HALF.y), stuff: .Wood })
     s.screens.push(math.Aabb.new(v3(BENCH.x - BENCH_HALF.x, y, BENCH.z - BENCH_HALF.y), v3(BENCH.x + BENCH_HALF.x, BENCH_TOP, BENCH.z + BENCH_HALF.y)))
@@ -238,13 +302,21 @@ priv fn hall(mut s: Shell) {
     // The board on the right wall that the guns hang on, with a counter below it.
     s.solid(.Beam, v3(RIGHT - 0.05, 0.98, -0.5), v3(RIGHT, 2.36, 3.7), 0.2, 1 | 4 | 8 | 16 | 32)
     s.solid(.Plank, v3(RIGHT - 0.55, 0.86, -0.5), v3(RIGHT, 0.91, 3.7), 0.2)
+    s.grain(v3(RIGHT - 0.05, 0.98, -0.5), v3(RIGHT, 2.36, 3.7), 2, 0.14, 1 | 8)
+    s.grain(v3(RIGHT - 0.55, 0.86, -0.5), v3(RIGHT, 0.91, 3.7), 2, 0.14, 1 | 8)
     s.solid(.Paint, v3(RIGHT - 0.50, 0.0, -0.45), v3(RIGHT, 0.86, 3.65), 0.24, 1 | 16 | 32)
     // Shelves at the back, crates, an oil drum.
-    for i in 0..3u64 { s.solid(.Plank, v3(-1.2, 0.95 + i.to_f32() * 0.5, BACK - 0.32), v3(1.8, 0.985 + i.to_f32() * 0.5, BACK), 0.24) }
+    for i in 0..3u64 {
+        let y = 0.95 + i.to_f32() * 0.5
+        s.solid(.Plank, v3(-1.2, y, BACK - 0.32), v3(1.8, y + 0.035, BACK), 0.24)
+        s.grain(v3(-1.2, y, BACK - 0.32), v3(1.8, y + 0.035, BACK), 0, 0.16, 4 | 8 | 16)
+    }
     for x in [-1.18f32, 0.28, 1.74] { s.solid(.Iron, v3(x, 0.0, BACK - 0.30), v3(x + 0.04, 2.1, BACK - 0.26), 0.4) }
-    s.solid(.Plank, v3(-3.7, 0.0, 3.9), v3(-2.9, 0.55, 4.7), 0.2, NO_BOTTOM)
-    s.solid(.Plank, v3(-3.55, 0.55, 4.05), v3(-2.95, 1.0, 4.6), 0.2, NO_BOTTOM)
-    s.solid(.Plank, v3(-2.75, 0.0, 4.15), v3(-2.15, 0.45, 4.75), 0.2, NO_BOTTOM)
+    for (lo, hi) in [(v3(-3.7, 0.0, 3.9), v3(-2.9, 0.55, 4.7)), (v3(-3.55, 0.55, 4.05), v3(-2.95, 1.0, 4.6)), (v3(-2.75, 0.0, 4.15), v3(-2.15, 0.45, 4.75))] {
+        s.solid(.Plank, lo, hi, 0.2, NO_BOTTOM)
+        s.grain(lo, hi, 0, 0.14, 8 | 16 | 32)
+        s.grain(lo, hi, 2, 0.14, 1 | 2)
+    }
     // A yellow line that nobody steps over while others shoot, worn by boots.
     s.box(.White, v3(-3.6, 0.001, 0.28), v3(3.4, 0.004, 0.345), 0.2, 8)
 }
@@ -258,80 +330,60 @@ priv fn wall_z(mut s: Shell, a: f32, b: f32, left: f32, right: f32, band: f32) {
 pub const LINES: [f32; 5] = [5.0, 10.0, 15.0, 25.0, 50.0]
 
 priv fn outside(mut s: Shell) {
-    let y: f32 = -0.12
-    // Ground: gravel by the hall, then grass, with a gravel lane down the middle.
-    s.box(.Gravel, v3(LEFT - 9.0, y - 0.2, -4.6), v3(RIGHT + 5.0, y, FRONT), 0.5, 8)
-    s.box(.Gravel, v3(LEFT - 9.0, y - 0.2, FRONT), v3(LEFT - 0.22, y, BACK + 3.0), 0.4, 8)
-    s.box(.Gravel, v3(-3.2, y - 0.2, BANK), v3(4.6, y, -4.6), 0.85, 8)
-    // Fine near the lane, where the eye is, and coarse out to where the picture of the trees begins.
-    s.box(.Grass, v3(-14.0, y - 0.2, BANK), v3(-3.2, y, -4.6), 0.9, 8)
-    s.box(.Grass, v3(4.6, y - 0.2, BANK), v3(14.0, y, -4.6), 0.9, 8)
-    s.box(.Grass, v3(-94.0, y - 0.2, -94.0), v3(-14.0, y, 40.0), 5.0, 8)
-    s.box(.Grass, v3(14.0, y - 0.2, -94.0), v3(94.0, y, 40.0), 6.0, 8)
-    s.box(.Grass, v3(-14.0, y - 0.2, -94.0), v3(14.0, y, BANK), 4.0, 8)
-    // Whoever looks out of the roller door sees the way up to it.
+    let y = GROUND
     s.blocks.push(Block { lo: v3(-200.0, y - 2.0, -200.0), hi: v3(200.0, y, 200.0), stuff: .Earth })
-    // Banks: earth heaped up at the end and along the sides, as strips that lean.
-    heap(mut s, v3(-13.0, y, BANK), v3(13.0, y, BANK), v3(0.0, 0.0, -1.0), 4.6, 5.0)
-    heap(mut s, v3(9.0, y, BANK - 2.0), v3(9.0, y, -4.0), v3(1.0, 0.0, 0.0), 2.4, 3.4)
-    heap(mut s, v3(-9.0, y, -12.0), v3(-9.0, y, BANK - 2.0), v3(-1.0, 0.0, 0.0), 2.0, 3.4)
-    s.blocks.push(Block { lo: v3(-13.0, y, BANK - 5.0), hi: v3(13.0, 3.0, BANK - 1.6), stuff: .Earth })
-    s.blocks.push(Block { lo: v3(10.8, y, BANK - 2.0), hi: v3(14.0, 2.0, -4.0), stuff: .Earth })
-    // Marks at each distance.
-    for far in LINES { s.box(.White, v3(-3.1, y, -far - 0.04), v3(4.5, y + 0.012, -far + 0.04), 1.2, 8) }
     // The plank table for bottles.
     let top = TABLE.y
     s.solid(.Plank, v3(TABLE.x - TABLE_HALF.x, top - 0.045, TABLE.z - TABLE_HALF.y), v3(TABLE.x + TABLE_HALF.x, top, TABLE.z + TABLE_HALF.y), 0.3)
+    s.grain(v3(TABLE.x - TABLE_HALF.x, top - 0.045, TABLE.z - TABLE_HALF.y), v3(TABLE.x + TABLE_HALF.x, top, TABLE.z + TABLE_HALF.y), 0, 0.14, 8 | 32)
     for x in [-1.2f32, 1.2] {
-        s.solid(.Beam, v3(TABLE.x + x - 0.05, y, TABLE.z - 0.18), v3(TABLE.x + x + 0.05, top - 0.045, TABLE.z - 0.10), 0.4)
-        s.solid(.Beam, v3(TABLE.x + x - 0.05, y, TABLE.z + 0.10), v3(TABLE.x + x + 0.05, top - 0.045, TABLE.z + 0.18), 0.4)
+        for z in [-0.18f32, 0.10] {
+            s.solid(.Beam, v3(TABLE.x + x - 0.05, y, TABLE.z + z), v3(TABLE.x + x + 0.05, top - 0.045, TABLE.z + z + 0.08), 0.4)
+            s.grain(v3(TABLE.x + x - 0.05, y, TABLE.z + z), v3(TABLE.x + x + 0.05, top - 0.045, TABLE.z + z + 0.08), 1, 0.0, 1 | 2 | 32)
+        }
     }
-    // Old tyres and a board fence would be nice; posts along the lane give the eye its distances.
+    // Posts along the lane give the eye its distances.
     for far in LINES {
-        for x in [-3.3f32, 4.7] { s.solid(.Beam, v3(x - 0.05, y, -far - 0.05), v3(x + 0.05, 0.95, -far + 0.05), 0.5, NO_BOTTOM) }
+        for x in [-3.3f32, 4.7] {
+            s.solid(.Beam, v3(x - 0.05, y, -far - 0.05), v3(x + 0.05, 0.95, -far + 0.05), 0.5, NO_BOTTOM)
+            // Further off nobody sees its grain.
+            if far < 12.0 { s.grain(v3(x - 0.05, y, -far - 0.05), v3(x + 0.05, 0.95, -far + 0.05), 1, 0.0, 1 | 2 | 32) }
+        }
     }
 }
 
-/// Earth heaped along a line, seen with `a` on the left, rising `high` over `deep` metres, lumpy.
-priv fn heap(mut s: Shell, a: math.Vec3, b: math.Vec3, back: math.Vec3, high: f32, deep: f32) {
-    let k = place_of(.Bank)
-    let along = b.sub(a)
-    let n = std.f32.ceil(along.length() / 0.9).to_u64()
-    let rows: u64 = 9
-    let first = s.meshes[k].vertex_count().to_u32()
-    let points: Vec<math.Vec3> = []
-    for j in 0..rows + 1 {
-        for i in 0..n + 1 {
-            let u = i.to_f32() / n.to_f32()
-            let v = j.to_f32() / rows.to_f32()
-            let p = a.add(along.scale(u))
-            let rough = bxr.geo.fbm2(7, p.x * 0.35 + v * 3.0, p.z * 0.35 + v * 1.7, 3)
-            // It runs out into the grass at its ends.
-            let end = std.f32.clamp(std.f32.min(u, 1.0 - u) * along.length() / 5.0, 0.0, 1.0)
-            let rise = std.f32.sin(v * std.f32.HALF_PI) * high * (1.0 + rough * 0.28) * end * end * (3.0 - 2.0 * end)
-            points.push(p.add(back.scale(v * deep + rough * 0.4 * v)).add(v3(0.0, rise, 0.0)))
-        }
+/// How high a heap rises `into` metres past its foot. It runs out over 5 m at its ends.
+priv fn heap(into: f32, along: f32, long: f32, high: f32, deep: f32) -> f32 {
+    if into <= 0.0 || along <= 0.0 || along >= long { return 0.0 }
+    let end = std.f32.min(std.f32.min(along, long - along) / 5.0, 1.0)
+    let past = std.f32.clamp((into - deep) / (deep * 2.2), 0.0, 1.0)
+    high * std.f32.sin(std.f32.min(into / deep, 1.0) * std.f32.HALF_PI) * end * end * (3.0 - 2.0 * end) * (1.0 - past * past * (3.0 - 2.0 * past))
+}
+
+/// How high the ground is outside: the flat, and the banks at the end and along both sides. bake/land.py has the
+/// same shapes and roughens them.
+@inline(never)
+pub fn earth(x: f32, z: f32) -> f32 {
+    let a = heap(BANK - z, x + 13.0, 26.0, 4.6, 5.0)
+    let b = heap(x - 9.0, -4.0 - z, 52.0, 2.4, 3.4)
+    let c = heap(-9.0 - x, -12.0 - z, 44.0, 2.0, 3.4)
+    GROUND + std.f32.max(a, std.f32.max(b, c))
+}
+
+priv fn below(p: math.Vec3) -> bool { p.y < earth(p.x, p.z) - 0.001 }
+
+/// Where a bullet goes into a bank, and the way the slope faces there.
+pub fn into_bank(from: math.Vec3, way: math.Vec3, reach: f32) -> Option<(f32, math.Vec3)> {
+    if below(from) || !below(from.add(way.scale(reach))) { return .None }
+    let near: f32 = 0.0
+    let far = reach
+    for _ in 0..9u64 {
+        let mid = (near + far) * 0.5
+        if below(from.add(way.scale(mid))) { far = mid } else { near = mid }
     }
-    let w = n + 1
-    for j in 0..rows + 1 {
-        for i in 0..w {
-            let l = points[j * w + (if i == 0 { 0 } else { i - 1 })]
-            let r = points[j * w + (if i == n { n } else { i + 1 })]
-            let d = points[(if j == 0 { 0 } else { j - 1 }) * w + i]
-            let u = points[(if j == rows { rows } else { j + 1 }) * w + i]
-            let q = r.sub(l).cross(u.sub(d)).normalize_or_zero()
-            if q.y < 0.0 { q = q.neg() }
-            let _ = s.meshes[k].vertex(points[j * w + i], q, 0.0, 0.0)
-        }
-    }
-    let row = w.to_u32()
-    for j in 0..rows.to_u32() {
-        for i in 0..n.to_u32() {
-            let p = first + j * row + i
-            s.meshes[k].triangle(p, p + 1, p + row + 1)
-            s.meshes[k].triangle(p, p + row + 1, p + row)
-        }
-    }
+    let p = from.add(way.scale(near))
+    let n = v3(earth(p.x - 0.1, p.z) - earth(p.x + 0.1, p.z), 0.2, earth(p.x, p.z - 0.1) - earth(p.x, p.z + 0.1)).normalize_or_zero()
+    .Some((near, n))
 }
 
 // ── Light ──────────────────────────────────────────────────────────────────────────────────────
@@ -392,19 +444,7 @@ priv fn sky_light(d: math.Vec3) -> math.Vec3 {
 priv const LAMPS: [math.Vec3; 2] = [math.Vec3 { x: 1.4, y: 3.02, z: 2.6 }, math.Vec3 { x: -1.4, y: 3.02, z: 2.6 }]
 priv const LAMP_LIGHT: math.Vec3 = math.Vec3 { x: 1.35, y: 0.92, z: 0.52 }
 
-/// How much sun comes through the trees beside the range: long streaks, away from the hall.
-priv fn dapple(p: math.Vec3) -> f32 {
-    let way = v3(SUN.x, 0.0, SUN.z).normalize_or_zero()
-    let along = p.x * way.x + p.z * way.z
-    let across = p.x * way.z - p.z * way.x
-    let k = bxr.geo.fbm2(31, across * 0.24, along * 0.035, 3)
-    let open = std.f32.clamp((k + 0.16) / 0.26, 0.0, 1.0)
-    let t = open * open * (3.0 - 2.0 * open)
-    let hall = std.f32.clamp((-3.0 - p.z) / 3.0, 0.0, 1.0)
-    1.0 - (1.0 - t) * 0.92 * hall
-}
-
-priv fn light(mut m: bxr.geo.Mesh, screens: [math.Aabb], sky: [math.Vec3], open_air: bool) {
+priv fn light(mut m: bxr.geo.Mesh, screens: [math.Aabb], sky: [math.Vec3]) {
     let toward = SUN.neg()
     for i in 0..m.vertex_count() {
         let p = m.position(i)
@@ -443,7 +483,6 @@ priv fn light(mut m: bxr.geo.Mesh, screens: [math.Aabb], sky: [math.Vec3], open_
                 let a = k.to_f32() * 2.399963
                 if meets(screens, from.add(side.mul_vec3(v3(r * std.f32.cos(a), r * std.f32.sin(a), 0.0))), toward) > 1.0e8 { lit += 1.0 / SOFT.to_f32() }
             }
-            if open_air { lit *= dapple(p) }
             c = c.add(SUNLIGHT.scale(lit * faces))
         }
         for l in LAMPS {
@@ -503,15 +542,15 @@ pub fn through(b: Block, p: math.Vec3, d: math.Vec3, reach: f32) -> Option<(f32,
 
 // ── What isn't lit beforehand ──────────────────────────────────────────────────────────────────
 
-/// Everything further off than the field: sky.py's picture on the inside of a wide bowl.
+/// The sky: the picture that yard_pack.py paints, on the inside of a wide bowl.
 priv fn Range.around(mut r: Range, mut w: bxr.World) {
     let m = bxr.geo.Mesh.new()
-    let across: u32 = 72
-    let rows: u32 = 26
+    let across: u32 = 48
+    let rows: u32 = 9
     for j in 0..rows + 1 {
         let v = j.to_f32() / rows.to_f32()
-        // As sky.py lays its rows, in degrees.
-        let up = (-4.0 + 94.0 * std.f32.pow(v, 2.3)) * std.f32.PI / 180.0
+        // As yard_pack.py lays its rows, in degrees.
+        let up = (13.0 + 77.0 * std.f32.pow(v, 1.7)) * std.f32.PI / 180.0
         for i in 0..across + 1 {
             let u = i.to_f32() / across.to_f32()
             let a = u * std.f32.TAU
@@ -525,82 +564,38 @@ priv fn Range.around(mut r: Range, mut w: bxr.World) {
             }
         }
     }
-    r.picture = w.load_texture("around.webp")
-    let paint = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED, texture: r.picture, color: math.Vec3.splat(6.0 / 0.92) })
-    let e = w.spawn(w.mesh(move m), paint, v3(0.0, 1.55, 0.0))
+    let picture = w.load_texture("around.webp")
+    let paint = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED, texture: picture, color: math.Vec3.splat(6.0 / 0.92) })
+    let mesh = w.mesh(move m)
+    let e = w.spawn(mesh, paint, v3(0.0, 1.6, 0.0))
     w.set_name(e, "sky")
     // A picture that hasn't come yet is white, and a white sky is worse than the plain one behind it.
     w.set_shown(e, false)
-    r.sky = r.fixed.len()
-    r.fixed.push(e)
+    r.coming.push((e, picture, mesh))
 }
 
-pub fn Range.arrive(r: Range, mut w: bxr.World) {
-    let e = r.fixed[r.sky]
-    if !w.shown(e) && w.texture_ready(r.picture) { w.set_shown(e, true) }
-}
-
-/// Grass that stands up, thick along the lane and thinner further out. All of it is a few meshes.
-priv fn Range.grass(mut r: Range, mut w: bxr.World, picture: u32) {
-    let rng = bxr.anim.Rng.new(77)
-    let paint = w.material(finish_of(place_of(.Grass)).material(picture))
-    for part in 0..4u64 {
-        let m = bxr.geo.Mesh.new()
-        for _ in 0..330u64 {
-            let near = rng.range(0.0, 1.0)
-            let z = -4.9 - near * near * 30.0
-            let left = part % 2 == 0
-            let out = rng.range(0.0, 1.0)
-            let away = if part < 2 { out * 0.5 } else { 0.3 + out * out * 6.0 }
-            let at = v3(if left { -3.22 - away } else { 4.62 + away }, -0.125, z)
-            let tall = rng.range(0.07, 0.20) * (if part < 2 { 1.25 } else { 1.0 })
-            let shade = dapple(at)
-            // Seven bent blades where one can tell, and from there on five straight ones.
-            let bent = near < 0.27
-            for _ in 0..(if bent { 7u64 } else { 5u64 }) {
-                let a = rng.range(0.0, std.f32.TAU)
-                let lean = rng.range(0.15, 0.75)
-                let foot = at.add(v3(rng.range(-0.05, 0.05), 0.0, rng.range(-0.05, 0.05)))
-                let side = v3(std.f32.cos(a), 0.0, std.f32.sin(a))
-                let bow = v3(-side.z, 0.0, side.x).scale(lean * tall)
-                let wide = 0.0045 + near * (if bent { 0.007 } else { 0.010 })
-                let mid = foot.add(bow.scale(0.35)).add(v3(0.0, tall * 0.6, 0.0))
-                let tip = foot.add(bow).add(v3(0.0, tall, 0.0))
-                // The low sun shines through the tops.
-                let low = packed(v3(0.55, 0.50, 0.40))
-                let high = packed(v3(0.9, 0.75, 0.55).add(SUNLIGHT.scale(shade * rng.range(0.25, 0.75))))
-                let n = v3(0.0, 1.0, 0.0)
-                let q = m.vertex(foot.sub(side.scale(wide)), n, low, 40000.0)
-                let _ = m.vertex(foot.add(side.scale(wide)), n, low, 40000.0)
-                if !bent {
-                    let _ = m.vertex(tip, n, high, 65280.0)
-                    m.triangle(q, q + 1, q + 2)
-                    continue
-                }
-                let _ = m.vertex(mid.sub(side.scale(wide * 0.8)), n, high, 60000.0)
-                let _ = m.vertex(mid.add(side.scale(wide * 0.8)), n, high, 60000.0)
-                let _ = m.vertex(tip, n, high, 65280.0)
-                m.triangle(q, q + 1, q + 3)
-                m.triangle(q, q + 3, q + 2)
-                m.triangle(q + 2, q + 3, q + 4)
-            }
-        }
-        let e = w.spawn(w.mesh(move m), paint, math.Vec3.ZERO)
-        w.set_name(e, "grass")
-        r.fixed.push(e)
-    }
-}
-
-/// Long evening shadows of whatever stands outside, which the ground's own points are too far apart to show.
-priv fn Range.cast(mut r: Range, mut w: bxr.World, l: Look, foot: math.Vec3, high: f32, wide: f32) {
-    let way = v3(SUN.x, 0.0, SUN.z).normalize_or_zero()
-    let long = high * 2.7
-    let e = w.spawn(l.sheet, l.shade, v3(foot.x, -0.108, foot.z).add(way.scale(long * 0.42)))
-    w.set_rot(e, frame(way, math.Vec3.Y))
-    w.set_scale(e, v3(wide * 2.6, 1.0, long))
-    w.set_color(e, bxr.rgba(1.0, 1.0, 1.0, 0.62))
+/// The lanes, the banks, the field and the trees round it: one mesh and one picture, with its light in it.
+priv fn Range.yard(mut r: Range, mut w: bxr.World) {
+    let picture = w.load_texture("yard.avif")
+    let mesh = w.load_mesh("yard.glb")
+    // The picture has its own haze, and holds light up to 4.
+    let e = w.spawn(mesh, w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_FAR, texture: picture, color: math.Vec3.splat(4.0 / 0.92) }), math.Vec3.ZERO)
+    w.set_name(e, "ground outside")
     w.set_pickable(e, false)
-    r.fixed.push(e)
+    w.set_shown(e, false)
+    r.coming.push((e, picture, mesh))
+}
+
+pub fn Range.arrive(mut r: Range, mut w: bxr.World) {
+    let i: u64 = 0
+    while i < r.coming.len() {
+        let (e, picture, mesh) = r.coming[i]
+        if !w.texture_ready(picture) || !w.mesh_ready(mesh) { i += 1; continue }
+        w.set_shown(e, true)
+        r.fixed.push(e)
+        r.coming[i] = r.coming[r.coming.len() - 1]
+        r.coming.truncate(r.coming.len() - 1)
+    }
 }
 
 /// Sun in the dust of the hall, from the roller door across to the floor.
