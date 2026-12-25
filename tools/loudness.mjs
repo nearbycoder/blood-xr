@@ -97,7 +97,7 @@ async function weigh([ids, abi]) {
     }
     const url = app.x.loads.get(`${abi.LOAD_SOUND} ${id}`);
     try {
-      const bytes = await (await fetch(new URL(url, new URL(app.url, location.href)))).arrayBuffer();
+      const bytes = await (await fetch(new URL(url, app.base))).arrayBuffer();
       const buffer = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(bytes);
       found[id] = { url, level: loudness(buffer.getChannelData(0)) };
     } catch { found[id] = { url }; }
