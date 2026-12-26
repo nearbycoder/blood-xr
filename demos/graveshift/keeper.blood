@@ -1,0 +1,152 @@
+/// A word from the other keeper. Each line has one occasion in a night.
+namespace graveshift
+
+@derive(Copy, Eq)
+enum Cue { None, Reload, Life, Dawn }
+
+struct Keeper {
+    reload: u32
+    life: u32
+    dawn: u32
+    words: bxr.ui.Text
+    slate: bxr.Entity
+    reminded: bool = false
+    warned: bool = false
+    hand: u64 = 0
+    next: Cue = .None
+    when: f32 = 0.0
+    /// Leave a breath even if a new night starts during a line.
+    ready: f32 = 0.0
+    clip: u32 = 0
+    speaking_until: f32 = 0.0
+    written_until: f32 = 0.0
+}
+
+fn Keeper.new(mut w: bxr.World, ui: bxr.ui.Kit, style: bxr.ui.TextStyle) -> Keeper {
+    // The mist, blood and muzzle flashes blend over ordinary lettering.
+    let ink = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_TEXT, texture: bxr.abi.TEX_FONT, layer: 7, color: bxr.ui.light(0xffffff, w.env.exposure)
+    }.see_through())
+    let words = bxr.ui.Text.new(mut w, ui.lettered(ink), "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.05, ..style }, 22)
+    words.let_through(mut w)
+    words.show(mut w, false)
+    let dark = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, layer: 6, color: bxr.ui.light(0x081114, w.env.exposure), opacity: 0.88 }.see_through())
+    let slate = w.spawn_hidden(w.mesh(bxr.geo.quad(1.0, 1.0)), dark)
+    Keeper {
+        reload: w.load_sound("sounds/call-reload.ogg"), life: w.load_sound("sounds/call-life.ogg")
+        dawn: w.load_sound("sounds/still-breathing.mp3"), words, slate
+    }
+}
+
+fn Keeper.effects(k: Keeper, on: bool) -> f32 { if !on { 0.0 } else if k.clip != 0 { 0.45 } else { 1.0 } }
+
+priv fn Keeper.hide(mut k: Keeper, mut w: bxr.World) {
+    if k.written_until == 0.0 { return }
+    k.written_until = 0.0
+    k.words.show(mut w, false)
+    w.set_shown(k.slate, false)
+}
+
+/// A fresh blow outranks a reminder. Dawn replaces any unfinished business.
+fn Keeper.offer(mut k: Keeper, cue: Cue, at: f32, hand: u64 = 0) {
+    match cue {
+        .Reload => {
+            if k.reminded || k.next != .None || (k.warned && at < k.ready + 3.0) { return }
+            k.hand = hand
+        }
+        .Life => {
+            if k.warned { return }
+            k.warned = true
+        }
+        .Dawn => {}
+        .None => { return }
+    }
+    k.next = cue
+    k.when = larger(at, k.ready)
+}
+
+/// The page can still fire if the other barrel has a round. In a headset
+/// either hand might be the only one in use.
+priv fn needs_load(g: Game) -> bool {
+    if g.set.auto_load || g.night.blaze > 0.0 || g.night.phase == .Last { return false }
+    for i in 0..2u64 {
+        if g.mode != bxr.abi.MODE_FLAT && g.keeper.hand != i { continue }
+        let h = g.arms.held[i]
+        if !g.arms.has[i] || !g.arms.grips[i].live || h.rounds > 0 || h.loading > 0.0 { return false }
+    }
+    true
+}
+
+/// A switch can silence the keeper without taking the words away. Menus also
+/// clear the pending line so it cannot start when control returns.
+@inline(never)
+fn hush_keeper(mut g: Game, mut w: bxr.World, keep_words: bool = false) {
+    if g.keeper.clip != 0 {
+        g.keeper.clip = 0
+        g.arms.volume = g.keeper.effects(g.set.sounds)
+    }
+    if keep_words { return }
+    g.keeper.next = .None
+    g.keeper.hide(mut w)
+}
+
+priv fn Keeper.speak(mut k: Keeper, mut w: bxr.World, now: f32, on: bool) {
+    let (id, line, length) = match k.next {
+        .Reload => {
+            k.reminded = true
+            (k.reload, "Reload now.", 1.06f32)
+        }
+        .Life => (k.life, "Last life.", 1.01f32)
+        .Dawn => (k.dawn, "Still breathing? Good.", 1.93f32)
+        .None => return
+    }
+    k.next = .None
+    k.words.set(mut w, line)
+    k.words.show(mut w, true)
+    w.set_shown(k.slate, true)
+    k.written_until = now + length + 0.55
+    k.ready = k.written_until + 0.20
+    if !on { return }
+    k.speaking_until = now + length
+    k.clip = id
+    w.sound_near(id, 1.0, 1.0)
+}
+
+/// Seconds here are the player's, even in the slow moment before dawn.
+fn hear_keeper(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, still: bool) {
+    if still || g.stage != .Playing || g.night.phase == .Lost {
+        hush_keeper(mut g, mut w)
+        return
+    }
+    if g.keeper.clip != 0 && (g.time >= g.keeper.speaking_until || !g.set.voice) {
+        hush_keeper(mut g, mut w, true)
+    }
+    let cue = g.keeper.next
+    if cue != .None {
+        if (cue == .Reload && !needs_load(g)) || (cue == .Life && g.night.lives != 1) {
+            g.keeper.next = .None
+        } else if g.time >= g.keeper.when {
+            g.keeper.speak(mut w, g.time, g.set.voice)
+            g.arms.volume = g.keeper.effects(g.set.sounds)
+        }
+    }
+    if g.keeper.written_until <= 0.0 { return }
+    if g.time >= g.keeper.written_until {
+        g.keeper.hide(mut w)
+        return
+    }
+    // Take the space below the tally, or above it on a wide touch screen
+    // where a finger needs the bottom of the page to reload.
+    let (wide, tall) = f.half_view()
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let d = if flat { 0.34f32 } else { 1.65 }
+    let down: f32 = if !flat { 0.32 } else if f.device != bxr.abi.DEVICE_PHONE { tall * 0.84 }
+        else if wide < 1.4 * tall { tall * 0.71 } else { tall * 0.38 }
+    let at = f.head.point(v3(0.0, -down, -1.0).scale(d))
+    let width = g.keeper.words.block.width + 0.07
+    let zoom = d * smaller(1.82 * wide / width, if flat { 1.12 * tall } else { 0.82 })
+    w.set_pos(g.keeper.slate, at)
+    w.set_rot(g.keeper.slate, f.head.rot)
+    w.set_scale(g.keeper.slate, v3(width * zoom, 0.094 * zoom, 1.0))
+    g.keeper.words.place_at(mut w, bxr.input.Pose { pos: at, rot: f.head.rot }, zoom)
+}

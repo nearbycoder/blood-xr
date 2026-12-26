@@ -104,6 +104,7 @@ pub struct Game {
     shown_score: f32
     bar: [bxr.Entity; 2]
     sounds: Sounds
+    keeper: Keeper
     music: Music = Music {}
     heart: f32
     rng: bxr.anim.Rng
@@ -157,6 +158,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     title.let_through(mut w)
     title.show(mut w, false)
     let line = Lettering.new(mut w, ui, bxr.ui.TextStyle { size: 0.05, color: AMBER, ..style }, 40)
+    let keeper = Keeper.new(mut w, ui, style)
     score.show(mut w, false)
     times.show(mut w, false)
     big.show(mut w, false)
@@ -178,7 +180,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         tracker: bxr.input.Tracker.new(), loco, arms, horde, place, menu, mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
         hurt: bxr.interact.Shade.new(mut w), sore: 0.0, mercy: 0.0, used: [9999; 8], next_used: 0, idle: 0.2, phase: .Break, chose: [false; 2], ringer: .None, ring_t: 0.0
         part: 0, whole: 1.0, peal: 0.0, bones, hits: bxr.play.Impact.new(16.0, 5.0), dread: [0.0; 2], steps: 0.0, orders: 0, buried: 0, fresh: 0, unsaved: false, handy: false, told_load: 0, silver: [false; 2], was_blazing: false
-        rounds, score, times, bonus, big, title, line, said: 0.0, told: (NOTHING, 0), swell: 0.0, shown_score: 0.0, bar, sounds, heart: 0.0, rng: bxr.anim.Rng.new(11)
+        rounds, score, times, bonus, big, title, line, said: 0.0, told: (NOTHING, 0), swell: 0.0, shown_score: 0.0, bar, sounds, keeper, heart: 0.0, rng: bxr.anim.Rng.new(11)
     }
 }
 
@@ -187,7 +189,7 @@ pub fn setup(mut w: bxr.World) -> Game {
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if w.must_save() {
         save_run(mut g, mut w)
-        if f.dt == 0.0 { return }
+        if f.dt == 0.0 { hush_keeper(mut g, mut w); return }
     }
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
@@ -270,7 +272,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let at = home_at(g, gun_place(i))
         g.arms.fx.sparks(at, math.Vec3.Z, 14, 2.4, v3(1.0, 0.62, 0.22))
         g.arms.fx.chips(at.add(v3(0.0, 0.3, 0.2)), v3(0.0, 0.4, 1.0), 8, 2.2, 0.030, v3(0.16, 0.08, 0.04))
-        if g.set.sounds { w.sound(g.sounds.lid, at, 1.1, 0.55 * g.arms.rng.range(0.93, 1.07)) }
+        if g.set.sounds { w.sound(g.sounds.lid, at, 1.1 * g.arms.volume, 0.55 * g.arms.rng.range(0.93, 1.07)) }
         w.sound(bxr.abi.SND_CHIME, at, 0.30 * g.arms.volume, 0.75)
     }
     g.arms.points.shown = !g.menu.up()
@@ -278,7 +280,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     show_rounds(mut g, mut w, f.head.pos)
     draw_words(mut g, mut w, f, dt)
     feel(mut g, mut w, f, dt)
-    g.music.step(mut w, f, g.stage, g.night, g.set.music, g.pause.still())
+    hear_keeper(mut g, mut w, f, still)
+    g.music.step(mut w, f, g.stage, g.night, g.set.music, g.pause.still(), g.keeper.clip != 0)
     if !still { move_player(mut g, mut w, f) }
 }
 
@@ -358,6 +361,8 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.set.dots = w.saved_number("dots", 1) == 1
     g.set.sounds = w.saved_number("sounds", 1) == 1
     g.set.music = w.saved_number("music", 1) == 1
+    // Older visits had one Sounds switch for everything but the music.
+    g.set.voice = w.saved_number("voice", if g.set.sounds { 1 } else { 0 }) == 1
     apply_settings(mut g)
     g.menu.show_bests(mut w, g.best)
     g.menu.show_orders(mut w, g.orders, 0, g.buried)
@@ -380,7 +385,7 @@ priv fn apply_settings(mut g: Game) {
     g.arms.fx.calm = s.calm
     g.arms.auto_load = s.auto_load
     g.arms.dot = s.dots
-    g.arms.volume = if s.sounds { 1.0 } else { 0.0 }
+    g.arms.volume = g.keeper.effects(s.sounds)
     g.menu.show_settings(s)
 }
 
@@ -393,6 +398,8 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
     w.save("dots", if s.dots { "1" } else { "0" })
     w.save("sounds", if s.sounds { "1" } else { "0" })
     w.save("music", if s.music { "1" } else { "0" })
+    w.save("voice", if s.voice { "1" } else { "0" })
+    if !s.voice { hush_keeper(mut g, mut w, true) }
     apply_settings(mut g)
 }
 
@@ -419,6 +426,7 @@ priv fn save_run(mut g: Game, mut w: bxr.World) {
 
 fn to_menu(mut g: Game, mut w: bxr.World) {
     save_run(mut g, mut w)
+    hush_keeper(mut g, mut w)
     g.stage = .Menu
     g.pause.clear()
     g.idle = 0.0
@@ -460,6 +468,9 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, endless: bool) {
 
 /// Clears the yard for the night that `g.night` holds.
 fn start(mut g: Game, mut w: bxr.World) {
+    hush_keeper(mut g, mut w)
+    g.keeper.reminded = false
+    g.keeper.warned = false
     g.stage = .Playing
     g.music = Music {}
     g.sounds.next_grave = 0.0
@@ -511,6 +522,7 @@ pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     if g.stage != .Playing || g.night.over() { return }
     if on {
         g.pause.stop()
+        hush_keeper(mut g, mut w)
         g.hits.pulses = bxr.play.Pulses.new()
         save_run(mut g, mut w)
         g.big.show(mut w, false)
@@ -532,6 +544,7 @@ priv fn count_down(mut g: Game, mut w: bxr.World, n: u32) {
 
 fn finish(mut g: Game, mut w: bxr.World) {
     save_run(mut g, mut w)
+    hush_keeper(mut g, mut w)
     let better = g.record
     g.stage = .Over
     g.pause.clear()
@@ -564,6 +577,7 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .Dots => { g.set.dots = !g.set.dots; keep_settings(mut g, mut w) }
         .Sounds => { g.set.sounds = !g.set.sounds; keep_settings(mut g, mut w) }
         .Music => { g.set.music = !g.set.music; keep_settings(mut g, mut w) }
+        .Voice => { g.set.voice = !g.set.voice; keep_settings(mut g, mut w) }
         .Resume | .KeepPlaying => { set_paused(mut g, mut w, false) }
         .AskEnd => { g.menu.open(mut w, .Confirm) }
         .End => { finish(mut g, mut w) }
@@ -608,6 +622,7 @@ priv fn run(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32, now: f32
             }
             .Dawn => {
                 let (points, _) = g.night.reward()
+                g.keeper.offer(.Dawn, g.time + 1.0)
                 rest_all(mut g, mut w)
                 say(mut g, mut w, "Dawn", "The hill is yours", 5.0)
                 g.arms.points.count(mut w, home_at(g, v3(0.0, 1.5, -4.0)), "Alive ", points, 2.6, AMBER)
@@ -829,10 +844,19 @@ priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let dry = h.rounds == 0
         let just = dry && !g.empty[i]
         g.empty[i] = dry
+        if just && !g.set.auto_load { g.keeper.offer(.Reload, g.time + 0.32, i) }
         if !just || f.device == bxr.abi.DEVICE_PHONE || ((g.handy || g.told_load >= 4) && g.set.auto_load) { continue }
         g.told_load += 1
-        let at = g.arms.grips[i].at.add(f.head.forward().scale(0.55)).add(v3(0.0, 0.10, 0.0))
-        g.arms.points.leap(mut w, at, if f.mode == bxr.abi.MODE_FLAT { "R loads silver" } else { "Flick up for silver" }, 1.0, 0xbfe0ff)
+        if f.mode == bxr.abi.MODE_FLAT {
+            // R loads both guns. Keep a single hint even if they empty together.
+            let (_, tall) = f.half_view()
+            let at = f.head.point(v3(0.0, -0.42 * tall, -1.0).scale(0.38))
+            g.arms.points.pops.say(mut w, at, "R loads silver", bxr.ui.Pop { same: 2, degrees: 1.9, color: 0xbfe0ff })
+            continue
+        }
+        // The words leap up from here. Keep them below the white band of mist.
+        let at = g.arms.grips[i].at.add(f.head.forward().scale(0.55)).sub(v3(0.0, 0.05, 0.0))
+        g.arms.points.leap(mut w, at, "Flick up for silver", 1.0, 0xbfe0ff)
     }
 }
 
@@ -913,10 +937,11 @@ priv fn cheer(mut g: Game, mut w: bxr.World, chain: u32) {
 /// A blow puts out a candle. Its last flare throws back whoever stands near.
 priv fn blow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let over = g.night.blow()
+    if g.night.lives == 1 { g.keeper.offer(.Life, g.time + 0.42) }
     g.mercy = 2.2
     g.sore = 1.0
     let at = home_at(g, wick(std.num.min(g.night.lives, 4).to_u64()))
-    if g.set.sounds { w.sound(g.sounds.wick, at, 1.0, if over { 0.8 } else { 1.0 }, 3.0) }
+    if g.set.sounds { w.sound(g.sounds.wick, at, g.arms.volume, if over { 0.8 } else { 1.0 }, 3.0) }
     w.sound(bxr.abi.SND_IMPACT, f.head.pos.add(v3(0.0, -0.3, 0.0)), 0.9 * g.arms.volume, 0.55)
     for i in 0..2u32 { w.haptic(i, 1.0, 220.0) }
     g.arms.fx.light(at, v3(12.0, 5.0, 1.6).scale(if g.set.calm { 0.3 } else { 1.0 }), 12.0)
@@ -1085,7 +1110,7 @@ priv fn coffins(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             } else { g.line.show(mut w, false) }
         }
         g.arms.points.leap(mut w, at.add(v3(0.0, if hand == 0 { 0.34 } else { 0.12 }, 0.0)), name, 1.1, AMBER)
-        if g.set.sounds { w.sound(g.sounds.take, g.arms.grips[hand].at, 1.0, 0.8 * g.arms.rng.range(0.93, 1.07)) }
+        if g.set.sounds { w.sound(g.sounds.take, g.arms.grips[hand].at, g.arms.volume, 0.8 * g.arms.rng.range(0.93, 1.07)) }
         w.sound(bxr.abi.SND_CHIME, at, 0.4 * g.arms.volume, 1.0)
         if g.mode != bxr.abi.MODE_FLAT { w.haptic(hand.to_u32(), 0.9, 90.0) }
         if g.arms.held[0].gun == gun && g.arms.held[1].gun == gun { g.place.want(i, false) }
