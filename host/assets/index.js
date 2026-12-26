@@ -162,6 +162,9 @@ export function createLoader({
     } catch {
       broken = true;
     }
+    // On a build swap the ids can be reused. Clear the previous sound before
+    // fetching, even for another id waiting on the same file or a failed fetch.
+    if (kind === LOAD_SOUND) audio?.forgetSound?.(id);
     const key = `${kind} ${url}`;
     const known = active.get(key);
     if (known) {

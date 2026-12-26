@@ -6,6 +6,45 @@ import { buildPortal } from './portal.mjs';
 
 buildPortal();
 
+test('an in-place build swap cannot play the previous clip if its replacement fails', async (t) => {
+  const { page, close } = await open('/assets/icon.svg');
+  t.after(close);
+  const result = await page.evaluate(async () => {
+    const { createAudio } = await import('/host/audio/audio.js');
+    const { createLoader } = await import('/host/assets/index.js');
+    const { LOAD_SOUND } = await import('/host/abi.js');
+    const audio = createAudio();
+    await audio.resume();
+    const ctx = audio.context;
+    const buffer = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    ctx.decodeAudioData = async () => buffer;
+    await audio.load(68, new ArrayBuffer(1));
+    await audio.load(69, new ArrayBuffer(1));
+    const before = audio.play(68);
+    let finish;
+    ctx.decodeAudioData = () => new Promise((resolve) => { finish = () => resolve(buffer); });
+    const pending = audio.load(70, new ArrayBuffer(1));
+    let done;
+    const ready = new Promise((resolve) => { done = resolve; });
+    const loader = createLoader({
+      audio, renderer: {}, experience: { loaded() {} },
+      onProgress: (p) => { if (p.done === p.total) done(p.failed); },
+    });
+    // The same missing file under two ids. A failed fetch never reaches the decoder.
+    loader.handle('missing-voice.ogg', LOAD_SOUND, 68);
+    loader.handle('missing-voice.ogg', LOAD_SOUND, 70);
+    const during = audio.play(68);
+    finish();
+    await pending;
+    const failures = await ready;
+    const report = { before, during, failures, lost: audio.play(68), late: audio.play(70), kept: audio.play(69) };
+    loader.dispose();
+    audio.dispose();
+    return report;
+  });
+  assert.deepEqual(result, { before: true, during: false, failures: 1, lost: false, late: false, kept: true });
+});
+
 test('headset travel fades old voices and forgets their files, including late decodes', async (t) => {
   const { page, errors, close } = await open('/fixtures/portal/', { headset: true });
   t.after(close);

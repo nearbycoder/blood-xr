@@ -66,9 +66,17 @@ class AudioEngine {
     return this.#mixer.play(id, buffer, Math.min(gain, 4), Math.min(Math.max(pitch, 0.1), 8), x, y, z, carry > 0 && carry < Infinity ? carry : 1);
   }
 
+  /** A changed file no longer owns this id, even if it is still decoding. */
+  forgetSound(id) {
+    if (!this.#loads.delete(id)) return;
+    this.#sounds.delete(id);
+    this.stopSound(id);
+  }
+
   /** Keeps a sound file, given as its bytes or a URL, under an id from `SND_USER` up. Works before `resume`. */
   async load(id, source) {
     // A previous world can still be decoding a sound with this same id.
+    this.forgetSound(id);
     const turn = Symbol();
     this.#loads.set(id, turn);
     let bytes = source;
