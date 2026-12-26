@@ -10,6 +10,7 @@ pub struct Racer {
     /// Metres since the start, less than nothing until the line is crossed.
     pub gone: f32
     along: f32 = -1.0
+    lost: bool = false
     station: u32 = 0xffff_ffff
     /// Seconds it took, or nothing while it is on its way.
     pub done: f32 = 0.0
@@ -24,6 +25,7 @@ pub struct Contest {
     pub clock: f32 = 0.0
     /// It starts without waiting for anyone.
     watch: bool = false
+    last_lap: bool = false
     lamps: Vec<bxr.Entity>
     big: bxr.ui.Text
     small: bxr.ui.Text
@@ -130,6 +132,7 @@ fn Contest.stop(mut c: Contest, mut w: bxr.World) {
     c.how = ""
     c.racers.clear()
     c.watch = false
+    c.last_lap = false
     c.stays = 0.0
     c.dim(mut w)
 }
@@ -139,6 +142,7 @@ priv fn drives(t: bxr.craft.Thing) -> bool { t.plan.drive == .Car || t.plan.driv
 /// Puts everyone who races on the grid, rivals in front, and holds them there. False if nobody drives by themselves.
 fn Game.line_up(mut g: Game, mut w: bxr.World, watch: bool = false) -> bool {
     g.contest.stop(mut w)
+    g.result_in = 0.0
     if !g.track.shown { return false }
     for i in 0..g.yard.things.len() {
         if g.yard.things[i].plan.pilot != .Race || g.ride.thing == .Some(g.yard.things[i].id) { continue }
@@ -205,6 +209,7 @@ fn Game.run_race(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
                 g.contest.say(mut w, "Go!", g.contest.how.clone(), if g.contest.how == "" { 1.1 } else { 2.0 })
                 g.contest.how = ""
                 g.beep(mut w, 1.5)
+                if mine.is_some() { g.official.say(mut w, g.official.go, 0.65) }
             }
         }
         .Race | .Over => {
@@ -212,20 +217,26 @@ fn Game.run_race(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
             if g.contest.clock < 2.5 { g.contest.shine(mut w, g.track.road, 5, LAMP_GREEN) } else { g.contest.dim(mut w) }
             for n in 0..g.contest.racers.len() {
                 let r = g.contest.racers[n]
+                if g.trial.on() && r.id == g.trial.mount && mine != .Some(n) { continue }
                 let .Some(i) = g.yard.find(r.id) else { continue }
                 let found = g.track.road.find(g.yard.things[i].pos, r.station)
                 if found is .None { found = g.track.road.find(g.yard.things[i].pos) }
-                let .Some(s) = found else { r.station = 0xffff_ffff; g.contest.racers[n] = r; continue }
+                let .Some(s) = found else { r.station = 0xffff_ffff; r.lost = true; g.contest.racers[n] = r; continue }
                 r.station = s.station
-                // The way since the last frame, the short way round. A leap over the grass doesn't count for more than it is.
-                let step = s.along - (if r.along < 0.0 { std.f32.rem_euclid(r.gone, road) } else { r.along })
-                if step > road * 0.5 { step -= road } else if step < -road * 0.5 { step += road }
+                // Keep the last valid place for a driver who cuts across the course.
+                let step = road_step(if r.along < 0.0 { std.f32.rem_euclid(r.gone, road) } else { r.along }, s.along, road)
+                r.lost = g.trial.on() && g.trial.mount == r.id && step.abs() > REJOIN
+                if r.lost { g.contest.racers[n] = r; continue }
                 r.along = s.along
                 r.gone += step
                 if r.done <= 0.0 && r.gone >= road * g.contest.laps.to_f32() {
                     r.done = g.contest.clock
                     g.contest.racers[n] = r
                     if mine == .Some(n) { g.home_again(mut w, n) }
+                } else if mine == .Some(n) && r.done <= 0.0 && !g.contest.last_lap && g.contest.laps > 1 && r.gone >= road * (g.contest.laps - 1).to_f32() {
+                    g.contest.last_lap = true
+                    g.contest.say(mut w, "", "Final lap!", 1.6)
+                    g.official.say(mut w, g.official.lap, 1.05)
                 }
                 g.contest.racers[n] = r
             }
@@ -243,8 +254,8 @@ fn Game.run_race(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
 }
 
 priv fn Game.beep(mut g: Game, mut w: bxr.World, pitch: f32) {
-    if g.ride.riding() { w.sound_near(bxr.abi.SND_CHIME, 0.5, pitch) }
-    else { w.sound(bxr.abi.SND_CHIME, g.track.road.stations[0].pos.add(math.Vec3.Y.scale(5.0)), 1.0, pitch, 6.0) }
+    if g.ride.riding() { nearby(mut w, bxr.abi.SND_CHIME, 0.5, pitch) }
+    else { effect(mut w, bxr.abi.SND_CHIME, g.track.road.stations[0].pos.add(math.Vec3.Y.scale(5.0)), 1.0, pitch, 6.0) }
 }
 
 /// They crossed the line for the last time.
@@ -252,15 +263,19 @@ priv fn Game.home_again(mut g: Game, mut w: bxr.World, n: u64) {
     let place = g.contest.place(n)
     g.contest.stage = .Over
     let medal: u32 = 0
+    g.trial.medal = 0
+    g.trial.record = false
     // A race against one or two is no race.
     if g.contest.racers.len() > 3 { medal = g.trial.award(mut w, RACE, place.to_f32()) }
     g.result_in = 3.4
     g.trial.score_of_race = place.to_f32()
+    if g.trial.on() { g.trial.phase = .Done; g.trial.recover = false; g.trial.score = place.to_f32() }
     let words = if place == 1 { "You won!" } else { "${nth(place)} of ${g.contest.racers.len()}" }
-    g.contest.say(mut w, words, "${g.contest.laps} laps in ${lap_time(g.contest.racers[n].done)}", 9.0)
-    w.sound_near(if place == 1 { bxr.abi.SND_CHIME } else { bxr.abi.SND_WHOOSH }, 0.8, if place == 1 { 1.0 } else { 0.8 })
+    let prize = if medal > 0 { "${MEDALS[medal.to_u64()]}!   " } else { "" }
+    g.contest.say(mut w, words, "$prize${g.contest.laps} laps in ${lap_time(g.contest.racers[n].done)}", 9.0)
     if medal > 0 { g.cheer(mut w, medal) }
-    if place == 1 { w.sound_near(bxr.abi.SND_CHIME, 0.7, 1.5); g.dust.blast(g.track.road.stations[0].pos.add(math.Vec3.Y.scale(9.0)), 5.0) }
+    else { g.official.result(mut w, 0) }
+    if place == 1 { g.dust.blast(g.track.road.stations[0].pos.add(math.Vec3.Y.scale(9.0)), 5.0) }
 }
 
 /// Holds the words before them, over the road, as steady as the seat.
@@ -273,7 +288,13 @@ priv fn Game.show_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !on { w.set_shown(g.contest.plate, false); return }
     let turned = math.Quat.from_rotation_y(g.ride.turned)
     // Seen from behind, what they drive is in the middle.
-    let at = g.ride.home.add(turned.mul_vec3(math.Vec3.new(if g.ride.look == .Behind { 1.0 } else { 0.0 }, 0.62, -2.6)))
+    let place = math.Vec3.new(0.0, 0.62, -2.6)
+    if g.ride.look == .Behind {
+        if !narrow_page(f) { place.x = 1.0 }
+        // A jumping car rises through the middle of a phone. Count opposite the speed.
+        else if g.contest.shown == "#" { place.x = 2.6 / f.views[0].proj.x_axis.x - 0.36; place.y = 1.18 }
+    }
+    let at = g.ride.home.add(turned.mul_vec3(place))
     g.contest.big.place(mut w, f.rig.to_world(bxr.input.Pose { pos: at, rot: turned }))
     // Words alone hang where the large ones would, over the horizon.
     let low: f32 = if g.contest.shown == "" { 0.0 } else { 0.18 + std.f32.max(g.contest.big.block.height - 0.16, 0.0) }

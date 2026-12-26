@@ -4,6 +4,8 @@ namespace playground
 pub struct Hands {
     /// The hand is pointing at a panel or touching it, so it shouldn't also grab what is behind.
     pub busy: [bool; 2] = [false; 2]
+    /// A press that started on a panel belongs to it until the hand opens, even off its edge.
+    pressed: [bool; 2] = [false; 2]
     /// What people see. Nobody can see their own hands in VR unless a world draws them, so keep this when a
     /// hand gets something to hold: `own.tool[1] = true` closes the right one around it.
     pub own: bxr.interact.Hands
@@ -18,6 +20,20 @@ pub fn Hands.new(mut w: bxr.World, look: bxr.interact.Look, skin: bxr.MaterialId
 /// Draws the hands in VR. In AR the real ones are in view, and a flat page has none.
 pub fn Hands.draw(mut h: Hands, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame) { h.own.draw(mut w, t, f) }
 
+fn Hands.claim(mut h: Hands, a: [bxr.interact.Actor; 2]) {
+    for i in 0..2u64 {
+        h.pressed[i] = (h.pressed[i] || h.busy[i]) && (a[i].select.held || a[i].grab.held)
+        h.busy[i] = h.busy[i] || h.pressed[i]
+    }
+}
+
+/// Panel.feedback pairs each click with a pulse. Keep the pulse when effects are off.
+priv fn feedback(p: bxr.ui.Panel, mut w: bxr.World, e: bxr.ui.Event, hand: u32) {
+    if effects(w) { p.feedback(mut w, e, hand); return }
+    let pulse: f32 = match e { .Hover(_) => 0.1, .Press(_) => 0.25, .Slide { .. } => 0.0, _ => 0.5 }
+    if pulse > 0.0 && hand < 2 { w.haptic(hand, pulse, 12.0) }
+}
+
 /// Lets both hands move a panel by its bar, point at it and poke it. Returns what they did to the panel, if
 /// anything. Call it before the grabber, and mute the grabber with `busy`. A hand on the bar is the bar's
 /// alone, and so is its stick, which sends the panel away.
@@ -25,28 +41,35 @@ pub fn Hands.use_panel(
     mut h: Hands, mut w: bxr.World, mut o: bxr.ui.Holder, mut p: bxr.ui.Panel, mut t: bxr.input.Tracker, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame, free: [bool; 2],
 ) -> Option<bxr.ui.Event> {
     let eye = f.head.pos
+    // A page's hand takes time to aim at a nearby panel. Its cursor is there already.
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let aim = t.hands[1].aim
+    if flat { t.hands[1].aim = f.sight() }
     let _ = o.step(mut w, f, t, free, h.busy[0] || h.busy[1])
+    t.hands[1].aim = aim
     o.stand(mut p)
     let out: Option<bxr.ui.Event> = .None
     for i in 0..2u64 {
         let a = actors[i]
         h.busy[i] = false
-        if !a.active { h.beams[i].hide(mut w); continue }
-        let from = a.aim.pos
-        let dir = a.aim.forward()
+        if !a.active || (flat && i == 0) { h.beams[i].hide(mut w); continue }
+        let ray = if flat { f.sight() } else { a.aim }
+        let from = ray.pos
+        let dir = ray.forward()
         if o.caught(i) {
             h.busy[i] = true
             t.hands[i].stick = math.Vec2.ZERO
-            if o.near(i) { h.beams[i].hide(mut w); continue }
+            if flat || o.near(i) { h.beams[i].hide(mut w); continue }
             let to = o.at(i)
             if i == 1 { w.point_at(to.distance(from)) }
             h.beams[i].show(mut w, eye, from.lerp(to, 0.05), to, dir.neg(), 0xffff_ffff, a.select.held)
             continue
         }
-        if p.pointer_from(i, from, dir, a.select.held) is .Some(e) { p.feedback(mut w, e, a.hand); out = .Some(e) }
-        if p.poke_from(i, a.tip) is .Some(e) { p.feedback(mut w, e, a.hand); out = .Some(e) }
+        if p.pointer_from(i, from, dir, a.select.held) is .Some(e) { feedback(p, mut w, e, a.hand); out = .Some(e) }
+        if !flat { if p.poke_from(i, a.tip) is .Some(e) { feedback(p, mut w, e, a.hand); out = .Some(e); h.busy[i] = true } }
         if p.hit(from, dir) is .Some(away) {
             h.busy[i] = true
+            if flat { h.beams[i].hide(mut w); continue }
             if i == 1 { w.point_at(away) }
             let to = from.add(dir.scale(away))
             h.beams[i].show(mut w, eye, from.lerp(to, 0.05), to, dir.neg(), 0xffff_ffff, a.select.held)

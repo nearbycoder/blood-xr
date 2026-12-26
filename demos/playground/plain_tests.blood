@@ -1,0 +1,185 @@
+/// The same plain, before and after a drive or a chain reaction.
+namespace playground
+
+test "switching rides and views leaves a saved chain ready for another visit" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"at\":[-6,1]}")
+    let _ = s.ask("build", "{\"from\":\"helicopter\",\"at\":[9,3]}")
+    let _ = s.ask("build", "{\"from\":\"powder barrel\",\"at\":[0,-16],\"count\":8}")
+    s.run(2.0)
+    let kept = s.w.saved(SHELF) ?? ""
+    assert std.text.contains(kept, "powder barrel")
+    s.g.light_fuse(2, 0.0)
+    let _ = s.ask("world", "{\"ride\":\"kart\",\"view\":\"behind\"}")
+    s.run(0.5)
+    assert s.g.ride.thing == .Some(s.g.yard.things[0].id)
+    let _ = s.ask("world", "{\"ride\":\"helicopter\"}")
+    s.run(2.0)
+    assert s.g.yard.things.len() == 2
+    assert !s.g.yard.things[0].ridden && s.g.yard.things[1].ridden
+    assert s.w.saved(SHELF) == .Some(kept.clone())
+    let _ = s.ask("world", "{\"remove\":\"kart\"}")
+    s.run(2.0)
+    assert s.w.saved(SHELF) != .Some(kept)
+}
+
+test "once a switch starts the old driver no longer gets the throttle" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"ride\":true,\"at\":[0,-4]}")
+    let _ = s.ask("build", "{\"from\":\"helicopter\",\"at\":[20,-4]}")
+    s.run(1.8)
+    let _ = s.ask("world", "{\"ride\":\"helicopter\"}")
+    s.f.desktop.move_z = -1.0
+    s.run(0.06)
+    assert s.g.ride.wants_dark()
+    assert s.g.yard.things[0].controls.left.y == 0.0
+    s.run(0.5)
+    assert s.g.yard.things[1].ridden && s.g.yard.things[1].controls.right.y > 0.5
+}
+
+test "an ordered blast has the same flash and fuse as a shell" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"powder barrel\",\"at\":[0,-12]}")
+    s.run(1.7)
+    let _ = s.ask("world", "{\"boom\":[0,0.4,-5]}")
+    s.tick()
+    assert s.g.fuses.len() == 1
+    assert s.g.dust.next != 0
+    s.run(0.5)
+    assert s.g.yard.things.is_empty()
+}
+
+test "six barrels together give each hand one pulse and one boom reaches the ears" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"powder barrel\",\"count\":6,\"at\":[0,-9]}")
+    s.run(1.8)
+    for i in 0..6u64 { s.g.light_fuse(i, 0.0) }
+    s.tick()
+    let felt = [0u32, 0]
+    let heard: u32 = 0
+    for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if s.events[at] == bxr.abi.EVENT_HAPTIC { felt[s.events[at + 1].to_u64()] += 1 }
+        if s.events[at] == bxr.abi.EVENT_SOUND && s.events[at + 1] == s.g.noise.boom { heard += 1 }
+    }
+    assert s.g.yard.things.is_empty()
+    dbg("felt ${felt[0]}, ${felt[1]}, heard $heard")
+    assert felt[0] == 1 && felt[1] == 1 && heard == 1
+}
+
+test "a large order keeps space for the barrels still growing" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    for z in [15u32, 31, 47] {
+        let said = s.ask("build", "{\"from\":\"powder barrel\",\"at\":[0,-$z],\"count\":40}")
+        if z == 47 { assert std.text.contains(said, "left out") }
+    }
+    s.run(1.5)
+    let (_, shapes) = s.g.yard.load()
+    assert s.g.yard.things.len() >= 80 && shapes <= bxr.craft.MOST_SHAPES
+    let steps = s.g.undo.steps.len()
+    let said = s.ask("change", "{\"thing\":\"powder barrel\",\"parts\":[{\"box\":[0.1,0.1,0.1],\"copies\":[16,0.2,0,0]}]}")
+    let (_, after) = s.g.yard.load()
+    dbg("$shapes to $after shapes, $said")
+    assert after == shapes && s.g.undo.steps.len() == steps
+    assert std.text.contains(said, "full")
+    let painted = s.ask("change", "{\"thing\":\"powder barrel\",\"look\":\"blue paint\"}")
+    assert std.text.starts_with(painted, "Changed")
+}
+
+test "an older barrel keeps its original profile but has no extra colliders on its flat ends" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    let old = r#"{"name":"powder barrel","parts":[{"name":"stave","turned":[[0,0],[0.24,0],[0.275,0.2],[0.29,0.42],[0.275,0.64],[0.24,0.84],[0,0.84]]}]}"#
+    s.w.restore(SHELF, "{\"things\":[{\"at\":[0,0,-5],\"b\":$old}]}")
+    s.run(0.2)
+    let (_, before) = s.g.yard.load()
+    s.run(1.0)
+    let (_, after) = s.g.yard.load()
+    assert after - before == 9
+    assert s.g.yard.things.len() == 1
+    assert s.ask("things", "{\"thing\":\"powder barrel\"}") == parse_order(old).encode()
+}
+
+test "a flash near the eyes fades while the same burst at a distance stays bright" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    let eye = s.f.head.pos
+    let near = s.g.dust.next
+    s.g.dust.blast(eye, 5.0)
+    let far = s.g.dust.next
+    s.g.dust.blast(eye.add(math.Vec3.NEG_Z.scale(12.0)), 5.0)
+    s.tick()
+    assert s.w.color(s.g.dust.hot[near]) >> 24 < 10
+    assert s.w.color(s.g.dust.hot[far]) >> 24 > 90
+}
+
+test "choosing the current seat again cancels a pending change of vehicle" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"ride\":true,\"at\":[0,-4]}")
+    let _ = s.ask("build", "{\"from\":\"helicopter\",\"at\":[20,-4]}")
+    s.run(1.8)
+    let _ = s.ask("world", "{\"ride\":\"helicopter\"}")
+    s.run(0.06)
+    let _ = s.ask("world", "{\"ride\":\"kart\"}")
+    s.run(0.6)
+    assert s.g.yard.things[0].ridden && !s.g.yard.things[1].ridden
+    assert !s.g.dims()
+}
+
+test "a rolling kart can throw dust for a second without allocating" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"at\":[0,-8],\"turn\":0}")
+    s.run(2.5)
+    s.g.yard.push(0, math.Vec3.NEG_Z.scale(22.0))
+    s.run(0.8)
+    let dust = s.g.dust.next
+    let before = std.perf.heap_allocs()
+    s.run(1.0)
+    let used = std.perf.heap_allocs() - before
+    dbg("dust $dust to ${s.g.dust.next}, heap $used, speed ${s.g.yard.things[0].speed}")
+    assert s.g.dust.next != dust
+    assert used == 0
+}
+
+test "jump signs stand beside the right medal lines and leave with the course" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(1.6)
+    assert s.g.trial.marks.len() == 3
+    for k in 0..3u64 {
+        let m = s.g.trial.marks[k]
+        let at = s.w.pos(m.board)
+        assert s.w.shown(m.board) && s.w.shown(m.stripe) && s.w.shown(m.line)
+        assert m.words.block.lines == 2 && m.words.letters(s.w) > 6
+        assert m.words.block.width < 8.2 && m.words.block.height < 4.3
+        assert at.x.abs() > 10.0 && at.z == s.w.pos(m.line).z && at.z == LIP_Z - GOALS[JUMP][k]
+    }
+    s.g.end_trial(mut s.w)
+    for m in s.g.trial.marks {
+        assert !s.w.shown(m.board) && !s.w.shown(m.line) && !s.w.shown(m.stripe)
+        assert m.words.letters(s.w) == 0
+    }
+}
+
+test "in portrait chase view the jump counter clears the airborne car" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.views[0].proj.x_axis.x = 2.5
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(1.8)
+    s.g.ride.look = .Behind
+    s.run(0.2)
+    s.g.contest.count(mut s.w, 24)
+    s.run(0.05)
+    assert s.w.shown(s.g.contest.plate)
+    let at = s.w.rig.to_room(bxr.input.Pose { pos: s.w.pos(s.g.contest.plate), rot: math.Quat.IDENTITY }).pos.sub(s.g.ride.home)
+    let edge = -at.z / s.f.views[0].proj.x_axis.x
+    assert at.x > edge * 0.5 && at.x < edge - 0.20 && at.y > 0.85
+}

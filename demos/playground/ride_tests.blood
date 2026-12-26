@@ -1,0 +1,151 @@
+/// Reaching for a seat, the wheel and the menu with the same hands.
+namespace playground
+
+test "driving with a single fist starts in neutral, even after changing hands and losing tracking" {
+    let s = start(bxr.abi.MODE_VR)
+    let t = bxr.input.Tracker.new()
+    let r = Ride {}
+    for h in 0..2u64 {
+        let hand = bxr.input.HandState {}
+        hand.live = true
+        hand.tracked = true
+        hand.source = .Hand
+        hand.shape.grasp = 1.0
+        hand.shape.curl[1] = 1.0
+        hand.grip.pos = math.Vec3.new(if h == 0 { -0.2 } else { 0.2 }, 1.0, -0.35)
+        t.hands[h] = hand
+        let still = r.read(t, s.f, .Car)
+        assert still.triggers == math.Vec2.ZERO && still.left == math.Vec2.ZERO
+        t.hands[h].grip.pos.z -= 0.14
+        assert r.read(t, s.f, .Car).left.y > 0.95
+        t.hands[h].tracked = false
+        assert r.read(t, s.f, .Car).left == math.Vec2.ZERO
+        t.hands[h].grip.pos.z += 0.23
+        t.hands[h].tracked = true
+        assert r.read(t, s.f, .Car).left == math.Vec2.ZERO
+        t.hands[h] = bxr.input.HandState {}
+    }
+}
+
+test "a short press on a kart is not a request to sit if the controller disappears" {
+    let s = first_visit(bxr.abi.MODE_VR)
+    let from = math.Vec3.new(0.18, 1.2, -0.25)
+    let to = math.Vec3.new(1.9, 0.25, -3.3)
+    s.point(from, to, false)
+    s.run(1.5)
+    s.point(from, to, true)
+    s.run(0.08)
+    assert s.g.carries[1] is .Some(_)
+    s.f.hands[1].kind = bxr.abi.HAND_NONE
+    s.f.hands[1].tracked = 0
+    s.run(0.6)
+    assert !s.g.ride.busy() && s.g.carries[1] is .None
+    s.point(from, to, false)
+    s.run(0.2)
+    s.point(from, to, true)
+    s.run(0.08)
+    s.point(from, to, false)
+    s.run(0.6)
+    assert s.g.ride.riding()
+}
+
+test "the wheel cannot stay held in midair when its driver climbs in" {
+    let s = first_visit(bxr.abi.MODE_VR)
+    let from = math.Vec3.new(0.18, 1.2, -0.25)
+    let to = math.Vec3.new(1.9, 0.25, -3.3)
+    s.point(from, to, false)
+    s.run(1.5)
+    s.point(from, to, true)
+    s.run(0.55)
+    let .Some(c) = s.g.carries[1] else { assert false; return }
+    let .Some(i) = s.g.yard.find(c.thing) else { assert false; return }
+    let b = s.g.yard.things[i].bodies[c.body]
+    assert s.g.yard.phys.held(b)
+    s.f.hands[1].buttons |= bxr.abi.BTN_SECONDARY
+    s.run(0.6)
+    assert s.g.ride.riding() && !s.g.yard.phys.held(b)
+}
+
+test "a press dragged off the menu never turns into a pedal" {
+    let s = start(bxr.abi.MODE_VR)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"ride\":true}")
+    s.f.hands[0].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[0].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    let from = math.Vec3.new(0.25, 1.2, -0.25)
+    let away = math.Vec3.new(2.0, 0.5, -0.3)
+    s.point(from, away, false)
+    s.run(1.5)
+    s.f.hands[0].buttons = bxr.abi.BTN_SECONDARY
+    s.run(0.1)
+    s.f.hands[0].buttons = 0
+    let panel = s.w.rig.to_room(s.g.menu.pages[PAGE_RIDE].pose())
+    s.point(from, panel.pos, false)
+    s.run(0.3)
+    assert s.g.menu.open && s.g.hands.busy[1]
+    s.point(from, panel.pos, true)
+    s.run(0.1)
+    s.point(from, away, true)
+    s.run(0.35)
+    assert s.g.yard.things[0].controls.triggers.y == 0.0
+    s.point(from, away, false)
+    s.run(0.2)
+    s.point(from, away, true)
+    s.run(0.35)
+    assert s.g.yard.things[0].controls.triggers.y > 0.9
+}
+
+test "the first view from behind is already behind the vehicle and clear of the ground" {
+    let s = start(bxr.abi.MODE_VR)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"at\":[0,-23],\"turn\":0,\"ride\":true}")
+    s.run(1.5)
+    s.g.ride.look = .Behind
+    s.run(0.02)
+    let first = s.g.ride.eye
+    assert first.y > 0.6 && first.z < -16.0 && first.z > -22.0
+    s.run(0.7)
+    assert first.distance(s.g.ride.eye) < 0.15
+    s.g.ride.look = .Seat
+    s.run(0.1)
+    s.g.yard.put(0, math.Vec3.new(12.0, 0.3, -9.0), 0.0)
+    s.run(0.5)
+    s.g.ride.look = .Behind
+    s.run(0.02)
+    assert s.g.ride.eye.x > 11.9
+}
+
+test "reset rights an upturned kart and a seated driver can leave it and sit back down" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(1.5)
+    s.f.desktop.keys = bxr.abi.KEY_E
+    s.run(0.6)
+    let .Some(id) = s.g.ride.thing else { assert false; return }
+    let .Some(i) = s.g.yard.find(id) else { assert false; return }
+    let b = s.g.yard.things[i].bodies[0]
+    let at = s.g.yard.things[i].pos
+    at.y = 1.0
+    s.g.yard.phys.teleport(b, at, math.Quat.from_rotation_x(std.f32.PI))
+    s.f.desktop.keys = 0
+    s.run(0.3)
+    assert s.g.yard.things[i].rot.mul_vec3(math.Vec3.Y).y < -0.5
+    s.f.desktop.keys = bxr.abi.KEY_R
+    s.run(0.5)
+    assert s.g.yard.things[i].rot.mul_vec3(math.Vec3.Y).y > 0.9
+    s.f.desktop.keys = bxr.abi.KEY_E
+    s.run(0.3)
+    assert !s.g.ride.riding() && !s.g.yard.things[i].ridden
+    s.f.desktop.keys = 0
+    s.run(0.1)
+    s.f.desktop.keys = bxr.abi.KEY_E
+    s.run(0.6)
+    assert s.g.ride.thing == .Some(id) && s.g.yard.things[i].ridden
+    // A headset takes over from the keyboard, from another height and another spot in the room.
+    s.f.mode = bxr.abi.MODE_VR
+    s.f.head.pos = math.Vec3.new(0.9, 1.08, -0.5)
+    s.f.head.rot = math.Quat.from_rotation_y(0.7)
+    s.run(0.2)
+    let (seat, _) = s.g.yard.eyes(i, 0)
+    assert seat.distance(s.w.rig.to_world(s.f.head).pos) < 0.02
+    s.f.head.pos.x += 0.1
+    s.run(0.1)
+    assert seat.distance(s.w.rig.to_world(s.f.head).pos) > 0.09
+}
