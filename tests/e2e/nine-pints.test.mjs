@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, enter, visit as play } from './play-kit.mjs';
+import { ask, enter, fingers, frames, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -236,6 +236,33 @@ test('on a page the mouse pulls back and lets go', { timeout: 60_000 }, async (t
   await page.keyboard.press('Enter');
   await until(page, 'On hole 2');
   assert.equal(await page.evaluate(() => window.saved('card')), '1 0 0 0 0 0 0 0 0');
+  assert.deepEqual(errors, []);
+});
+
+test('a phone tap leaves the ball alone and a short finger pull strikes once', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { viewport: { width: 390, height: 844 }, frames: 40 });
+  const touch = await fingers(page);
+  const hold = async (y) => {
+    await touch('touchStart', [{ x: 195, y }]);
+    await frames(page, 10);
+  };
+  await hold(375);
+  await touch('touchEnd');
+  await until(page, 'On hole 1');
+  await frames(page, 20);
+  await hold(490);
+  await touch('touchEnd');
+  await frames(page, 6);
+  assert.match(await said(page), /after 0 strokes/);
+  await hold(490);
+  await touch('touchMove', [{ x: 195, y: 506 }]);
+  await frames(page, 6);
+  await shot(page, 'phone-aim');
+  assert.match(await said(page), /after 0 strokes/);
+  await touch('touchEnd');
+  await until(page, 'after 1 strokes');
+  await frames(page, 65);
+  assert.match(await said(page), /after 1 strokes/);
   assert.deepEqual(errors, []);
 });
 

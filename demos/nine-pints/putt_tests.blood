@@ -1,0 +1,115 @@
+namespace nine_pints
+
+test "a short accelerating stroke has the same weight either side of a frame boundary" {
+    for rate in [30.0f32, 45.0, 60.0, 72.0, 90.0, 120.0, 144.0] {
+        for phase in [0.05f32, 0.5, 0.95] {
+            let dt = 1.0 / rate
+            let c = Club {}
+            let speed: f32 = 0.0
+            let n: u32 = 0
+            for i in 0..40u64 {
+                // From rest, accelerate at 12 m/s² to meet the ball at t = 0.
+                let t = larger((i.to_f32() - 28.0 + phase) * dt, -0.1)
+                let z = HEAD_SIZE.z + BALL - t * (1.2 + 6.0 * t)
+                c.take(Hold { top: v3(0.0, 0.8, z), dir: math.Vec3.Y.neg(), face: math.Vec3.Z }, 0.0, dt)
+                if c.strike(REST, dt) is .Some(b) { speed = b.vel.length(); n += 1 }
+            }
+            // 1.032 m/s over the last 28 ms gives this ball 1.62 m/s.
+            assert n == 1 && (speed - 1.62).abs() < 0.055
+        }
+    }
+}
+
+test "the guide allows for the skid before a ball rolls" {
+    let t = Table.new(HEART)
+    for v in [0.35f32, 0.45, 0.6, 0.75, 1.0, 1.25, 1.5, 1.8] {
+        t.tee()
+        t.putt(0.0, v)
+        assert play_out(mut t) == .Still
+        assert (level_run(v) + t.ball.pos.z).abs() < 0.002
+    }
+}
+
+/// The same pull with a mouse or with the hand over a miniature. Keep holding at the end.
+fn Player.draw_back(mut p: Player, amount: f32) {
+    let start = v3(0.32, 1.1, -0.45)
+    let down = math.Vec3.Y.neg()
+    p.f.desktop.cursor = v2(0.0, 0.0)
+    p.put_hand(1, start, down, math.Vec3.X)
+    p.wait(0.2)
+    p.trigger(1, true)
+    for j in 0..24u64 {
+        let d = amount * j.to_f32() / 23.0
+        p.f.desktop.cursor = v2(0.0, -d)
+        p.put_hand(1, start.add(v3(0.0, 0.0, d * 0.21)), down, math.Vec3.X)
+        p.tick()
+    }
+    assert p.g.pull.on
+}
+
+test "a tap, a full stroke and a lip out each take one swing on a page, in VR and on a table" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR, bxr.abi.MODE_AR] {
+        let p = player(mode)
+        for i in 0..3u64 {
+            go_to(mut p.g, mut p.w, TEETH)
+            p.wait(0.8)
+            if i == 2 { p.g.table.put(0.022, -4.35) }
+            if mode == bxr.abi.MODE_VR {
+                p.swing_at(1, 0.0, [0.065f32, 0.65, 0.47][i])
+            } else {
+                p.draw_back([0.062f32, 0.68, 0.57][i])
+                let ring = p.g.things.target
+                assert p.w.shown(ring) == (i == 0)
+                if i == 0 { assert (p.g.spot.local(p.w.pos(ring)).z + 0.10).abs() < 0.005 }
+                p.trigger(1, false)
+                p.tick()
+                assert p.w.shown(ring) && (p.g.spot.local(p.w.pos(ring)).z - p.g.swing_from.z).abs() < 0.001
+            }
+            // After contact the physics still runs at 480 Hz, even with fewer pictures.
+            p.f.dt = 0.05
+            for _ in 0..300u64 { if p.g.table.state == .Still { break }; p.tick() }
+            p.f.dt = TICK
+            assert p.g.putts == i.to_u32() + 1 && p.g.table.state == .Still
+            assert p.g.table.ball.vel == math.Vec3.ZERO && !p.w.shown(p.g.things.target)
+            if i == 0 { assert p.g.table.went > 0.07 && p.g.table.went < 0.16 }
+            if i == 1 { assert p.g.table.went > 3.0 }
+            if i == 2 { assert p.g.tally.rims > 0 && p.g.tally.told && p.g.card.took[TEETH] == 0 }
+        }
+    }
+}
+
+test "a fast lip out between frames still gets a reaction" {
+    let p = player(bxr.abi.MODE_FLAT)
+    go_to(mut p.g, mut p.w, TEETH)
+    p.g.table.put(0.022, -4.69)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -5.0)), math.Vec3.ZERO)
+    p.f.dt = 0.10
+    p.tick()
+    assert p.g.tally.rims == 1 && p.g.tally.near < 0.05 && p.g.tally.told
+}
+
+test "the other face can aim back towards the tee" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, HEART)
+    p.wait(0.8)
+    let ball = p.g.spot.point(p.g.table.ball.pos)
+    let way = p.g.spot.turn(math.Vec3.Z)
+    for _ in 0..30u64 {
+        p.put_hand(1, ball.add(v3(0.0, 0.8, 0.0)).sub(way.scale(0.10)), math.Vec3.Y.neg(), way)
+        p.tick()
+    }
+    let .Some(dot) = p.w.batch_entity(p.g.things.dots, 0) else { assert false; return }
+    assert p.g.club.armed && p.w.shown(dot) && p.w.pos(dot).sub(ball).dot(way) > 0.05
+}
+
+test "lifting through the end of the shaft's give is continuous" {
+    let c = Club {}
+    let y = RESTS
+    for i in 0..51u64 {
+        let h = c.long + RESTS + 0.002 * i.to_f32()
+        c.take(Hold { top: v3(0.0, h, 0.1), dir: math.Vec3.Y.neg(), face: math.Vec3.Z, speed: 0.32 }, 0.0, FRAME)
+        assert c.at.y >= y - 0.00001 && c.at.y - y < 0.005
+        y = c.at.y
+    }
+    assert (c.at.y - RESTS - 0.10).abs() < 0.0001
+}

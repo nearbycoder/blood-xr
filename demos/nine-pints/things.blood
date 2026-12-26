@@ -32,6 +32,7 @@ pub struct Things {
     treads: Vec<Tread>
     tread: u64 = 0
     dots: bxr.Batch
+    target: bxr.Entity
     shades: bxr.Batch
     dark: u64 = 0
     flags: bxr.Batch
@@ -139,6 +140,9 @@ pub fn Things.new(mut w: bxr.World, p: Paints) -> Things {
     let bead = bxr.geo.icosphere(1.0, 2)
     for q in 0..bead.vertex_count() { bead.set_uv(q, v2(0.9, 0.0)) }
     let felt_disc = w.mesh(disc())
+    let guide = w.material(bxr.Material { layer: 2, ..flat_look(1.0, false, v3(7.0, 5.2, 3.4)) })
+    let target = w.spawn_hidden(w.mesh(bxr.geo.ring(0.72, 1.0, 24)), guide)
+    w.set_pickable(target, false)
     let cups: Vec<(u64, math.Vec3)> = []
     for i in 0..PLACES { for c in Hole.new(i).cups { cups.push((i, c.at)) } }
     let (flag, button) = (flag(mut w, p), button(mut w, p))
@@ -147,7 +151,7 @@ pub fn Things.new(mut w: bxr.World, p: Paints) -> Things {
         ball, glass, head, handle, shaft, fists, treads: Vec.filled(TRAIL, Tread {})
         beads: w.spawn_batch(w.mesh(bead), glove, 50), bones: w.spawn_batch(w.mesh(strand(10, 1)), glove, BONES.len * 2)
         trail: w.spawn_batch(w.mesh(strip()), w.material(flat_look(0.10, true, v3(0.42, 0.006, 0.010))), TRAIL)
-        dots: w.spawn_batch(felt_disc, w.material(bxr.Material { layer: 2, ..flat_look(1.0, false, math.Vec3.ONE) }), DOTS + 1)
+        dots: w.spawn_batch(felt_disc, guide, DOTS), target
         shades: w.spawn_batch(felt_disc, w.material(bxr.Material { layer: 1, ..bxr.model.shadow_look() }), SHADES)
     }
     for b in [t.beads, t.bones, t.trail, t.dots, t.shades, t.flags, t.button] { w.show_first(b, 0) }
@@ -415,43 +419,56 @@ fn lying(d: math.Vec3) -> math.Quat {
 
 // ── The line to aim along ──────────────────────────────────────────────────────────────────────
 
-/// A row of dots on the green from the ball along `way`, `long` metres. `wide` is how large they are, and `strong` from 0, which is none.
-/// They go from cream to red with `power`, and the last one, a ring as wide as a cup, stays where a ball on the level would stop.
+/// The same brass ring marks the end of a pull and the instant the club makes contact.
+fn Things.circle(t: Things, mut w: bxr.World, spot: Spot, at: math.Vec3, radius: f32, opacity: f32) {
+    w.set_shown(t.target, true)
+    w.set_pos(t.target, spot.point(at.add(v3(0.0, 0.006, 0.0))))
+    w.set_scale(t.target, math.Vec3.splat(radius * spot.k))
+    w.set_color(t.target, bxr.rgba(1.0, 0.58, 0.12, opacity))
+}
+
+/// Dots point along the face. On a pull the ring shows where a ball would stop on level turf.
 pub fn Things.draw_aim(t: Things, mut w: bxr.World, table: Table, spot: Spot, way: math.Vec3, long: f32, wide: f32, strong: f32, time: f32, power: f32) {
+    w.set_shown(t.target, false)
     if strong <= 0.01 { w.show_first(t.dots, 0); return }
     let p = table.ball.pos
     let run = std.f32.fract(time * 1.6)
+    // A line can run off the green or out of sight. Neither is a prediction that the ball stops there.
+    let reach = smaller(long, 4.6)
+    let stop = power > 0.0 && long <= reach && table.on == ON_GREEN
+    let radius = smaller(0.054, 0.4 * reach)
+    let span = larger(0.0, reach - 0.06 - if stop { radius + 0.02 } else { 0.0 })
+    let count = std.num.min(DOTS, (span / (0.034 * wide)).to_u64())
     let n: u64 = 0
-    let share = [0.0f32; 17]
+    let share = [0.0f32; 16]
     w.edit_batch(t.dots) { mut pos, mut rot, mut size =>
-        for i in 0..DOTS {
-            let u = (i.to_f32() + run) / DOTS.to_f32()
-            let d = 0.05 + u * long
+        for i in 0..count {
+            let u = (i.to_f32() + run) / count.to_f32()
+            let d = 0.06 + u * span
             let x = p.x + way.x * d
             let z = p.z + way.z * d
             if !table.hole.inside(x, z) && !(table.on == ON_TRACK && d < 0.3) { break }
             let y = if table.on == ON_TRACK { p.y - BALL } else { height(table.hole.id, x, z, table.clock) }
             pos[n] = spot.point(v3(x, y + 0.004, z))
             rot[n] = math.Quat.IDENTITY
-            size[n] = v3(1.0, 1.0, 1.0).scale(0.0085 * spot.k * (1.0 - 0.45 * u) * wide * (1.0 + 0.5 * power))
-            share[n] = strong * (1.0 - (if power > 0.0 { 0.45 } else { 1.0 }) * u) * smaller(u * 8.0, 1.0)
+            size[n] = math.Vec3.splat(0.010 * spot.k * wide * (1.0 + 0.35 * power))
+            share[n] = strong * (1.0 - (if power > 0.0 { 0.24 } else { 0.85 }) * u)
             n += 1
         }
-        if power > 0.0 && n < DOTS + 1 {
-            let x = p.x + way.x * long
-            let z = p.z + way.z * long
-            if table.hole.inside(x, z) {
-                pos[n] = spot.point(v3(x, height(table.hole.id, x, z, table.clock) + 0.005, z))
-                rot[n] = math.Quat.IDENTITY
-                size[n] = v3(1.0, 1.0, 1.0).scale(0.036 * spot.k * (1.0 + 0.10 * std.f32.sin(time * 9.0)))
-                share[n] = 0.75 * strong
-                n += 1
-            }
+    }
+    if stop && n == count {
+        let end = p.add(way.scale(long))
+        if table.hole.inside(end.x, end.z) {
+            end.y = height(table.hole.id, end.x, end.z, table.clock)
+            t.circle(mut w, spot, end, radius, strong)
         }
     }
     w.show_first(t.dots, n)
     let tints = w.colors(t.dots)
-    for i in 0..n { tints[i] = bxr.rgba(1.0, 0.93 - 0.74 * power, 0.78 - 0.66 * power, share[i]) }
+    for i in 0..n {
+        let heat = if i % 2 == 0 { power * 0.45 } else { power }
+        tints[i] = bxr.rgba(1.0, 0.93 - 0.90 * heat, 0.72 * (1.0 - heat), share[i])
+    }
 }
 
 // ── Shadows ────────────────────────────────────────────────────────────────────────────────────
