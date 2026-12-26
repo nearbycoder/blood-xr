@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { aim, enter, fingers, visit as play } from './play-kit.mjs';
+import { aim, enter, fingers, frames, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -217,6 +217,58 @@ test('two fingers are two blades', { timeout: 60_000 }, async (t) => {
   await touch('touchEnd', []);
   assert.equal(both, 2);
   assert.ok(cuts(await said(page)) >= 2, await said(page));
+  assert.deepEqual(errors, []);
+});
+
+test('a two-finger sweep leaves a clear result and a clean retry after turning the phone', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { viewport: { width: 390, height: 844 }, saves: { blood: '2' } });
+  const touch = await fingers(page);
+  const tap = async (x, y) => {
+    await touch('touchStart', [{ x, y }]);
+    await frames(page, 5);
+    await touch('touchEnd');
+    await frames(page, 5);
+  };
+  const counts = () => page.evaluate((shades) => shades.map(window.count),
+    [abi.SHADE_STEEL, abi.SHADE_FLESH, abi.SHADE_BLOOD, abi.SHADE_SPLASH]);
+  await page.evaluate((dt) => {
+    const { x } = window.app;
+    const frame = x.frame.bind(x);
+    window.dt = 1 / 60;
+    x.frame = () => { x.input[dt] = window.dt; frame(); };
+  }, abi.IN_DT);
+  await tap(195, 419); // Play
+  await frames(page, 25);
+  await tap(195, 442); // Timed
+  await until(page, 'Playing (Timed');
+  const row = [{ x: 54, y: 239 }, { x: 336, y: 239 }];
+  await touch('touchStart', row);
+  await frames(page, 6);
+  await page.evaluate(() => {
+    window.ask('throw', { what: 'heart', count: 6 });
+    window.ask('fountain');
+  });
+  await frames(page, 46);
+  // Keep the spray in the air even on machines that take a while to deliver touch events.
+  await page.evaluate(() => { window.dt = 1 / 300; });
+  await touch('touchMove', row.reverse());
+  await untilCut(page, 6);
+  const [blades, pieces, drops] = await counts();
+  assert.equal(blades, 2);
+  assert.ok(pieces >= 12 && drops > 100);
+  await touch('touchEnd');
+  await frames(page, 4);
+  assert.equal((await counts())[0], 0, 'lifting the fingers puts the blades away');
+  await page.evaluate(() => window.ask('round', { action: 'end' }));
+  await frames(page, 3);
+  assert.deepEqual((await counts()).slice(0, 3), [0, 0, 0], 'nothing flies across the result');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.evaluate(() => { window.dt = 1 / 60; });
+  await frames(page, 25);
+  await tap(422, 285); // Play again
+  await until(page, 'Playing (Timed');
+  assert.match(await said(page), /score 0, cut 0, missed 0/);
+  assert.deepEqual(await counts(), [0, 0, 0, 0]);
   assert.deepEqual(errors, []);
 });
 
