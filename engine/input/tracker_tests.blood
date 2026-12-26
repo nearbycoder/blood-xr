@@ -173,6 +173,105 @@ test "a hand that vanishes briefly keeps hold, and one that stays away cancels" 
     assert !t.hands[RIGHT].live
 }
 
+test "a connected controller without poses gets the same grace and cancellation as a lost hand" {
+    let b = blank()
+    let t = Tracker.new()
+    let e = Edges {}
+    let word = hand_word(RIGHT)
+    put_controller(mut b, RIGHT, RELAXED.at, 1.0, 1.0)
+    tick(mut t, b, RIGHT, mut e)
+    b[word + bxr.abi.HAND_TRACKED] = 0.0
+    b[word + bxr.abi.HAND_STICK_X] = 1.0
+    run(mut t, b, RIGHT, mut e, 8)
+    let frozen = t.right()
+    assert frozen.live && !frozen.tracked && frozen.grab.held
+    assert frozen.grip.pos == RELAXED.at.pos && frozen.stick.x == 0.0
+    assert frozen.velocity == math.Vec3.ZERO && frozen.spin == math.Vec3.ZERO
+    put_controller(mut b, RIGHT, RELAXED.at, 1.0, 1.0)
+    tick(mut t, b, RIGHT, mut e)
+    assert t.right().tracked && t.right().grab.held
+    assert e == Edges { select_down: 1, grab_down: 1 }
+    b[word + bxr.abi.HAND_TRACKED] = 0.0
+    run(mut t, b, RIGHT, mut e, 50)
+    assert !t.right().live && !t.right().tracked
+    assert e == Edges { select_down: 1, select_up: 1, grab_down: 1, grab_up: 1, cancelled: 1 }
+    // Coming back still squeezed is not a new press.
+    put_controller(mut b, RIGHT, RELAXED.at, 1.0, 1.0)
+    run(mut t, b, RIGHT, mut e, 4)
+    assert t.right().tracked && !t.right().select.held && !t.right().grab.held
+    put_controller(mut b, RIGHT, RELAXED.at, 0.0, 0.0)
+    tick(mut t, b, RIGHT, mut e)
+    put_controller(mut b, RIGHT, RELAXED.at, 1.0, 1.0)
+    tick(mut t, b, RIGHT, mut e)
+    assert e == Edges { select_down: 2, select_up: 1, grab_down: 2, grab_up: 1, cancelled: 1 }
+}
+
+test "a trigger pressed out of view cannot fire from an old pose or block a fresh grip" {
+    for mask in [1.0f32, 2.0] {
+        let b = blank()
+        let t = Tracker.new()
+        let e = Edges {}
+        let word = hand_word(LEFT)
+        put_controller(mut b, LEFT, RELAXED.at, 0.0, 0.0)
+        tick(mut t, b, LEFT, mut e)
+        b[word + bxr.abi.HAND_TRACKED] = 0.0
+        b[word + bxr.abi.HAND_BUTTONS] = (bxr.abi.BTN_TRIGGER | bxr.abi.BTN_SECONDARY).to_f32()
+        run(mut t, b, LEFT, mut e, 4)
+        assert !t.left().select.held && !t.left().menu.held
+        b[word + bxr.abi.HAND_TRACKED] = mask
+        b[word + bxr.abi.HAND_SQUEEZE] = 1.0
+        tick(mut t, b, LEFT, mut e)
+        assert t.left().tracked && t.left().grab.down && !t.left().select.held && !t.left().menu.held
+        assert e == Edges { grab_down: 1 }
+        b[word + bxr.abi.HAND_BUTTONS] = 0.0
+        tick(mut t, b, LEFT, mut e)
+        b[word + bxr.abi.HAND_BUTTONS] = (bxr.abi.BTN_TRIGGER | bxr.abi.BTN_SECONDARY).to_f32()
+        tick(mut t, b, LEFT, mut e)
+        assert t.left().menu.down
+        assert e == Edges { grab_down: 1, select_down: 1 }
+    }
+}
+
+test "resting on a trigger out of view does not spend a later press" {
+    let b = blank()
+    let t = Tracker.new()
+    let e = Edges {}
+    put_controller(mut b, LEFT, RELAXED.at, 0.4, 0.4)
+    b[hand_word(LEFT) + bxr.abi.HAND_TRACKED] = 0.0
+    run(mut t, b, LEFT, mut e, 3)
+    assert !t.left().live && e == Edges {}
+    put_controller(mut b, LEFT, RELAXED.at, 0.8, 0.8)
+    tick(mut t, b, LEFT, mut e)
+    assert e == Edges { select_down: 1, grab_down: 1 }
+}
+
+test "a transient pointer works without waking a hidden controller on the same side" {
+    let b = blank()
+    let t = Tracker.new()
+    let e = Edges {}
+    let word = hand_word(RIGHT)
+    put_controller(mut b, RIGHT, RELAXED.at, 0.0, 0.0)
+    tick(mut t, b, RIGHT, mut e)
+    b[word + bxr.abi.HAND_TRACKED] = 0.0
+    b[word + bxr.abi.HAND_STICK_X] = 1.0
+    b[word + bxr.abi.HAND_BUTTONS] = (bxr.abi.BTN_SECONDARY | bxr.abi.BTN_TRIGGER).to_f32()
+    put_pointer(mut b, 0, RELAXED.at)
+    tick(mut t, b, RIGHT, mut e)
+    assert t.right().select.down
+    assert t.right().stick == math.Vec2.ZERO && !t.right().menu.down
+    clear_pointer(mut b, 0)
+    tick(mut t, b, RIGHT, mut e)
+    assert t.right().select.up && !t.right().menu.held
+    b[word + bxr.abi.HAND_TRACKED] = 3.0
+    tick(mut t, b, RIGHT, mut e)
+    assert t.right().tracked && !t.right().select.held && !t.right().menu.held
+    b[word + bxr.abi.HAND_BUTTONS] = 0.0
+    tick(mut t, b, RIGHT, mut e)
+    b[word + bxr.abi.HAND_BUTTONS] = (bxr.abi.BTN_SECONDARY | bxr.abi.BTN_TRIGGER).to_f32()
+    tick(mut t, b, RIGHT, mut e)
+    assert t.right().select.down && t.right().menu.down
+}
+
 /// Root mean square angle from the true direction, over 200 frames of a hand held still.
 fn wobble(filtered: bool, seed: u64) -> f32 {
     let noise = Noise { state: seed }
