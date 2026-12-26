@@ -1,5 +1,5 @@
 // Makes the sounds of Dry Fire: node demos/dry-fire/sounds.mjs [name...]
-// It writes sounds/*.ogg and the list of them in sounds.blood. Needs ffmpeg with libopus. With names it makes
+// It writes sounds/dry-*.ogg and the list of them in sounds.blood. Needs ffmpeg with libopus. With names it makes
 // only those, for trying things out.
 //
 // A shot is three sounds. The report is the gun's own. What the hall and what the range give back comes from
@@ -296,7 +296,7 @@ const SOUNDS = {
   cock: [0.16, -19, (o, r) => { scrape(o, r, { length: 0.05, gain: 0.16, from: 2600, rough: 420 }); part(o, r, { at: 0.032, gain: 0.5, hz: 3300, ring: 0.006 }); part(o, r, { at: 0.058, gain: 1, hz: 2150, ring: 0.014, thud: 0.4 }); part(o, r, { at: 0.064, gain: 0.35, hz: 4400, ring: 0.007 }); }],
   fall: [0.14, -18, (o, r) => { part(o, r, { gain: 1, hz: 2050, ring: 0.012, thud: 0.8 }); part(o, r, { at: 0.0032, gain: 0.45, hz: 3900, ring: 0.008 }); }],
   back: [0.2, -19, (o, r) => { scrape(o, r, { length: 0.075, gain: 0.42, from: 2100, to: 3300, rough: 330 }); part(o, r, { at: 0.068, gain: 1, hz: 1750, ring: 0.014, thud: 0.5 }); part(o, r, { at: 0.079, gain: 0.3, hz: 3300, ring: 0.01 }); modes(o, [[2870, 0.04, 0.05], [4310, 0.03, 0.04]], { at: 0.069 }); }],
-  shut: [0.24, -16.5, (o, r) => { scrape(o, r, { length: 0.03, gain: 0.35, from: 3300, to: 2300, rough: 480 }); part(o, r, { at: 0.024, gain: 1.15, hz: 1420, ring: 0.02, thud: 1.1 }); part(o, r, { at: 0.0315, gain: 0.55, hz: 2650, ring: 0.014 }); part(o, r, { at: 0.044, gain: 0.16, hz: 3600, ring: 0.01 }); }],
+  shut: [0.24, -18.0, (o, r) => { scrape(o, r, { length: 0.03, gain: 0.35, from: 3300, to: 2300, rough: 480 }); part(o, r, { at: 0.024, gain: 1.15, hz: 1420, ring: 0.02, thud: 1.1 }); part(o, r, { at: 0.0315, gain: 0.55, hz: 2650, ring: 0.014 }); part(o, r, { at: 0.044, gain: 0.16, hz: 3600, ring: 0.01 }); }],
   draw: [0.28, -18, (o, r) => { scrape(o, r, { length: 0.13, gain: 0.5, from: 1250, to: 2250, rough: 210 }); part(o, r, { at: 0.118, gain: 1, hz: 1080, ring: 0.022, thud: 0.8 }); part(o, r, { at: 0.13, gain: 0.35, hz: 2300, ring: 0.014 }); }],
   slam: [0.34, -15.5, (o, r) => { scrape(o, r, { length: 0.045, gain: 0.4, from: 2200, to: 1500, rough: 300 }); part(o, r, { at: 0.038, gain: 1.2, hz: 860, ring: 0.032, thud: 1.5 }); part(o, r, { at: 0.046, gain: 0.7, hz: 1640, ring: 0.024 }); part(o, r, { at: 0.061, gain: 0.22, hz: 2900, ring: 0.016 }); modes(o, [[655, 0.05, 0.07], [1306, 0.04, 0.06]], { at: 0.04 }); }],
   lift: [0.17, -20, (o, r) => { scrape(o, r, { length: 0.07, gain: 0.3, from: 1700, to: 2500, rough: 240 }); part(o, r, { at: 0.062, gain: 0.9, hz: 1500, ring: 0.014, thud: 0.6 }); }],
@@ -428,10 +428,11 @@ if (!only.length) {
   const kept = new Set(names.map(file));
   for (const old of readdirSync(here)) if (old.startsWith(PREFIX) && !kept.has(old)) unlinkSync(new URL(old, here));
   const rest = names.slice(GUNS.length);
+  const load = (n) => n === 'pistol' || n === 'buzz' ? n : `one(mut w, "${n.replaceAll('_', '-')}")`;
   writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
 namespace dry_fire
 
-/// Every sound, by its number with the host.
+/// The synthesised sounds, by their numbers with the host.
 @derive(Copy)
 pub struct Ear {
     /// The report of each gun, in the order of the wall.
@@ -442,10 +443,10 @@ ${rest.map((n) => `    pub ${n}: u32`).join('\n')}
 @inline(never)
 priv fn one(mut w: bxr.World, name: str) -> u32 { w.load_sound("sounds/${PREFIX}\${name}.ogg") }
 
-pub fn Ear.new(mut w: bxr.World) -> Ear {
+pub fn Ear.new(mut w: bxr.World, pistol: u32, buzz: u32) -> Ear {
     Ear {
-        shots: [${GUNS.map((n) => `one(mut w, "${n}")`).join(', ')}]
-${rest.map((n) => `        ${n}: one(mut w, "${n.replaceAll('_', '-')}")`).join('\n')}
+        shots: [${GUNS.map(load).join(', ')}]
+${rest.map((n) => `        ${n}: ${load(n)}`).join('\n')}
     }
 }
 `);

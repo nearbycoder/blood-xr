@@ -146,6 +146,7 @@ priv fn lying(x: f32, z: f32, turn: f32, high: f32) -> bxr.input.Pose {
 
 pub fn setup(mut w: bxr.World) -> Game {
     w.saves_late()
+    let noise = Noise.new(mut w)
     let look = Look.new(mut w)
     w.env = evening()
     let range = Range.new(mut w, look)
@@ -197,7 +198,6 @@ pub fn setup(mut w: bxr.World) -> Game {
 
     let targets = Targets.new(mut w, mut phys, look, kit)
     let show = Show.new(mut w, look)
-    let noise = Noise.new(mut w)
     let board = Board.new(mut w, look, ink)
     let panel = Panel.new(mut w, kit, guns)
     let page = Page.new(mut w, kit, look)
@@ -436,14 +436,21 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.tracker.update(f)
     g.head = f.head
     g.show.plenty = f.choices.plenty()
-    if dt <= 0.0 { return }
+    if dt <= 0.0 {
+        g.noise.queue.clear()
+        g.noise.marshal.next = Call {}
+        return
+    }
+    // Entering XR takes a gesture. A mouse merely crossing the page doesn't.
+    if !g.flat || g.tracker.hands[1].select.held || f.desktop.buttons != 0 || f.desktop.keys != 0 { g.noise.awake = true }
+    g.noise.audible = f.choices.volume > 0.0
     g.time += dt
     // The page leaves an order here when it wants a picture of somebody shooting.
     if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); g.obey_page(mut w, order.clone()) } }
     g.noise.step(mut w, f.head.pos, dt)
 
     let free = [g.hands[0].has == .Nothing, g.hands[1].has == .Nothing]
-    let wish = g.panel.step(mut w, f, g.tracker, if g.flat { [false, true] } else { free })
+    let wish = g.panel.step(mut w, f, g.tracker, if g.flat { [false, true] } else { free }, g.noise.gain(EFFECTS))
     if wish != .None { g.grant(mut w, wish) }
     if g.flat { g.read_page(mut w, f, g.panel.busy[1]) } else { g.read_hands(mut w, f, dt) }
     for i in 0..2u64 {
@@ -474,6 +481,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.downrange(mut w, dt)
         g.run_drill(mut w, dt)
     }
+    g.noise.accompany(mut w, g.drill, f.beat, dt)
     g.draw(mut w, f, dt)
 }
 
@@ -486,7 +494,13 @@ priv fn Game.arrive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.best_trick = w.saved_number("trick", 0)
         g.panel.set_helpers(g.hints, g.easy)
         g.panel.tell_drills(mut w, g.drill)
+        for i in 0..3u64 {
+            let level = w.saved_number(VOLUMES[i], 10, 10)
+            g.noise.level[i] = level
+            g.panel.set_level(i, level)
+        }
     } else {
+        g.noise.queue.clear()
         // A throw on the page can't be caught by a hand in the headset, or vice versa.
         if g.page.tossed != NOBODY { g.send_home(g.page.tossed.to_u64()); g.page.tossed = NOBODY }
         g.page.up = 0.0
@@ -521,11 +535,18 @@ priv fn Game.grant(mut g: Game, mut w: bxr.World, wish: Wish) {
         .Bring(gun) => { g.bring_gun(gun); g.noise.play(mut w, g.noise.ear.clatter, v3(0.24, BENCH_TOP, -0.7), 0.4) }
         .Hints(on) => { g.hints = on; w.save("hints", if on { "1" } else { "0" }) }
         .Easy(on) => { g.easy = on; w.save("easy", if on { "1" } else { "0" }) }
+        .Volume { channel, level } => {
+            if level != g.noise.level[channel] {
+                g.noise.level[channel] = level
+                w.save(VOLUMES[channel], "${level}")
+            }
+            g.panel.set_level(channel, level)
+        }
         .Click { up, right } => {
             let k = g.last_gun()
             g.guns[k].up_clicks += up
             g.guns[k].side_clicks += right
-            w.sound_near(g.noise.ear.tick, 0.5, 1.2)
+            g.noise.near(mut w, g.noise.ear.tick, 0.5, 1.2)
             g.panel.tell_sights(mut w, g.guns[k].up_clicks, g.guns[k].side_clicks)
         }
         .Zero => { let k = g.last_gun(); g.guns[k].up_clicks = 0.0; g.guns[k].side_clicks = 0.0; g.panel.tell_sights(mut w, 0.0, 0.0) }
@@ -718,13 +739,17 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
             let small: f32 = if h.mass < 0.0025 { 0.45 } else { 1.0 }
             let quiet = i > 5
             match h.met {
-                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) }; on_paper = true }
+                .Paper => { if !on_paper { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.65 * small, 1.0, 6.0) }; on_paper = true }
                 .Gong => {
-                    if !quiet { g.noise.play(mut w, g.noise.ear.gong, h.at, 0.95 * small, 0.20 / std.f32.max(g.targets.gongs[h.index].radius, 0.1) * 0.95) }
-                    if g.targets.gongs[h.index].flash < 0.8 { g.pops.say(mut w, "${(-g.targets.gongs[h.index].at.z).to_u32()} m", g.targets.gongs[h.index].at.add(v3(0.0, 0.16, 0.0)), 0xffd45a) }
+                    let at = g.targets.gongs[h.index].at
+                    if g.targets.gongs[h.index].flash < 0.8 {
+                        if -at.z > 30.0 { g.noise.play(mut w, g.noise.foley.echo, h.at, 0.9 * small, 1.0, 21.0) }
+                        else { g.noise.play(mut w, g.noise.foley.ring, h.at, 0.85 * small, if -at.z > 20.0 { 0.9 } else { 1.08 }, 5.0 - 0.3 * at.z) }
+                        g.pops.say(mut w, "${(-at.z).to_u32()} m", at.add(v3(0.0, 0.16, 0.0)), 0xffd45a)
+                    }
                 }
                 .Plate => {
-                    if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) }
+                    if !quiet { g.noise.play(mut w, g.noise.foley.ting, h.at, 0.82 * small, 1.0, 8.0) }
                     // Keep the split clear of both the next plate and the sign as it rises.
                     let at = g.targets.plates[h.index].at.add(v3(0.0, 1.87, 0.0))
                     let counts = h.mass * h.speed > 0.35
@@ -740,8 +765,8 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                 }
                 .Prop => {}
                 .Sign => {
-                    g.noise.play(mut w, g.noise.ear.gong, h.at, 1.0, 0.8)
                     if g.targets.sign.offered { g.go_again(mut w) }
+                    g.noise.play(mut w, g.noise.ear.gong, h.at, 0.85, 0.8, 4.0)
                 }
                 .Barrel => { g.blow(mut w, h.index) }
                 .Block => {
@@ -760,7 +785,7 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                 g.drill.worth += points - previous
             } else { points += g.targets.take(mut g.phys, h) }
             if h.met == .Prop && !g.targets.props[h.index].gone {
-                if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.can, h.at, 0.8) }
+                if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.can, h.at, 0.8, 1.0, 3.5) }
             }
         }
         g.tally(mut w)
@@ -779,7 +804,7 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
     if g.drill.over() && g.targets.plates_up() == 0 && g.targets.plates[0].speed == 0.0 && !g.targets.plates[0].rising { g.targets.raise() }
     let pace = g.targets.step(mut w, g.phys, dt)
     g.motor -= dt
-    if pace > 0.3 && g.motor <= 0.0 { g.motor = 0.42; w.sound(g.noise.ear.motor, v3(0.0, 2.3, -std.f32.min(g.targets.far, 8.0)), 0.5, 0.85 + pace * 0.04) }
+    if pace > 0.3 && g.motor <= 0.0 { g.motor = 0.42; g.noise.play(mut w, g.noise.ear.motor, v3(0.0, 2.3, -std.f32.min(g.targets.far, 8.0)), 0.5, 0.85 + pace * 0.04) }
 }
 
 /// A bottle or a melon in pieces.
@@ -787,7 +812,7 @@ priv fn Game.shatter(mut g: Game, mut w: bxr.World, i: u64, way: math.Vec3) {
     let kind = g.targets.props[i].kind
     let (at, _) = g.phys.pose(g.targets.props[i].body)
     g.show.burst(at, way, kind, g.targets.props[i].hue)
-    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 1.0)
+    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 0.89, 1.0, 3.5)
     g.targets.burst(mut w, mut g.phys, i)
 }
 

@@ -1,0 +1,140 @@
+/// The marshal and the music belong to the attempt. Nothing waits in a playlist for a later run.
+namespace dry_fire
+
+const MUSIC: u64 = 0
+const VOICE: u64 = 1
+const EFFECTS: u64 = 2
+const VOLUMES: [str; 3] = ["music", "voice", "effects"]
+const BPM: f32 = 96.0
+const SONG_BEATS: f32 = 42.0 * BPM / 60.0
+
+/// One call and how long to leave it the floor, including the tail of the room.
+@derive(Copy)
+struct Call { id: u32 = 0, length: f32 = 0.0 }
+
+@inline(never)
+priv fn line_sound(mut w: bxr.World, name: str, length: f32) -> Call {
+    Call { id: w.load_sound("sounds/call-${name}.ogg"), length: length + 0.12 }
+}
+
+struct Marshal {
+    six: Call
+    wait: Call
+    reload: Call
+    life: Call
+    results: [Call; 4]
+    course: Call
+    master: Call
+    next: Call = Call {}
+    delay: f32 = 0.0
+    talking: f32 = 0.0
+    /// Don't repeat the countdown every time a finger changes its mind.
+    rest: f32 = 0.0
+}
+
+fn Marshal.new(mut w: bxr.World) -> Marshal {
+    Marshal {
+        wait: line_sound(mut w, "wait", 1.27), six: line_sound(mut w, "six", 1.69)
+        reload: line_sound(mut w, "reload", 1.06), life: line_sound(mut w, "life", 1.01)
+        results: [line_sound(mut w, "complete", 0.78), line_sound(mut w, "bronze", 1.07), line_sound(mut w, "silver", 0.82), line_sound(mut w, "gold", 1.08)]
+        course: line_sound(mut w, "course", 1.31), master: line_sound(mut w, "master", 0.64)
+    }
+}
+
+fn Marshal.soon(mut m: Marshal, what: Call, delay: f32) {
+    m.next = what
+    m.delay = delay
+}
+
+/// The board waits for credit, but the player already knows what to do.
+fn Marshal.reloading(mut m: Marshal) {
+    if m.next.id == m.reload.id { m.next = Call {} }
+}
+
+priv fn Marshal.step(mut m: Marshal, mut w: bxr.World, d: Drill, level: f32, dt: f32) {
+    if m.talking > 0.0 { m.talking -= dt }
+    if m.rest > 0.0 { m.rest -= dt }
+    if m.next.id == 0 { return }
+    if level <= 0.0 || d.paused || d.phase == .Idle { m.next = Call {}; return }
+    m.delay -= dt
+    if m.delay > 0.0 || m.talking > 0.0 { return }
+    let say = m.next
+    m.next = Call {}
+    // A fast player may have finished the reload before the plate stops ringing.
+    if say.id == m.reload.id && !d.loading() { return }
+    if say.id == m.life.id && (d.phase != .Run || d.task != .Rush || d.missed != LIVES - 1) { return }
+    if say.id == m.six.id || say.id == m.wait.id {
+        if d.phase != .Wait || d.wait < say.length + 0.08 || m.rest > 0.0 { return }
+        m.rest = 4.0
+    }
+    w.sound_near(say.id, 0.9 * level, 1.0)
+    m.talking = say.length
+}
+
+@derive(Copy, Eq)
+enum SongState { Off, Ready, Loading, Playing }
+
+/// Last Light plays once. The host already pauses a song for its own menu.
+struct Song {
+    state: SongState = .Off
+    delay: f32 = 0.0
+    from: f32 = 0.0
+    level: f32 = 0.0
+}
+
+fn Song.stop(mut s: Song, mut w: bxr.World) {
+    if s.state == .Loading || s.state == .Playing { w.stop_music() }
+    s.state = .Off
+}
+
+priv fn Song.step(mut s: Song, mut w: bxr.World, d: Drill, beat: f32, level: f32, dt: f32) {
+    if s.state == .Off { return }
+    if d.over() { s.stop(mut w); return }
+    if d.paused {
+        // Tracking can pause the clock even when the headset menu is closed.
+        if s.state == .Playing || s.state == .Loading {
+            if beat != bxr.abi.NO_BEAT { s.from = std.f32.max(beat, 0.0) }
+            s.stop(mut w)
+            s.state = .Ready
+            s.delay = 0.18
+        }
+        return
+    }
+    if s.state == .Ready {
+        s.delay -= dt
+        if s.delay > 0.0 { return }
+        if s.from >= SONG_BEATS { s.state = .Off; return }
+        // Starting muted costs no download. Turning it up joins the cue where it would be.
+        if level <= 0.0 || !d.active() { s.from += dt * BPM / 60.0; return }
+        w.song("sounds/last-light.ogg", BPM, 0.0, level, s.from)
+        s.level = level
+        s.state = .Loading
+        s.delay = 2.0
+        return
+    }
+    if s.state == .Loading {
+        s.delay -= dt
+        if beat != bxr.abi.NO_BEAT { s.state = .Playing }
+        // A late download mustn't start the music after the result.
+        else if s.delay <= 0.0 || !d.active() { s.stop(mut w); return }
+    } else if beat == bxr.abi.NO_BEAT { s.stop(mut w); return }
+    if level != s.level { w.music_volume(level); s.level = level }
+}
+
+/// Only an explicit start changes the tune. The four stages share one cue.
+fn Noise.start(mut n: Noise, mut w: bxr.World, task: Task, again: bool) {
+    n.queue.clear()
+    n.marshal.next = Call {}
+    n.song.stop(mut w)
+    if task == .Free || !n.awake { return }
+    n.song = Song { state: .Ready, delay: 0.18 }
+    n.marshal.soon(if again && task == .Plates { n.marshal.six } else { n.marshal.wait }, 0.18)
+}
+
+fn Noise.accompany(mut n: Noise, mut w: bxr.World, d: Drill, beat: f32, dt: f32) {
+    n.marshal.step(mut w, d, n.gain(VOICE), dt)
+    // Let the buzzer and the caller have the middle of the mix.
+    let under = n.marshal.talking > 0.0 || d.phase == .Wait && d.wait < 0.28 || d.phase == .Run && d.t < 0.36
+    let level: f32 = if under { 0.08 } else if d.phase == .Done { 0.11 } else { 0.24 }
+    n.song.step(mut w, d, beat, n.gain(MUSIC) * level, dt)
+}

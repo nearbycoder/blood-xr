@@ -142,7 +142,7 @@ pub fn Game.begin_course(mut g: Game, mut w: bxr.World) {
 /// What the sign downrange offers.
 pub fn Game.go_again(mut g: Game, mut w: bxr.World) { if g.drill.again == .Free { g.begin_course(mut w) } else { let t = g.drill.again; g.begin(mut w, t) } }
 
-pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task) {
+pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task, following: bool = false) {
     g.drill.task = t
     g.drill.phase = if t == .Free { .Idle } else { .Wait }
     g.targets.sign.offered = t == .Free
@@ -161,13 +161,14 @@ pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task) {
     g.drill.missed = 0
     g.drill.next = 0.0
     g.drill.patience = PATIENCE
+    if !following { g.noise.start(mut w, t, g.drill.begun) }
     if t != .Free { g.drill.begun = true; g.drill.again = t }
     if t == .Rush { g.targets.duck() } else { g.targets.raise() }
     if t == .Table { g.targets.lay_table(mut w, mut g.phys) }
     if t == .Paper { g.drill.rings = [0; 10]; g.targets.fresh_paper(); g.targets.goal = 15.0 }
     // Blowing the table up would be too easy a way to clear it.
     g.targets.barrels[0].away = t == .Table
-    w.sound_near(g.noise.ear.tick, 0.6, 0.8)
+    g.noise.near(mut w, g.noise.ear.tick, 0.6, 0.8)
 }
 
 pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
@@ -178,7 +179,7 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         g.drill.before = g.flight.shots
         g.drill.wait = 0.0
         g.drill.fed_at = g.fed()
-        w.sound_near(g.noise.ear.buzz, 0.8, 1.0)
+        g.noise.near(mut w, g.noise.ear.buzz, 0.8, 1.0)
         for i in 0..2u32 { w.haptic(i, 0.4, 60.0) }
         return
     }
@@ -186,7 +187,7 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         g.drill.wait -= dt
         if g.drill.course && g.drill.wait <= 0.0 {
             let next: Task = match g.drill.task { .Plates => .Reload, .Reload => .Table, .Table => .Paper, _ => .Free }
-            if next != .Free { let sum = g.drill.points; g.begin(mut w, next); g.drill.course = true; g.drill.again = .Free; g.drill.points = sum }
+            if next != .Free { let sum = g.drill.points; g.begin(mut w, next, true); g.drill.course = true; g.drill.again = .Free; g.drill.points = sum }
         }
         // The result has hung there long enough.
         if g.drill.wait < -25.0 { g.drill.phase = .Idle; g.drill.task = .Free; g.drill.course = false; g.targets.barrels[0].away = false }
@@ -200,8 +201,14 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         .Plates => { g.drill.down = 6 - g.targets.plates_up(); done = g.drill.down == 6 }
         .Reload => {
             let up = g.targets.plates_up()
-            if g.drill.stage == 0 { g.drill.down = 6 - up; if up <= 4 { g.drill.stage = 1; g.drill.fed_at = g.fed() } }
-            else if g.drill.stage == 1 {
+            if g.drill.stage == 0 {
+                g.drill.down = 6 - up
+                if up <= 4 {
+                    g.drill.stage = 1
+                    g.drill.fed_at = g.fed()
+                    g.noise.marshal.soon(g.noise.marshal.reload, 0.26)
+                }
+            } else if g.drill.stage == 1 {
                 if g.fed() != g.drill.fed_at { g.drill.stage = 2; g.drill.before = g.flight.shots }
             } else { g.drill.down = 6 - up; done = up <= 2 }
         }
@@ -238,7 +245,8 @@ priv fn Game.rush(mut g: Game, mut w: bxr.World, dt: f32) -> bool {
         g.targets.plates[i].rising = false
         g.targets.plates[i].speed = 5.0
         g.drill.missed += 1
-        w.sound_near(g.noise.ear.buzz, 0.45, 0.7)
+        g.noise.near(mut w, g.noise.ear.buzz, 0.45, 0.7)
+        if g.drill.missed == LIVES - 1 { g.noise.marshal.soon(g.noise.marshal.life, 0.22) }
         for h in 0..2u32 { w.haptic(h, 0.5, 90.0) }
         if g.drill.missed == LIVES { g.targets.duck(); return true }
     }
@@ -311,15 +319,20 @@ priv fn Game.finish_drill(mut g: Game, mut w: bxr.World) {
     }
     g.panel.tell_drills(mut w, g.drill)
     g.cheer(mut w, cheer)
+    // In a course the four medals belong on the board. Speak only the overall result.
+    if !g.drill.course { g.noise.marshal.soon(g.noise.marshal.results[g.drill.medal.to_u64()], 0.62) }
+    else if task == .Paper {
+        g.noise.marshal.soon(if g.drill.points >= MASTER_POINTS { g.noise.marshal.master } else { g.noise.marshal.course }, 0.62)
+    }
 }
 
 /// Bells for whatever it was, and fireworks over the bank for a good one. `much` is from 0 up to about 10.
 pub fn Game.cheer(mut g: Game, mut w: bxr.World, much: u32) {
     let n = std.num.min(much, 9)
-    w.sound_near(g.noise.ear.bell, 0.8, 1.0)
+    g.noise.near(mut w, g.noise.ear.bell, 0.56, 1.0)
     // A chord that climbs with how good it was.
     let notes: [f32; 5] = [1.0f32, 1.26, 1.5, 2.0, 2.52]
-    for i in 1..std.num.min(n + 1, 5).to_u64() { g.noise.soon(g.noise.ear.bell, 0.7, notes[i], 0.13 * i.to_f32()) }
+    for i in 1..std.num.min(n + 1, 5).to_u64() { g.noise.soon(g.noise.ear.bell, 0.48, notes[i], 0.13 * i.to_f32()) }
     if n < 2 { return }
     let hues: [u32; 6] = [0xffb43a, 0xff4a3a, 0x58b8ff, 0x6ce07a, 0xffe9b0, 0xd97bff]
     for i in 0..(n + n / 3).to_u64() { g.show.rocket(0.55 + 0.34 * i.to_f32() + g.rng.unit() * 0.18, hues[(i + n.to_u64()) % 6], 0.85 + 0.35 * g.rng.unit()) }
@@ -459,7 +472,7 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
     if d.paused { b.say(mut w, title, "Paused", "Waiting for hand tracking"); return }
     match d.phase {
         .Wait => {
-            big = "Wait for it"
+            big = "Wait for the buzzer"
             note = match d.task { .Plates => "Six white plates on the left", .Reload => "Two plates, load again, two more", .Table => "Bottles and melons, any order", .Rush => "Plates pop up. Don't let three go", _ => "Ten shots. Best ring per shot" }
         }
         .Run => {
@@ -476,11 +489,12 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
             if d.course && d.task == .Paper {
                 title = if d.record { "Your best course yet" } else { "Best ${d.course_best}" }
                 big = grade(d.points)
-                note = "${d.points} of 400"
+                note = if d.points >= MASTER_POINTS { "${d.points} of 400" } else { "Course complete. ${d.points} of 400" }
             } else {
                 let value = match d.task { .Paper => d.worth.to_f32(), .Rush => d.down.to_f32(), _ => d.t }
                 big = mark(d.task, value)
                 if d.medal > 0 { big = "$big  ${MEDALS[d.medal.to_u64()]}" }
+                else if !d.course { big = "$big  Complete" }
                 if d.record && !d.course { title = "${NAMES[k]}: your best yet" }
                 note = if d.course { "${d.worth} points. Next in a moment" } else if d.medal < 3 { goal(d.task, d.medal) } else if d.record { "The sign lets you try to beat it" } else { "Best ${mark(d.task, d.best[k])}" }
             }

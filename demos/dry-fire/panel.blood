@@ -4,7 +4,7 @@
 namespace dry_fire
 
 @derive(Copy, Eq)
-pub enum Wish { None, Course, Start { task: Task }, Far { metres: f32 }, Bring { gun: u64 }, Hints { on: bool }, Easy { on: bool }, Click { up: f32, right: f32 }, Zero, Clean, Tidy }
+pub enum Wish { None, Course, Start { task: Task }, Far { metres: f32 }, Bring { gun: u64 }, Hints { on: bool }, Easy { on: bool }, Click { up: f32, right: f32 }, Zero, Clean, Tidy, Volume { channel: u64, level: u32 } }
 
 pub struct Panel {
     /// Drills, guns, and the rest. One is shown at a time.
@@ -18,7 +18,11 @@ pub struct Panel {
     /// From the first page to the others, and back.
     to_guns: bxr.ui.Id
     to_range: bxr.ui.Id
-    back: [bxr.ui.Id; 2]
+    to_sound: bxr.ui.Id
+    back: [bxr.ui.Id; 3]
+    switches: Vec<bxr.ui.Id>
+    sliders: Vec<bxr.ui.Id>
+    last_level: [u32; 3] = [10; 3]
     far: Vec<bxr.ui.Id>
     guns: Vec<bxr.ui.Id>
     hints: bxr.ui.Id
@@ -106,13 +110,36 @@ pub fn Panel.new(mut w: bxr.World, kit: bxr.ui.Kit, guns: [Gun]) -> Panel {
     for s in ["Up", "Down", "Left", "Right", "Reset"] { clicks.push(wide(mut range, s)) }
     range.end()
     let tidy = wide(mut range, "Bring everything back")
+    range.row(bxr.ui.Flow {})
+    let to_sound = wide(mut range, "Sound")
     let back_2 = wide(mut range, "Back")
+    range.end()
+
+    let sound = bxr.ui.Panel.new(large, style)
+    sound.title("Sound")
+    let switches: Vec<bxr.ui.Id> = []
+    let sliders: Vec<bxr.ui.Id> = []
+    for label in ["Music", "Voice", "Effects"] {
+        sound.row(bxr.ui.Flow { gap: 0.018 })
+        let on = sound.toggle(label, true)
+        sound.size(on, .Fixed(0.152), .Fixed(0.052))
+        switches.push(on)
+        let slider = sound.slider(0.0, 10.0, 10.0)
+        sound.size(slider, .Grow, .Fixed(0.052))
+        sliders.push(slider)
+        sound.end()
+    }
+    sound.label("Music starts with a drill")
+    sound.label("The board shows every call")
+    let back_3 = wide(mut sound, "Back")
 
     play.build(mut w, bxr.input.Pose.IDENTITY)
     rack.build(mut w, bxr.input.Pose.IDENTITY)
     range.build(mut w, bxr.input.Pose.IDENTITY)
+    sound.build(mut w, bxr.input.Pose.IDENTITY)
     rack.show(mut w, false)
     range.show(mut w, false)
+    sound.show(mut w, false)
     let holder = bxr.ui.Holder.new(mut w, kit, bxr.ui.HolderStyle { width: WIDTH, rise: play.extent().y * 0.5, fold: true })
     holder.show(mut w, true)
     park_panel(mut holder, false)
@@ -120,7 +147,8 @@ pub fn Panel.new(mut w: bxr.World, kit: bxr.ui.Kit, guns: [Gun]) -> Panel {
     pages.push(move play)
     pages.push(move rack)
     pages.push(move range)
-    Panel { pages, holder, course, tasks, to_guns, to_range, back: [back_1, back_2], far, guns: list, hints, easy, clicks, sights, clean, tidy }
+    pages.push(move sound)
+    Panel { pages, holder, course, tasks, to_guns, to_range, to_sound, back: [back_1, back_2, back_3], switches, sliders, far, guns: list, hints, easy, clicks, sights, clean, tidy }
 }
 
 /// Beside the score on a phone, clear of the targets and the bell.
@@ -130,8 +158,25 @@ priv fn park_panel(mut holder: bxr.ui.Holder, compact: bool) {
     holder.pin_at(bxr.input.Pose { pos, rot: bxr.ui.facing(pos, eye) }, 0.92)
 }
 
+/// The standard panel click has a fixed gain. Keep its touch feedback at every mix level.
+priv fn bench_feedback(mut w: bxr.World, p: bxr.ui.Panel, e: bxr.ui.Event, hand: u32, effects: f32) {
+    let strength: f32 = match e {
+        .Hover(_) => 0.1
+        .Press(_) => 0.25
+        .Slide { .. } => return
+        _ => 0.5
+    }
+    w.haptic(hand, strength, 12.0)
+    if effects <= 0.0 || e is .Press(_) { return }
+    let r = p.rect(e.id())
+    let at = p.point(v3(r.x, r.y, 0.0))
+    if e is .Hover(_) { w.sound(bxr.abi.SND_HOVER, at, 0.15 * effects, 1.0); return }
+    let pitch: f32 = if e is .Toggle { on, .. } { if on { 1.15 } else { 0.9 } } else { 1.0 }
+    w.sound(bxr.abi.SND_CLICK, at, 0.5 * effects, pitch)
+}
+
 /// What was asked of it this frame. `free` hands have nothing in them.
-pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.input.Tracker, free: [bool; 2]) -> Wish {
+pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.input.Tracker, free: [bool; 2], effects: f32) -> Wish {
     let wish: Wish = .None
     let compact = f.mode == bxr.abi.MODE_FLAT && f.half_view().0 < 0.85
     if compact != q.compact {
@@ -161,12 +206,20 @@ pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.inp
         let tip = bxr.ui.fingertip(f, h, i)
         if tip is .Some(at) && f.mode != bxr.abi.MODE_FLAT { event = q.pages[page].poke_from(i, at) }
         if event.is_some() { q.busy[i] = true }
-        if q.hit(h.aim.pos, h.aim.forward()) is .Some(d) { if d < 2.2 { q.busy[i] = true } }
-        if event is .None && q.busy[i] { event = q.pages[page].pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
+        // Coming straight from a distant target, the page's hand takes a few frames to
+        // meet the cursor at the panel. Use the cursor itself for small controls.
+        let flat = f.mode == bxr.abi.MODE_FLAT
+        let aim = if flat { f.sight() } else { h.aim }
+        let way = aim.forward()
+        if q.hit(aim.pos, way) is .Some(d) {
+            let reach = if flat { aim.pos.add(way.scale(d)).distance(h.aim.pos) } else { d }
+            if reach < 2.2 { q.busy[i] = true }
+        }
+        if event is .None && q.busy[i] { event = q.pages[page].pointer_from(i, aim.pos, way, h.select.held) }
         // Keep the real button state off the panel too. A press begun elsewhere can't click on arrival.
         else { let _ = q.pages[page].pointer_from(i, v3(0.0, -50.0, 0.0), math.Vec3.Y.neg(), h.select.held) }
         if event is .Some(e) {
-            q.pages[page].feedback(mut w, e, i.to_u32())
+            bench_feedback(mut w, q.pages[page], e, i.to_u32(), effects)
             let asked = q.wish(mut w, page, e)
             if asked != .None { wish = asked }
         }
@@ -197,7 +250,8 @@ fn Panel.wish(mut q: Panel, mut w: bxr.World, page: u64, e: bxr.ui.Event) -> Wis
                 if id == q.to_guns { q.turn_to(mut w, 1) } else if id == q.to_range { q.turn_to(mut w, 2) }
                 return .None
             }
-            if id == q.back[page - 1] { q.turn_to(mut w, 0); return .None }
+            if id == q.back[page - 1] { q.turn_to(mut w, if page == 3 { 2 } else { 0 }); return .None }
+            if page == 3 { return .None }
             if page == 1 {
                 for i in 0..q.guns.len() { if id == q.guns[i] { return .Bring { gun: i } } }
                 return .None
@@ -210,11 +264,33 @@ fn Panel.wish(mut q: Panel, mut w: bxr.World, page: u64, e: bxr.ui.Event) -> Wis
             if id == q.clicks[4] { return .Zero }
             if id == q.clean { return .Clean }
             if id == q.tidy { return .Tidy }
+            if id == q.to_sound { q.turn_to(mut w, 3) }
             .None
         }
-        .Toggle { id, on } => if page != 2 { .None } else if id == q.hints { .Hints { on } } else if id == q.easy { .Easy { on } } else { .None }
+        .Toggle { id, on } => {
+            if page == 3 {
+                for i in 0..3u64 {
+                    if id == q.switches[i] { return .Volume { channel: i, level: if on { q.last_level[i] } else { 0 } } }
+                }
+            }
+            if page != 2 { .None } else if id == q.hints { .Hints { on } } else if id == q.easy { .Easy { on } } else { .None }
+        }
+        .Slide { id, value } => {
+            if page == 3 {
+                for i in 0..3u64 {
+                    if id == q.sliders[i] { return .Volume { channel: i, level: (value + 0.5).to_u32() } }
+                }
+            }
+            .None
+        }
         _ => .None
     }
+}
+
+fn Panel.set_level(mut q: Panel, i: u64, level: u32) {
+    if level > 0 { q.last_level[i] = level }
+    q.pages[3].set_on(q.switches[i], level > 0)
+    q.pages[3].set_value(q.sliders[i], level.to_f32())
 }
 
 pub fn Panel.set_helpers(mut q: Panel, hints: bool, easy: bool) {

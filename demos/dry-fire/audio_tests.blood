@@ -1,0 +1,272 @@
+/// Count only this frame's events. Older words can remain beyond OUT_EVENTS.
+namespace dry_fire
+
+priv fn Player.emitted(p: Player, event: u32, id: u32 = 0) -> u32 {
+    let n: u32 = 0
+    for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if p.events[at] == event && (id == 0 || p.events[at + 1] == id) { n += 1 }
+    }
+    n
+}
+
+priv fn Player.listen(mut p: Player, frames: u64, id: u32) -> u32 {
+    let n: u32 = 0
+    for _ in 0..frames { p.frame(); n += p.emitted(bxr.abi.EVENT_SOUND, id) }
+    n
+}
+
+test "the marshal waits for a gesture, leaves space for the buzzer and skips instant retries" {
+    let p = player(bxr.abi.MODE_FLAT)
+    assert p.listen(86, 0) == 0 && !p.g.noise.awake
+    p.f.desktop.keys = bxr.abi.KEY_R
+    p.frame()
+    p.f.desktop.keys = 0
+    p.g.begin(mut p.w, .Plates)
+    let wait = p.g.noise.marshal.wait
+    let starts: u32 = 0
+    let calls: u32 = 0
+    let buzzes: u32 = 0
+    for _ in 0..300u64 {
+        p.frame()
+        starts += p.emitted(bxr.abi.EVENT_SONG)
+        if p.emitted(bxr.abi.EVENT_SOUND, wait.id) > 0 {
+            assert p.g.drill.wait > wait.length
+            calls += 1
+        }
+        if p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.ear.buzz) > 0 {
+            assert p.g.noise.marshal.talking <= 0.0
+            buzzes += 1
+        }
+    }
+    assert starts == 1 && calls == 1 && buzzes == 1
+    let six = p.g.noise.marshal.six.id
+    p.g.begin(mut p.w, .Plates)
+    p.run(4)
+    p.g.begin(mut p.w, .Plates)
+    assert p.listen(40, six) == 1
+    p.g.begin(mut p.w, .Plates)
+    assert p.listen(180, six) == 0
+}
+
+test "reload and last life are spoken once while they still apply" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let reload = p.g.noise.marshal.reload.id
+    for action in [0u32, 1, 2] {
+        p.g.begin(mut p.w, .Reload)
+        p.wait_for_it()
+        for i in 0..2u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+        assert p.g.drill.loading()
+        if action == 1 { p.g.seated += 1 }
+        if action == 2 {
+            p.g.guns[0].works.rounds = 3
+            p.g.guns[0].auto = Auto { on: true, fill: true }
+        }
+        assert p.listen(135, reload) == (if action == 0 { 1u32 } else { 0 })
+        if action != 0 { assert p.g.drill.stage == 2 }
+    }
+    p.g.begin(mut p.w, .Rush)
+    p.wait_for_it()
+    let life = p.g.noise.marshal.life.id
+    let complete = p.g.noise.marshal.results[0].id
+    let left: u32 = 0
+    let done: u32 = 0
+    for _ in 0..800u64 {
+        p.frame()
+        if p.emitted(bxr.abi.EVENT_SOUND, life) > 0 { assert p.g.drill.missed == 2; left += 1 }
+        if p.emitted(bxr.abi.EVENT_SOUND, complete) > 0 { assert p.g.drill.phase == .Done; done += 1 }
+    }
+    assert left == 1 && done == 1
+}
+
+test "only the earned medal is called and one course has just one song and one result" {
+    let p = player(bxr.abi.MODE_VR)
+    for (points, medal) in [(0u32, 0u64), (60, 1), (80, 2), (92, 3)] {
+        p.g.drill = Drill { task: .Paper, phase: .Run, worth: points, shots: 10 }
+        let id = p.g.noise.marshal.results[medal].id
+        assert p.listen(180, id) == 1 && p.g.drill.medal.to_u64() == medal
+    }
+    p.g.begin_course(mut p.w)
+    p.run(18)
+    p.f.beat = 3.0
+    p.wait_for_it()
+    for i in 0..6u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done
+    for _ in 0..270u64 {
+        p.frame()
+        assert p.emitted(bxr.abi.EVENT_SONG) == 0 && p.emitted(bxr.abi.EVENT_MUSIC) == 0
+        assert p.g.noise.marshal.talking <= 0.0
+    }
+    assert p.g.drill.task == .Reload && p.g.noise.song.state == .Playing
+    for points in [239u32, 240] {
+        p.g.drill = Drill { task: .Paper, phase: .Run, course: true, points, worth: 100, shots: 10 }
+        let id = if points == 240 { p.g.noise.marshal.master.id } else { p.g.noise.marshal.course.id }
+        assert p.listen(200, id) == 1
+    }
+}
+
+test "a new run cancels an unspoken medal and a late download cannot surprise the next player" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.drill = Drill { task: .Paper, phase: .Run, worth: 100, shots: 10 }
+    p.run(32)
+    assert p.g.noise.marshal.next.id == p.g.noise.marshal.results[3].id
+    p.g.begin(mut p.w, .Table)
+    let stops: u32 = 0
+    for _ in 0..200u64 {
+        p.frame()
+        assert p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.marshal.results[3].id) == 0
+        stops += p.emitted(bxr.abi.EVENT_MUSIC)
+    }
+    assert stops == 1 && p.g.noise.song.state == .Off
+    p.f.beat = 1.5
+    p.run(90)
+    assert p.g.noise.song.state == .Off && p.g.drill.phase == .Run
+}
+
+test "master mute and each of the three levels work independently, including delayed sounds" {
+    let p = player(bxr.abi.MODE_VR)
+    p.w.restore("effects", "4")
+    p.w.restore("voice", "0")
+    p.w.restore("music", "200")
+    p.g.mode = 99
+    p.frame()
+    assert p.g.noise.level == [10u32, 0, 4]
+    let q = p.g.panel.switches[EFFECTS]
+    let slide = p.g.panel.sliders[EFFECTS]
+    assert p.g.panel.pages[3].on(q) && p.g.panel.pages[3].value(slide) == 4.0
+    assert p.g.panel.wish(mut p.w, 3, .Toggle { id: q, on: false }) == Wish.Volume { channel: EFFECTS, level: 0 }
+    p.g.panel.set_level(EFFECTS, 0)
+    assert p.g.panel.wish(mut p.w, 3, .Toggle { id: q, on: true }) == Wish.Volume { channel: EFFECTS, level: 4 }
+    assert p.g.panel.wish(mut p.w, 3, .Slide { id: slide, value: 5.8 }) == Wish.Volume { channel: EFFECTS, level: 6 }
+    let wait = p.g.noise.marshal.wait.id
+    p.g.begin(mut p.w, .Reload)
+    assert p.listen(28, wait) == 0 && p.g.noise.song.state == .Loading
+    p.f.beat = 0.5
+    p.frame()
+    p.g.noise.blast(v3(0.0, 1.0, -45.0), 1.5)
+    p.f.choices.volume = 0.0
+    p.frame()
+    assert p.emitted(bxr.abi.EVENT_VOLUME) == 1 && p.g.noise.song.level == 0.0
+    p.f.choices.volume = 0.5
+    let boom = p.g.noise.ear.boom
+    assert p.listen(30, boom) == 0 && p.g.noise.song.level > 0.0
+    p.g.noise.level = [0, 10, 0]
+    p.g.begin(mut p.w, .Rush)
+    assert p.listen(35, wait) == 1 && p.g.noise.song.state == .Ready
+    p.g.noise.level[MUSIC] = 7
+    p.frame()
+    assert p.emitted(bxr.abi.EVENT_SONG) == 1 && p.g.noise.song.from > 0.0
+    p.f.beat = 1.0
+    p.frame()
+    p.f.beat = bxr.abi.NO_BEAT
+    p.frame()
+    assert p.g.noise.song.state == .Off
+    assert p.listen(300, 0) == 0
+}
+
+test "gong echoes keep their distance and simultaneous hits sound once" {
+    let p = player(bxr.abi.MODE_VR)
+    for i in 0..3u64 {
+        let at = p.g.targets.gongs[i].middle()
+        let id = if i == 2 { p.g.noise.foley.echo } else { p.g.noise.foley.ring }
+        let rng = p.g.rng
+        let r = p.g.guns[0].arm.round
+        for _ in 0..4u64 { p.g.flight.fire(r, at.add(v3(0.0, 0.0, 1.0)), math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng) }
+        let heard: u32 = 0
+        for f in 0..24u64 {
+            p.frame()
+            for j in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+                let b = j * bxr.abi.EVENT_STRIDE
+                if p.events[b] != bxr.abi.EVENT_SOUND || p.events[b + 1] != id { continue }
+                assert f.to_f32() * DT >= -at.z / SPEED_OF_SOUND
+                assert f.to_f32() * DT < -at.z / SPEED_OF_SOUND + 0.04
+                assert std.f32.from_bits(p.events[b + 7]) >= 9.0
+                heard += 1
+            }
+        }
+        assert heard == 1
+    }
+}
+
+test "an empty click and a refill have one distinct sound at each stop" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    p.g.guns[0].works.rounds = 0
+    p.g.guns[0].works.chamber[0] = EMPTY
+    let hammer = p.g.noise.foley.hammer
+    p.f.hands[1].trigger = 1.0
+    assert p.listen(30, hammer) == 1
+    p.f.hands[1].trigger = 0.0
+    p.run(10)
+    p.g.guns[0].auto = Auto { on: true, fill: true }
+    let latch: u32 = 0
+    let slide: u32 = 0
+    let snap: u32 = 0
+    for _ in 0..120u64 {
+        p.frame()
+        latch += p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.foley.latch)
+        slide += p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.foley.slide)
+        snap += p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.foley.snap)
+    }
+    assert latch == 1
+    assert slide == 1
+    assert snap == 1
+    assert p.g.guns[0].shots == 0
+    p.f.hands[1].trigger = 1.0
+    for _ in 0..15u64 {
+        p.frame()
+        assert p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.foley.slide) + p.emitted(bxr.abi.EVENT_SOUND, p.g.noise.foley.snap) == 0
+    }
+    assert p.g.guns[0].shots == 1
+}
+
+test "turning effects down softens the bench controls without taking away touch" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.g.panel.turn_to(mut p.w, 3)
+    p.run(2)
+    let r = p.g.panel.pages[3].rect(p.g.panel.switches[VOICE])
+    let at = p.g.panel.pages[3].point(v3(r.x, r.y, 0.0))
+    p.point(at)
+    p.run(3)
+    for level in [4u32, 0] {
+        p.g.noise.level[EFFECTS] = level
+        let clicks: u32 = 0
+        let buzzes: u32 = 0
+        for down in [1.0f32, 0.0] {
+            p.f.hands[1].trigger = down
+            p.frame()
+            buzzes += p.emitted(bxr.abi.EVENT_HAPTIC, 1)
+            for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+                let b = i * bxr.abi.EVENT_STRIDE
+                if p.events[b] != bxr.abi.EVENT_SOUND || p.events[b + 1] != bxr.abi.SND_CLICK { continue }
+                assert (std.f32.from_bits(p.events[b + 2]) - 0.2).abs() < 0.001
+                clicks += 1
+            }
+        }
+        assert clicks == (if level == 0 { 0u32 } else { 1 })
+        assert buzzes >= 1
+    }
+}
+
+test "a quick jump from a distant target to the voice switch uses the cursor on the page" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.g.panel.turn_to(mut p.w, 3)
+    p.run(2)
+    let r = p.g.panel.pages[3].rect(p.g.panel.switches[VOICE])
+    let at = p.g.panel.pages[3].point(v3(r.x, r.y, 0.0))
+    p.point(at)
+    // For the first frame the simulated hand still meets the cursor far beyond the panel.
+    let aim = p.f.hands[1].aim
+    let from = p.f.head.pos.add(v3(0.14, -0.08, -0.2))
+    let far = p.f.head.pos.add(aim.forward().scale(9.0))
+    p.f.hands[1].aim = bxr.input.Pose { pos: from, rot: bxr.anim.look_rotation(far.sub(from), math.Vec3.Y) }
+    p.f.hands[1].trigger = 1.0
+    p.frame()
+    p.f.hands[1].aim = aim
+    p.f.hands[1].trigger = 0.0
+    p.run(3)
+    assert p.g.noise.level == [10u32, 0, 10]
+    assert p.w.saved_number("voice", 10) == 0
+    assert p.g.drill.phase == .Idle
+}
