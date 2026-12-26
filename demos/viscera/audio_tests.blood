@@ -1,0 +1,292 @@
+namespace viscera
+
+priv fn events(p: Player, kind: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        if p.s.events[i * bxr.abi.EVENT_STRIDE] == kind { n += 1 }
+    }
+    n
+}
+
+priv fn song_from(p: Player) -> f32 {
+    assert events(p, bxr.abi.EVENT_SONG) == 1
+    for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if p.s.events[at] == bxr.abi.EVENT_SONG {
+            assert f32.from_bits(p.s.events[at + 2]) == 120.0
+            return f32.from_bits(p.s.events[at + 5])
+        }
+    }
+    assert false
+    0.0
+}
+
+priv fn heard(p: Player, sound: u32) -> u32 { p.s.heard(bxr.abi.EVENT_SOUND, sound) }
+
+test "the three sound choices survive a visit and respect a previous mute" {
+    let p = back([("sounds", "0")])
+    assert !p.g.set.sounds && !p.g.set.voice && p.g.set.music
+    press(mut p, .OpenSettings)
+    press(mut p, .Voice)
+    press(mut p, .Music)
+    assert (p.w.saved("voice") ?? "") == "1" && (p.w.saved("sounds") ?? "") == "0" && (p.w.saved("music") ?? "") == "0"
+    press(mut p, .Sounds)
+    press(mut p, .Voice)
+    recall(mut p.g, mut p.w)
+    assert p.g.set.sounds && !p.g.set.voice && !p.g.set.music
+    let q = back([("sounds", "0"), ("voice", "1")])
+    assert q.g.set.voice && !q.g.set.sounds && q.g.set.music
+}
+
+test "one opening call per round in all modes, none for the demonstration, no chatter on retry" {
+    for mode in MODES {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        let first = p.g.audio.lines[READY]
+        launch(mut p.g, mut p.w, Throw {}, true)
+        frame(mut p)
+        assert heard(p, first) == 0 && p.g.audio.caption.letters(p.w) == 0
+        play(mut p.g, mut p.w, p.f, mode)
+        let n: u32 = 0
+        for _ in 0..260u64 {
+            frame(mut p)
+            if heard(p, first) == 0 { continue }
+            n += heard(p, first)
+            assert p.g.flock.whole() > 0 && p.g.audio.caption.letters(p.w) == 9
+            assert p.g.audio.speaking > p.g.time
+        }
+        assert n == 1
+        play(mut p.g, mut p.w, p.f, mode)
+        launch(mut p.g, mut p.w, Throw {}, false)
+        frame(mut p)
+        assert heard(p, first) == 0 && p.g.audio.caption.letters(p.w) == 0
+    }
+}
+
+test "a cluster of mines warns once, never for a vial, and warnings still read with voice muted" {
+    let p = practice(-0.7, 0.7)
+    p.g.set.voice = false
+    launch(mut p.g, mut p.w, Throw { kind: VIAL }, false)
+    frame(mut p)
+    assert heard(p, p.g.audio.mine) == 0 && heard(p, bxr.abi.SND_HOVER) == 1
+    for _ in 0..6u64 { launch(mut p.g, mut p.w, Throw { kind: MINE }, false) }
+    frame(mut p)
+    assert heard(p, p.g.audio.mine) == 1 && heard(p, p.g.audio.lines[ALERT]) == 0
+    assert p.g.audio.caption.letters(p.w) == 12 && p.g.audio.speaking == 0.0
+    for _ in 0..135u64 { frame(mut p) }
+    assert p.g.audio.caption.letters(p.w) == 0
+    p.g.set.voice = true
+    launch(mut p.g, mut p.w, Throw { kind: MINE }, false)
+    frame(mut p)
+    assert heard(p, p.g.audio.mine) == 1 && heard(p, p.g.audio.lines[ALERT]) == 0
+    p.g.time += 9.0
+    p.g.set.sounds = false
+    launch(mut p.g, mut p.w, Throw { kind: MINE }, false)
+    frame(mut p)
+    assert heard(p, p.g.audio.mine) == 0 && heard(p, p.g.audio.lines[ALERT]) == 1
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    assert p.g.audio.caption.letters(p.w) == 0
+}
+
+test "crossed blades share a swish, then the other blade can answer on its own" {
+    let p = practice(-0.6, 0.6)
+    let wind = p.g.audio.wind
+    across(mut p, 0, 0.6)
+    across(mut p, 1, -0.6)
+    frame(mut p)
+    assert heard(p, wind[0]) == 1 && heard(p, wind[1]) == 0
+    across(mut p, 1, 0.5)
+    frame(mut p)
+    assert heard(p, wind[1]) == 0
+    for _ in 0..7u64 { frame(mut p) }
+    across(mut p, 0, -0.6)
+    across(mut p, 1, -0.5)
+    frame(mut p)
+    assert heard(p, wind[0]) == 0 && heard(p, wind[1]) == 1
+    for _ in 0..21u64 { frame(mut p) }
+    p.f.hands[1].tracked = 0
+    frame(mut p)
+    across(mut p, 1, 0.6)
+    frame(mut p)
+    assert heard(p, wind[1]) == 0
+    p.g.set.sounds = false
+    across(mut p, 1, -0.6)
+    frame(mut p)
+    assert heard(p, wind[1]) == 0
+}
+
+test "a row has one contact, gold has its own chime and four targets earn a captioned reward" {
+    let p = practice(-0.7, -0.65)
+    for x in [-0.5f32, -0.25, 0.0, 0.25] { let _ = target(mut p, x) }
+    across(mut p, 1, 0.62)
+    frame(mut p)
+    assert p.g.round.cut == 4 && heard(p, bxr.abi.SND_SLICE) == 1
+    let count: u32 = 0
+    for _ in 0..36u64 {
+        frame(mut p)
+        count += heard(p, p.g.audio.lines[SWEEP])
+    }
+    assert count == 1 && p.g.audio.caption.letters(p.w) == 11
+    let q = practice(-0.7, -0.5)
+    for x in [-0.2f32, 0.2] { let _ = target(mut q, x, STONE) }
+    across(mut q, 1, 0.6)
+    frame(mut q)
+    assert q.g.round.double > 0.0 && q.g.round.cut == 2 && heard(q, q.g.audio.gold) == 1
+    assert heard(q, bxr.abi.SND_SLICE) == 0 && heard(q, bxr.abi.SND_CHIME) == 0
+}
+
+test "two hands striking together keep both target sounds and share one blade attack" {
+    let p = practice(-0.7, 0.7)
+    let _ = target(mut p, -0.38, LUNGS)
+    let _ = target(mut p, 0.38, LEG)
+    across(mut p, 0, -0.08)
+    across(mut p, 1, 0.08)
+    frame(mut p)
+    assert p.g.round.cut == 2
+    assert heard(p, p.g.sounds[S_WHEEZE]) == 1 && heard(p, p.g.sounds[S_CRUNCH]) == 1
+    for i in 0..2u64 { assert p.s.heard(bxr.abi.EVENT_HAPTIC, i.to_u32()) == 1 }
+    assert heard(p, bxr.abi.SND_SLICE) == 1 && heard(p, bxr.abi.SND_CHIME) <= 1
+}
+
+test "a loose piece cannot take the sound of the next scoring cut" {
+    let p = practice(-0.9, -0.65)
+    let piece = target(mut p, -0.32, LUNGS)
+    p.g.flock.all[piece].cuts = 1
+    p.g.flock.all[piece].one = Plane { n: math.Vec3.Y, cuts: true }
+    let _ = target(mut p, 0.25, LEG)
+    across(mut p, 1, 0.65)
+    frame(mut p)
+    assert p.g.round.cut == 1 && p.g.flock.all[piece].cuts == 2
+    assert heard(p, p.g.sounds[S_CRUNCH]) == 1 && heard(p, bxr.abi.SND_SLICE) == 1
+}
+
+test "two high combos on the same frame earn both bonuses and one call for the longer swing" {
+    let p = practice(-0.7, 0.7)
+    for i in 0..2u64 {
+        for _ in 0..(4u64 + i) { let _ = p.g.round.slice(HEART, i, 0.5) }
+        p.g.round.chains[i].since = 1.0
+    }
+    let was = p.g.round.score
+    frame(mut p)
+    assert p.g.round.score == was + 32 + 50 && heard(p, p.g.audio.lines[SURGICAL]) == 1
+    assert heard(p, bxr.abi.SND_CHIME) == 1 && heard(p, p.g.audio.lines[SWEEP]) == 0
+}
+
+test "only a full giant earns the curtain call" {
+    for n in [11u32, 12] {
+        let q = practice(-0.7, 0.7)
+        q.g.audio.opening = false
+        let k = giant(mut q)
+        q.g.round.hacks = n
+        fell(mut q.g, mut q.w, k)
+        frame(mut q)
+        assert heard(q, q.g.audio.lines[BOW]) == (if n == HACKS { 1 } else { 0 })
+    }
+}
+
+test "the band ducks for one line, waits through pause and countdown and forgets the beat on restart" {
+    let p = practice(-0.7, 0.7)
+    p.f.beat = 19.0
+    frame(mut p)
+    let loud = p.g.audio.level
+    launch(mut p.g, mut p.w, Throw {}, false)
+    frame(mut p)
+    assert p.g.audio.level < loud && events(p, bxr.abi.EVENT_VOLUME) == 1
+    for _ in 0..110u64 { frame(mut p) }
+    assert p.g.audio.level == loud
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    assert p.g.audio.tune == .Off && p.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    p.f.beat = bxr.abi.NO_BEAT
+    set_paused(mut p.g, mut p.w, false)
+    for _ in 0..250u64 {
+        frame(mut p)
+        if !p.g.pause.still() { break }
+        assert events(p, bxr.abi.EVENT_SONG) == 0
+    }
+    assert !p.g.pause.still() && song_from(p) == 19.0
+    p.f.beat = 20.0
+    frame(mut p)
+    play(mut p.g, mut p.w, p.f, .Calm)
+    frame(mut p)
+    assert song_from(p) == 0.0
+    finish(mut p.g, mut p.w)
+    frame(mut p)
+    assert events(p, bxr.abi.EVENT_SONG) == 0 && events(p, bxr.abi.EVENT_MUSIC) == 1 && p.g.audio.tune == .Lobby
+}
+
+test "the last fill leads into just one new downbeat, even when the last frame was missed" {
+    for beat in [127.9f32, bxr.abi.NO_BEAT] {
+        let p = practice(-0.7, 0.7)
+        p.f.beat = 127.4
+        frame(mut p)
+        assert events(p, bxr.abi.EVENT_SONG) == 0
+        p.f.beat = beat
+        let before = std.perf.heap_allocs()
+        frame(mut p)
+        assert std.perf.heap_allocs() == before
+        assert song_from(p) == 0.0
+        p.f.beat = bxr.abi.NO_BEAT
+        for _ in 0..6u64 {
+            frame(mut p)
+            assert events(p, bxr.abi.EVENT_SONG) == 0
+        }
+        p.f.beat = 0.5
+        frame(mut p)
+        assert p.g.audio.tune == .House && p.g.audio.from == 0.5
+    }
+}
+
+test "a silent mine call has a readable board, out of the action and gone with the round" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_AR, bxr.abi.MODE_FLAT] {
+        let p = player(mode, 1.6)
+        start(mut p, .PlayCalm)
+        p.g.set.voice = false
+        p.g.set.sounds = false
+        launch(mut p.g, mut p.w, Throw { kind: MINE }, false)
+        frame(mut p)
+        assert heard(p, p.g.audio.lines[ALERT]) == 0 && p.g.audio.caption.letters(p.w) == 12
+        for aspect in [0.46f32, 2.16] {
+            p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, aspect, 0.05, 300.0)
+            frame(mut p)
+            for e in p.g.audio.board {
+                assert p.w.shown(e) && !p.w.pickable(e)
+                let side = p.w.scale(e)
+                if mode == bxr.abi.MODE_FLAT {
+                    let (half, tall) = p.f.half_view()
+                    let at = p.w.pos(e).sub(p.f.head.pos)
+                    assert at.y < -0.7 * tall && at.y - side.y * BOARD_TALL * 0.5 > at.z * tall
+                    assert side.x * BOARD_WIDE < -2.0 * at.z * half
+                } else {
+                    assert p.w.pos(e).y - side.y * BOARD_TALL * 0.5 > p.g.sign.pos.y + SIGN_OVER * p.g.sign_scale
+                }
+            }
+        }
+        finish(mut p.g, mut p.w)
+        frame(mut p)
+        assert p.g.audio.caption.letters(p.w) == 0
+        for e in p.g.audio.board { assert !p.w.shown(e) }
+    }
+}
+
+test "a missing song falls back once to the old arrangement and a muted round stays muted" {
+    let p = practice(-0.7, 0.7)
+    p.f.beat = bxr.abi.NO_BEAT
+    p.f.dt = 0.0
+    for _ in 0..18u64 { frame(mut p) }
+    assert p.g.audio.tune == .House
+    let n: u32 = 0
+    p.f.dt = 0.1
+    for _ in 0..56u64 {
+        frame(mut p)
+        n += events(p, bxr.abi.EVENT_MUSIC)
+        assert events(p, bxr.abi.EVENT_SONG) == 0
+    }
+    assert n == 1 && p.g.audio.tune == .Backup
+    p.g.set.music = false
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    play(mut p.g, mut p.w, p.f, .Timed)
+    frame(mut p)
+    assert events(p, bxr.abi.EVENT_SONG) == 0 && events(p, bxr.abi.EVENT_MUSIC) == 0
+}

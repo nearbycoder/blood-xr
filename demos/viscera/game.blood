@@ -51,9 +51,8 @@ pub struct Game {
     stain: f32
     stained: u32
     skin: bxr.MaterialId
-    /// Seconds until each blade can hit a giant again, and until it can be heard in the air again.
+    /// Seconds until each blade can hit a giant again.
     rests: [f32; 2]
-    air: [f32; 2]
     /// Seconds for which the blades go on playing by themselves, and whether they have in this round.
     shows: f32
     shown: bool
@@ -125,7 +124,7 @@ pub struct Game {
     second: bool
     /// Seconds until another splash may be heard.
     hush: f32
-    tune: u32
+    audio: Audio
 }
 
 /// Some steel always shows, or a blade would be a red stick.
@@ -234,6 +233,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     news.show(mut w, false)
     times.show(mut w, false)
 
+    let audio = Audio.new(mut w, ui, style, place.board)
     let sounds = [
         w.load_sound(WET_ONE), w.load_sound(WET_TWO), w.load_sound(WET_THREE), w.load_sound(CRUNCH), w.load_sound(SPLAT)
         w.load_sound(GULP), w.load_sound(LUB), w.load_sound(DUB), w.load_sound(HISS)
@@ -241,13 +241,13 @@ pub fn setup(mut w: bxr.World) -> Game {
     ]
     Game {
         stage: .Menu, round: Round.new(.Classic, 1), best: [0; 4], total: 0, before: 0, counted: true, set: Settings {}, pause: bxr.play.Pause.new(1.25), wish: .None, rounds: 0, ending: 0.0, hits: bxr.play.Impact.new(7.0, 7.0)
-        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
+        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
         strikes: Vec.with_capacity<Strike>(2 * PIECES)
         mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
         field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), warnings, gore, looks, place, crowd, menu, idle: 0.4
         steels, wields: 0, knives, handles, guards, streaks, glows: bxr.play.Glows.new(mut w, 4, true)
         score, line, clock, big, news, news_age: 9.0, news_low: false, times, called, told_act: 1, told_want: NOTHING, told_times: 1, pops, told: (NOTHING, 0, 0, 0), sign: here, sign_scale: 1.0
-        sounds, turn: 0, beat: 0.5, second: false, hush: 0.0, tune: 99
+        sounds, turn: 0, beat: 0.5, second: false, hush: 0.0, audio
     }
 }
 
@@ -299,10 +299,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.round.step(now, dt, g.flock.whole() == 0)
         while g.round.next() is .Some(t) { launch(mut g, mut w, t, false) }
         let elapsed = dt
+        let longest = Combo { hand: 0, count: 0, bonus: 0 }
         while g.round.combo(elapsed) is .Some(c) {
             combo(mut g, mut w, c)
+            if c.count > longest.count { longest = c }
             elapsed = 0.0
         }
+        // Both hands bank their swings. A single chime and call are enough for the pair.
+        if longest.count > 0 { reward(mut g, mut w, longest) }
     } else if g.stage == .Menu && g.menu.screens.screen == .Main {
         show_off(mut g, mut w, dt)
     }
@@ -337,6 +341,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.glows.step(mut w, f.head.pos, dt)
     light(mut g, mut w)
     draw_words(mut g, mut w, f, dt)
+    caption(mut g, mut w, f)
+    conduct(mut g, mut w, f.beat, dt)
     listen(mut g, mut w, dt)
 }
 
@@ -465,6 +471,8 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.gore.amount = g.set.amount()
     g.set.calm = w.saved_number("calm light", 0) == 1
     g.set.sounds = w.saved_number("sounds", 1) == 1
+    // Keep voices off on an older save that muted sounds. After the first choice they are independent.
+    g.set.voice = w.saved_number("voice", if g.set.sounds { 1 } else { 0 }) == 1
     g.set.music = w.saved_number("music", 1) == 1
     g.total = w.saved_number("cuts", 0)
     let steel = std.num.min(w.saved_number("blade", 0), 3)
@@ -480,11 +488,11 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
     w.save("blood", "${s.blood}")
     w.save("calm light", if s.calm { "1" } else { "0" })
     w.save("sounds", if s.sounds { "1" } else { "0" })
+    w.save("voice", if s.voice { "1" } else { "0" })
     w.save("music", if s.music { "1" } else { "0" })
     w.save("blade", "${s.steel}")
     g.menu.show_settings(s)
     g.menu.show_steels(mut w, s.steel, g.total)
-    play_music(mut g, mut w)
 }
 
 /// Turning the setting down in a pause also dismisses the spray that was in the air.
@@ -534,7 +542,6 @@ fn to_menu(mut g: Game, mut w: bxr.World) {
     clear_air(mut g, mut w)
     settle_place(mut g, mut w)
     g.menu.open(mut w, .Main)
-    play_music(mut g, mut w)
 }
 
 priv fn clear_air(mut g: Game, mut w: bxr.World) {
@@ -547,6 +554,7 @@ priv fn clear_air(mut g: Game, mut w: bxr.World) {
     g.big.show(mut w, false)
     g.news.show(mut w, false)
     g.news_age = 9.0
+    g.audio.clear(mut w)
     g.hits.reset()
 }
 
@@ -622,13 +630,17 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
     g.ending = 0.0
     g.wet = [0.0; 2]
     g.rests = [0.0; 2]
-    g.air = [0.0; 2]
+    g.beat = 0.5
+    g.second = false
+    g.hush = 0.0
+    g.audio.opening = true
+    g.audio.restart = true
+    g.audio.from = 0.0
     clear_air(mut g, mut w)
     g.gore.wash()
     g.crowd.wash()
     stand_here(mut g, mut w, f)
     g.menu.open(mut w, .None)
-    play_music(mut g, mut w)
     w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, 1.4, -1.5)), 0.35 * volume(g), 0.75)
 }
 
@@ -638,6 +650,7 @@ pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     if g.stage != .Playing { return }
     if on {
         g.pause.stop()
+        g.audio.clear(mut w)
         g.glows.clear()
         g.big.show(mut w, false)
         g.menu.open(mut w, .Pause)
@@ -667,7 +680,6 @@ fn finish(mut g: Game, mut w: bxr.World) {
     g.menu.show_result(mut w, g.round, g.best[g.round.mode.index()], better, g.before, g.total)
     g.menu.open(mut w, .Results)
     g.crowd.applaud(if better && g.round.score > 0 { 1.0 } else { 0.4 })
-    play_music(mut g, mut w)
     w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, 1.4, -1.5)), 0.5 * volume(g), if better { 1.0 } else { 0.7 })
 }
 
@@ -695,6 +707,7 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .Flood => { g.set.blood = 2; keep_settings(mut g, mut w) }
         .CalmLight => { g.set.calm = !g.set.calm; keep_settings(mut g, mut w) }
         .Sounds => { g.set.sounds = !g.set.sounds; keep_settings(mut g, mut w) }
+        .Voice => { g.set.voice = !g.set.voice; keep_settings(mut g, mut w) }
         .Music => { g.set.music = !g.set.music; keep_settings(mut g, mut w) }
         .Resume => { set_paused(mut g, mut w, false) }
         .KeepPlaying => { set_paused(mut g, mut w, false) }
@@ -888,10 +901,8 @@ priv fn cut_all(mut g: Game, mut w: bxr.World, dt: f32) {
     for i in 0..2u64 {
         let b = g.blades[i]
         g.rests[i] = larger(g.rests[i] - dt, 0.0)
-        g.air[i] = larger(g.air[i] - dt, 0.0)
-        if b.live && b.swept && b.speed > 3.4 && b.swing > 0.16 && g.air[i] <= 0.0 {
-            g.air[i] = 0.24
-            w.sound(bxr.abi.SND_WHOOSH, at_home(g, b.tip), (0.13 + 0.40 * unit((b.speed - 3.4) / 6.0)) * volume(g), 0.8 + 0.5 * unit(b.speed / 11.0))
+        if b.live && b.swept && b.speed > 3.4 && b.swing > 0.16 {
+            swish(mut g, mut w, i, at_home(g, b.tip), b.speed)
         }
         if !b.live || !b.swept || b.speed < CUTS_AT { continue }
         for k in 0..PIECES {
@@ -934,7 +945,8 @@ fn volume(g: Game) -> f32 { if g.set.sounds { 1.0 } else { 0.0 } }
 priv fn say(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3, gain: f32, pitch: f32, carries: f32 = 1.0) {
     g.turn += 1
     let bend = 0.92 + 0.16 * bxr.geo.unit(bxr.geo.hash2(3, g.turn.to_i32(), 7))
-    let loud = gain * volume(g)
+    let wet = which <= S_GULP || (which >= S_DEEP && which <= S_WHEEZE)
+    let loud = gain * volume(g) * if wet && g.set.blood == 0 { 0.35 } else { 1.0 }
     if loud > 0.004 { w.sound(g.sounds[which], at, loud, pitch * bend, carries) }
 }
 
@@ -1009,6 +1021,7 @@ fn fell(mut g: Game, mut w: bxr.World, k: u64) {
         g.flock.all[k].show = true
         return
     }
+    if hits >= HACKS { call_out(mut g, mut w, BOW) }
     let share = hits.to_f32() / HACKS.to_f32()
     let place = at_home(g, p.pos)
     g.flock.shatter(k, 4 + (5.0 * share).to_u64())
@@ -1074,10 +1087,19 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
     g.wet[hand] = smaller(g.wet[hand] + 0.11 * about.blood * share * smaller(g.gore.amount + 0.3, 1.3), wet_limit(g))
     let hard = unit(motion.length() / 6.0)
     stain(mut g, 0.022 * about.blood * share)
-    let (own, loud, pitch) = sound_of(was.kind)
-    say(mut g, mut w, S_WET + g.turn % 3, place, 0.40 + 0.35 * hard, 1.18 - about.size * 1.1)
-    say(mut g, mut w, own, place, loud * (0.45 + 0.55 * hard) * if whole { 1.0 } else { 0.5 }, pitch)
-    w.sound(bxr.abi.SND_SLICE, place, (0.10 + 0.26 * hard) * volume(g), 0.9 + 0.3 * hard)
+    // Keep the sound of each target on its own side. Simultaneous cuts share the rush
+    // of steel, and a fragment doesn't drown out the next whole target.
+    let slash = was.kind != STONE && whole && g.time >= g.audio.slash
+    if was.kind != STONE && (slash || g.time >= g.audio.contact[hand]) {
+        g.audio.contact[hand] = g.time + 0.085
+        let (own, loud, pitch) = sound_of(was.kind)
+        say(mut g, mut w, own, place, loud * (0.45 + 0.55 * hard) * if whole { 1.0 } else { 0.5 }, pitch)
+    }
+    if slash {
+        g.audio.slash = g.time + 0.065
+        say(mut g, mut w, S_WET + g.turn % 3, place, 0.40 + 0.35 * hard, 1.18 - about.size * 1.1)
+        w.sound(bxr.abi.SND_SLICE, place, (0.10 + 0.26 * hard) * volume(g), 0.9 + 0.3 * hard)
+    }
     // What is already cut gives way, so it holds nothing up.
     g.hits.hit(mut w, bxr.play.Hit { at: place, hand: hand.to_u32(), hard: if whole { hard } else { 0.0 }, heavy: .Some(about.size * 2.0), hold: if whole { 1.0 } else { 0.0 } })
     if !whole {
@@ -1099,7 +1121,7 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
     }
     if gain.points == 0 { return }
     if gain.critical {
-        w.sound(bxr.abi.SND_CHIME, place, 0.28 * volume(g), 1.5)
+        if slash { w.sound(bxr.abi.SND_CHIME, place, 0.28 * volume(g), 1.5) }
         g.glows.flash(place, was.size * 2.2, v3(1.0, 0.80, 0.50), 0.5, 0.22)
         g.crowd.applaud(0.22)
         g.gore.burst(place, turn.mul_vec3(motion.normalize_or_zero()), 3.4, 0.5, (16.0 * g.gore.amount).to_u64(), 0.008)
@@ -1113,7 +1135,14 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
         _ => if points > gain.points { ("Sweep +", BRASS) } else if gain.critical { ("Dead centre +", BRASS) } else { ("+", BONE_WHITE) }
     }
     if !regular {
-        w.sound(bxr.abi.SND_CHIME, place, 0.45 * volume(g), if was.kind == BEATING { 0.6 } else { 1.12 })
+        if was.kind == STONE {
+            if g.set.sounds && g.time >= g.audio.reward {
+                g.audio.reward = g.time + 0.5
+                w.sound(g.audio.gold, place, 0.52, 1.0, 2.0)
+            }
+        } else {
+            w.sound(bxr.abi.SND_CHIME, place, 0.45 * volume(g), if was.kind == BEATING { 0.6 } else { 1.12 })
+        }
         g.glows.flash(place, was.size * 3.4, if was.kind == STONE { v3(1.0, 0.62, 0.12) } else { v3(1.0, 0.12, 0.10) }, 0.5, 0.4)
     }
     let tall: f32 = if gain.critical { 2.7 } else { 2.2 }
@@ -1191,14 +1220,20 @@ priv fn burst(mut g: Game, mut w: bxr.World, p: Piece, at: math.Vec3, loss: u32)
 priv fn combo(mut g: Game, mut w: bxr.World, c: Combo) {
     let at = g.last_cut[c.hand].add(v3(0.0, 0.16, 0.0))
     let words = match c.count { 3 => "Triple +", 4 => "Four cuts +", 5 => "Five cuts +", _ => "Combo +" }
-    let tall = 2.8 + 0.4 * smaller(c.count.to_f32() - 3.0, 4.0)
+    let step = smaller(c.count.to_f32() - 3.0, 4.0)
+    let tall = 2.8 + 0.4 * step
     g.pops.count(mut w, clear_of_sign(g, at, words.len() + 3, tall), words, c.bonus.to_i64(), bxr.ui.Pop { degrees: tall, color: 0xff8a5c, same: c.hand.to_u32() + 2 })
     g.crowd.applaud(0.15 + 0.17 * smaller(c.count.to_f32() - 2.0, 5.0))
-    if c.count >= FOUNTAIN { gasp(mut g, mut w, 0.4, 1.25) }
+    if c.count >= FOUNTAIN { g.gore.fountain(0.7 + 0.45 * step) }
+}
+
+priv fn reward(mut g: Game, mut w: bxr.World, c: Combo) {
+    let at = g.last_cut[c.hand].add(v3(0.0, 0.16, 0.0))
     let step = smaller(c.count.to_f32() - 3.0, 4.0)
     w.sound(bxr.abi.SND_CHIME, at, 0.55 * volume(g), 0.84 * std.f32.exp2(step / 6.0))
     if c.count >= FOUNTAIN {
-        g.gore.fountain(0.7 + 0.45 * step)
+        call_out(mut g, mut w, if c.count == FOUNTAIN { SWEEP } else { SURGICAL })
+        gasp(mut g, mut w, 0.4, 1.25)
         say(mut g, mut w, S_GULP, at_home(g, WELL), 1.0, 0.7)
         say(mut g, mut w, S_SPLAT, at_home(g, WELL), 1.0, 0.6)
     }
@@ -1231,15 +1266,27 @@ fn launch(mut g: Game, mut w: bxr.World, t: Throw, show: bool) {
     let i = g.flock.throw(if show { far } else { l }, t)
     g.flock.all[i].show = show
     let at = at_home(g, g.flock.all[i].pos)
-    if show { return }
-    say(mut g, mut w, S_GULP, at, if deadly(t.kind) { 0.25 } else { 0.42 }, 1.25 - trait_of(t.kind).size * 1.6)
+    if show || g.pause.still() || g.round.over { return }
+    if t.kind == MINE {
+        call_out(mut g, mut w, ALERT)
+        if g.set.sounds && g.time >= g.audio.warning {
+            g.audio.warning = g.time + 0.75
+            w.sound(g.audio.mine, at, 0.55, 0.92, 2.8)
+        }
+    } else if g.audio.opening && !deadly(t.kind) {
+        call_out(mut g, mut w, READY)
+    }
+    g.audio.opening = false
+    if g.time >= g.audio.rising {
+        g.audio.rising = g.time + 0.07
+        say(mut g, mut w, S_GULP, at, if deadly(t.kind) { 0.25 } else { 0.42 }, 1.25 - trait_of(t.kind).size * 1.6)
+    }
     if t.big {
         w.sound(bxr.abi.SND_WHOOSH, at, 0.5 * volume(g), 0.5)
         gasp(mut g, mut w, 0.35, 1.0)
         tell(mut g, mut w, if g.round.last_one { "12 hits to finish" } else { "Hack it 12 times!" }, 0xff8a5c)
         g.news_low = true
     }
-    if t.kind == MINE { w.sound(bxr.abi.SND_BEAT, at, 0.4 * volume(g), 2.0) }
     if t.kind == VIAL { w.sound(bxr.abi.SND_HOVER, at, 0.5 * volume(g), 1.7) }
     // It brings some of the well with it.
     let rise = g.flock.all[i].vel
@@ -1271,7 +1318,7 @@ priv fn fly(mut g: Game, mut w: bxr.World, l: Field, dt: f32) {
         }
         if fate == .Lands {
             g.gore.floor_mark(at, p.size * g.gore.rng.range(1.9, 2.9) * smaller(0.55 + 0.45 * g.gore.amount, 1.2))
-            if !p.show { say(mut g, mut w, S_SPLAT, at, 0.4, 1.0) }
+            if !p.show { land(mut g, mut w, at, 0.4, 1.0) }
         }
         if fate == .Missed && !p.show && g.stage == .Playing && g.round.drop(p.kind) {
             w.sound(bxr.abi.SND_FAIL, at, 0.42 * volume(g), 1.0)
@@ -1528,28 +1575,23 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
 
 // ── Sound ──────────────────────────────────────────────────────────────────────────────────────
 
-fn play_music(mut g: Game, mut w: bxr.World) {
-    let tune: u32 = if !g.set.music { 0 } else if g.stage != .Playing { 1 } else { 2 + g.round.mode.index().to_u32() }
-    if tune == g.tune { return }
-    g.tune = tune
-    match tune {
-        0 => { w.stop_music() }
-        2 => { w.music(100.0, 13, 0.42) }
-        3 => { w.music(126.0, 21, 0.44) }
-        5 => { w.music(84.0, 8, 0.42) }
-        _ => { w.music(68.0, 4, 0.30) }
-    }
+/// Drops and the piece they came from land together.
+priv fn land(mut g: Game, mut w: bxr.World, at: math.Vec3, gain: f32, pitch: f32) {
+    if g.time < g.audio.landing { return }
+    g.audio.landing = g.time + 0.13
+    say(mut g, mut w, S_SPLAT, at, gain, pitch)
 }
 
 /// Splashes as they land, and a heart under the music that goes faster as it gets tense.
 priv fn listen(mut g: Game, mut w: bxr.World, dt: f32) {
+    if g.pause.still() || dt <= 0.0 { return }
     g.hush -= dt
     if g.gore.heard > 0.35 && g.hush <= 0.0 {
         g.hush = g.gore.rng.range(0.05, 0.13)
         let quiet: f32 = if g.stage == .Playing { 1.0 } else { 0.4 }
-        say(mut g, mut w, S_SPLAT, g.gore.heard_at, smaller(g.gore.heard * 0.32, 0.42) * quiet, 1.3)
+        land(mut g, mut w, g.gore.heard_at, smaller(g.gore.heard * 0.32, 0.42) * quiet, 1.3)
     }
-    if g.stage != .Playing || g.pause.still() || g.round.over { return }
+    if g.stage != .Playing || g.round.over { return }
     let slow = g.round.slow > 0.0
     let tense = larger(g.round.tension(), if slow { 0.8 } else { 0.0 })
     g.beat -= dt

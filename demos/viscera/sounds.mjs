@@ -1,5 +1,5 @@
 // Makes the sounds the engine doesn't have (wet cuts, bone, a well, a heart) and writes them into
-// sounds.blood as data URLs, so the module needs no files beside it: node demos/viscera/sounds.mjs
+// sounds.blood as data URLs. The recordings in sounds/ are separate. Run node demos/viscera/sounds.mjs
 import { modes, noise, thump } from '../../host/audio/dsp.js';
 import { bakeText, voice } from '../../tools/sounds.mjs';
 
