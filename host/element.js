@@ -381,6 +381,7 @@ export class BloodXR extends HTMLElement {
 
   async #startByHand() {
     const app = await this.start();
+    app?.enableAudio();
     // The button that had the focus is gone.
     if (app && this.#canvas && !this.shadowRoot.activeElement) this.#canvas.focus({ preventScroll: true });
   }

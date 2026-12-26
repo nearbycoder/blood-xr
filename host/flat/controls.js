@@ -123,6 +123,8 @@ class FlatControls {
   twoHands = false;
   /** Dragging with one finger or the left button looks around. A press then counts when it is let go without a drag. */
   dragLooks = false;
+  /** Called when this canvas accepts a game key, even if the whole page takes the keys. */
+  onKey = null;
 
   #canvas;
   #off = new AbortController();
@@ -422,6 +424,7 @@ class FlatControls {
     if (!bit) return;
     if (bit !== K_ESCAPE) e.preventDefault();
     if (e.repeat) return;
+    this.onKey?.();
     this.#keys |= bit;
     this.#keysTapped |= bit;
   }
