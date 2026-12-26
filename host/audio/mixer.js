@@ -54,7 +54,7 @@ export class Mixer {
   #bus;
   #room;
   #voices = Array.from({ length: VOICES }, () => ({
-    source: null, gain: null, panner: null, send: null, x: 0, y: 0, z: 0, spatial: false, start: -1, until: -1, strength: 0,
+    id: 0, source: null, gain: null, panner: null, send: null, x: 0, y: 0, z: 0, spatial: false, start: -1, until: -1, strength: 0,
   }));
   #recent = new Map();
   #head = new Float64Array([NaN, 0, 0, 0, 0, 0, 1]);
@@ -132,6 +132,7 @@ export class Mixer {
     const voice = this.#take(now, strength, spatial);
     if (!voice) return false;
 
+    voice.id = id;
     voice.start = now;
     voice.until = now + buffer.duration / pitch + 0.02;
     voice.strength = strength;
@@ -223,7 +224,25 @@ export class Mixer {
     return quietest;
   }
 
-  #rebuild(voice, spatial, linger = 0) {
+  /** Fade one sound or every voice, releasing its slots for the very next cue. */
+  clear(id = 0) {
+    const now = this.#ctx.currentTime;
+    if (id) this.#recent.delete(id);
+    else this.#recent.clear();
+    for (const voice of this.#voices) {
+      if (!voice.gain || (id && voice.id !== id)) continue;
+      const linger = voice.until > now ? STEAL_FADE * 4 : 0;
+      if (linger) {
+        voice.gain.gain.setTargetAtTime(0, now, STEAL_FADE / 3);
+        voice.source.stop(now + linger);
+      }
+      this.#retire(voice, linger);
+      voice.source = voice.gain = voice.send = voice.panner = null;
+      voice.until = -1;
+    }
+  }
+
+  #retire(voice, linger) {
     const { gain, send, panner } = voice;
     const retire = () => {
       gain?.disconnect();
@@ -232,6 +251,10 @@ export class Mixer {
     };
     if (linger) setTimeout(retire, linger * 1000 + 50);
     else retire();
+  }
+
+  #rebuild(voice, spatial, linger = 0) {
+    this.#retire(voice, linger);
     const ctx = this.#ctx;
     voice.gain = new GainNode(ctx);
     voice.send = new GainNode(ctx);

@@ -81,9 +81,25 @@ const OUTSIDE = [
   [/\bimport\s*\(\s*(?!['"][^'"]*['"]\s*\))/, 'imports from an address it puts together'],
 ];
 
+// An offline game's worker lists even the optional editor files by name. Only
+// the generated list of [path, digest] pairs is data. Check the worker itself.
+function executable(path, source) {
+  if (basename(path) !== 'sw.js') return source;
+  const header = source.match(/^const VERSION = '[0-9a-f]{16}';\nconst FILES = (\[[^]*?\]);\n\n/);
+  if (!header) return source;
+  const body = source.slice(header[0].length);
+  if (body !== readFileSync(new URL('../host/pwa/worker.js', import.meta.url), 'utf8')) return source;
+  try {
+    const files = JSON.parse(header[1]);
+    if (files.every((pair) => Array.isArray(pair) && pair.length === 2
+      && typeof pair[0] === 'string' && typeof pair[1] === 'string' && /^[0-9a-f]{64}$/.test(pair[1]))) return body;
+  } catch { /* Unrecognised headers get checked in full. */ }
+  return source;
+}
+
 /** Problems with one script, by its path on the site. */
 export function checkScript(path, source) {
-  const code = source.replace(/\/\*[^]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+  const code = executable(path, source).replace(/\/\*[^]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
   if (path.startsWith('host/live/')) return ['belongs to live editing, which stays on a developer\'s computer'];
   const hears = /^host\/(?:edit|worlds)\//.test(path) ? OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`) : [];
   if (path.startsWith('host/edit/')) return hears;

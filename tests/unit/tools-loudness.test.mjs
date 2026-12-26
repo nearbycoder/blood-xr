@@ -19,12 +19,14 @@ test('distance takes 6 dB for each doubling, from where the sound carries to', (
 
 test('sounds are listed by what arrives, and those that are lost are named', () => {
   const heard = [
+    { id: 0, gain: 1, place: [NaN, 0, 0], ear }, // A deliberately silent action.
     { id: 1, gain: 1, place: [0, 1.6, -0.5], ear }, { id: 1, gain: 0.5, place: [0, 1.6, -0.5], ear }, { id: 1, gain: 9, place: [0, 1.6, -0.5], ear },
     { id: 2, gain: 1, place: [0, 1.6, -20], ear }, { id: 3, gain: 1, place: [NaN, 0, 0], ear }, { id: 4, gain: 0.01, place: [NaN, 0, 0], ear },
   ];
   const known = { 1: { level: -20, name: 'shot' }, 2: { level: -20, name: 'moan' }, 3: { name: 'gone' }, 4: { level: -20, name: 'tick' } };
   const list = levels(heard, known);
   const by = Object.fromEntries(list.map((s) => [s.name, s]));
+  assert.ok(!list.some((sound) => sound.id === 0));
   assert.equal(list[0].name, 'shot');
   assert.deepEqual([by.shot.times, by.shot.level, by.shot.warning], [3, -20, '']);
   near(by.shot.quietest, -26.02);

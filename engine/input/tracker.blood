@@ -93,6 +93,10 @@ priv struct Memory {
     gesture_next: Gesture = Gesture.None
     gesture_for: f32 = 0.0
     menu_dwell: f32 = 0.0
+    /// A button pressed while the controller was out of view must come up before it can act.
+    wait_trigger: bool = false
+    wait_squeeze: bool = false
+    wait_menu: bool = false
 }
 
 const NOBODY: u64 = 2
@@ -247,9 +251,30 @@ priv fn step(
     let ended = m.had_pointer && !pointing
     let joints = shape.is_some()
     let bare = h.kind == bxr.abi.HAND_TRACKED_HAND
+    let controller = h.kind == bxr.abi.HAND_CONTROLLER
+    let posed = (h.tracked & (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM)) != 0
+    // A controller stays connected while both its poses are missing. The old positions
+    // are still in the buffer. Keep a short hold, but don't start one in the dark.
+    let hidden = controller && !posed && f.mode != bxr.abi.MODE_FLAT
+    if hidden {
+        let trigger = if s.select.held || m.wait_trigger { EDGE_TRIGGER.off } else { EDGE_TRIGGER.on }
+        let squeeze = if s.grab.held || m.wait_squeeze { EDGE_TRIGGER.off } else { EDGE_TRIGGER.on }
+        let ray = pointing || ended
+        if !ray { lose(mut s, mut m, dt) }
+        m.wait_trigger = (ray || !s.select.held) && analog(h.trigger, h.buttons, bxr.abi.BTN_TRIGGER) >= trigger
+        m.wait_squeeze = (ray || !s.grab.held) && analog(h.squeeze, h.buttons, bxr.abi.BTN_SQUEEZE) >= squeeze
+        m.wait_menu = (ray || !s.menu.held) && (h.buttons & bxr.abi.BTN_SECONDARY) != 0
+        if !ray { return }
+        // A tap or a gaze on that side still works, without carrying the controller's buttons.
+        h.kind = bxr.abi.HAND_NONE
+        h.buttons = 0
+        h.trigger = 0.0
+        h.squeeze = 0.0
+        h.stick = math.Vec2.ZERO
+    }
     // A hand whose joints vanish is lost even if the host still lists it. One that never had any
     // is a host that only reports pinches.
-    let seen = pointing || ended || h.kind == bxr.abi.HAND_CONTROLLER
+    let seen = pointing || ended || controller
         || (bare && (joints || h.trigger > 0.0 || (!m.had_joints && h.tracked != 0)))
     if !seen {
         lose(mut s, mut m, dt)
@@ -264,6 +289,11 @@ priv fn step(
         .Mouse
     } else {
         .Controller
+    }
+    if source != .Controller && !hidden {
+        m.wait_trigger = false
+        m.wait_squeeze = false
+        m.wait_menu = false
     }
     let since = dt + m.gap
     m.gap = 0.0
@@ -388,11 +418,23 @@ priv fn press(mut s: HandState, mut m: Memory, f: Frame, h: Hand, joints: bool, 
             grab = std.f32.max(select, squeeze)
             if (f.desktop.keys & bxr.abi.KEY_Q) != 0 { menu = 1.0 }
         }
-        _ => {}
+        .Controller => {
+            if select < EDGE_TRIGGER.off { m.wait_trigger = false }
+            if grab < EDGE_TRIGGER.off { m.wait_squeeze = false }
+            if menu < EDGE_MENU.off { m.wait_menu = false }
+            if m.wait_trigger && !pointing { select = 0.0 }
+            if m.wait_squeeze { grab = 0.0 }
+            if m.wait_menu { menu = 0.0 }
+        }
+        .None => {}
     }
     if s.grab.held && s.grab.doubt == 0.0 { m.letting_go = Motion { linear: s.velocity, angular: s.spin } }
     s.select.step(select, edge, dt)
     s.grab.step(grab, edge, dt)
+    if s.source == .Mouse && (h.buttons & bxr.abi.BTN_CANCEL) != 0 {
+        s.select.cancelled = s.select.up
+        s.grab.cancelled = s.grab.up
+    }
     if s.grab.down { m.grab_is_pinch = select >= edge.on }
     s.menu.step(menu, EDGE_MENU, dt)
     s.stick = dead_zone(h.stick)

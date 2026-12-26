@@ -170,13 +170,10 @@ class App extends EventTarget {
     settings.addEventListener('change', () => this.#chosen(), { signal });
     // Browsers only allow sound after a press. On a page with several experiences, only the one
     // that was pressed should make any.
-    const wake = () => {
-      this.#pressed = true;
-      this.audio.resume();
-    };
+    const wake = () => this.enableAudio();
     canvas.addEventListener('pointerdown', wake, { signal });
     canvas.addEventListener('pointerup', wake, { signal });
-    canvas.addEventListener('keydown', wake, { signal });
+    this.controls.onKey = wake;
     document.addEventListener('visibilitychange', () => { this.#hear(); if (document.hidden) this.keepNow(); }, { signal });
     addEventListener('pagehide', () => this.keepNow(), { signal });
 
@@ -710,6 +707,7 @@ class App extends EventTarget {
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
+    this.audio.clear();
     this.#music?.stop();
     this.#music = null;
     this.#tune = '';
@@ -1079,6 +1077,13 @@ class App extends EventTarget {
     else if (!renderer.gl.isContextLost()) renderer.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
+  /** A press on this experience, including a Start or play control outside the canvas. */
+  enableAudio() {
+    if (this.#disposed || this.error) return;
+    this.#pressed = true;
+    this.#hear();
+  }
+
   // Sound follows whoever can see the experience, and starts again only if it had been started.
   #hear() {
     const seen = this.xr ? this.xr.session.visibilityState !== 'hidden' : this.#shown && !document.hidden;
@@ -1295,6 +1300,9 @@ class App extends EventTarget {
           // No place means inside the head, for the engine of what someone sits in.
           if (Number.isNaN(f[at + 4])) this.audio.play(a, f[at + 2], f[at + 3]);
           else this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6], f[at + 7]);
+          break;
+        case abi.EVENT_STOP_SOUND:
+          this.audio.stopSound(a);
           break;
         case abi.EVENT_HAPTIC:
           this.input?.pulse(a, f[at + 2], f[at + 3]);

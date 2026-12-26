@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { checkScript } from '../../.github/check-site.mjs';
 import { connect, makeInstallable, references } from '../../host/pwa/build.mjs';
 import { createManifest } from '../../host/pwa/manifest.js';
 import { isLocal } from '../../host/pwa/register.js';
@@ -59,6 +60,27 @@ test('the version follows the files, and only the files', (t) => {
   writeFileSync(join(folder, 'x.wasm'), '');
   assert.throws(() => makeInstallable({ folder, root: folder }), /outside the site/);
   assert.throws(() => makeInstallable({ folder, root, more: ['nowhere.glb'] }), /There is no/);
+});
+
+test('an installable game keeps the editor files offline without importing the editor', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'blood-xr-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const folder = join(root, 'demos/tram');
+  mkdirSync(join(folder, 'sounds'), { recursive: true });
+  mkdirSync(join(root, 'host/edit'), { recursive: true });
+  writeFileSync(join(folder, 'index.html'), '<title>Tram</title><blood-xr></blood-xr><script type="module" src="../../host/run.js"></script>');
+  writeFileSync(join(folder, 'sounds/bell.ogg'), 'bell');
+  writeFileSync(join(root, 'host/run.js'), "export const edit = () => import('./edit/index.js');");
+  writeFileSync(join(root, 'host/edit/index.js'), "import './reload.js';");
+  writeFileSync(join(root, 'host/edit/reload.js'), '');
+  const { files } = makeInstallable({ folder, root });
+  assert.ok(files.includes('sounds/bell.ogg') && files.includes('../../host/edit/index.js') && files.includes('../../host/edit/reload.js'));
+  const worker = readFileSync(join(folder, 'sw.js'), 'utf8');
+  assert.deepEqual(checkScript('demos/tram/sw.js', worker), []);
+  const extra = "\nimport '../../host/edit/index.js';";
+  assert.match(checkScript('demos/tram/sw.js', worker + extra).join(), /imports host\/edit/);
+  assert.match(checkScript('demos/tram/sw.js', worker.replace('const FILES = [', "const FILES = [import('../../host/edit/index.js'),")).join(), /imports host\/edit/);
+  assert.match(checkScript('other.js', extra).join(), /imports host\/edit/);
 });
 
 test('a manifest has what a browser needs to install it', () => {

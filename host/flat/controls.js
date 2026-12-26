@@ -77,6 +77,11 @@ class Hand {
     this.side = side;
     this.x = side * 0.25;
     this.y = -0.3;
+    this.downX = this.x;
+    this.downY = this.y;
+    this.upX = this.x;
+    this.upY = this.y;
+    this.released = false;
     this.held = 0;
     // Pressed since the last frame, so a click shorter than a frame is still seen once.
     this.tapped = 0;
@@ -86,6 +91,7 @@ class Hand {
     this.waitForLift = false;
     this.moved = false;
     this.lifted = false;
+    this.cancelled = false;
     this.driven = side > 0;
     this.samples = new Float64Array(HISTORY * SAMPLE);
     this.count = 0;
@@ -95,6 +101,19 @@ class Hand {
   /** The hand is about to jump somewhere else; that jump is not a throw. */
   forget() {
     this.count = 0;
+  }
+
+  /** A drag can reach a different object before the game sees the press. */
+  rememberDown() {
+    this.downX = this.x;
+    this.downY = this.y;
+    this.released = false;
+  }
+
+  rememberUp() {
+    this.upX = this.x;
+    this.upY = this.y;
+    this.released = true;
   }
 
   press() {
@@ -122,6 +141,8 @@ class FlatControls {
   twoHands = false;
   /** Dragging with one finger or the left button looks around. A press then counts when it is let go without a drag. */
   dragLooks = false;
+  /** Called when this canvas accepts a game key, even if the whole page takes the keys. */
+  onKey = null;
 
   #canvas;
   #off = new AbortController();
@@ -298,9 +319,13 @@ class FlatControls {
     this.#keys = 0;
     this.#mouse = 0;
     this.#pressedHere = false;
+    for (const finger of this.#fingers) finger.id = -1;
     for (const hand of this.#hands) {
+      if (hand.held) hand.cancelled = true;
+      hand.tapped = 0;
       hand.held = 0;
       hand.waiting = false;
+      hand.released = false;
     }
   }
 
@@ -365,11 +390,18 @@ class FlatControls {
     if (!now) this.#pressedHere = false;
     const hand = this.#hands[1];
     if (changed & 1) {
+      if (now & 1) hand.rememberDown();
       if (this.dragLooks && !this.#locked) {
         if (now & 1) this.#dragged = 0;
         else if (this.#dragged < CLICK_SLOP) hand.tapped |= abi.BTN_TRIGGER;
       } else if (now & 1) hand.press();
-      else hand.held &= ~abi.BTN_TRIGGER;
+      else {
+        if (!this.#locked) {
+          this.#aimAt(hand, e);
+          hand.rememberUp();
+        }
+        hand.held &= ~abi.BTN_TRIGGER;
+      }
     }
     if (changed & 2) {
       if (this.#locked) {
@@ -418,6 +450,7 @@ class FlatControls {
     if (!bit) return;
     if (bit !== K_ESCAPE) e.preventDefault();
     if (e.repeat) return;
+    this.onKey?.();
     this.#keys |= bit;
     this.#keysTapped |= bit;
   }
@@ -462,6 +495,7 @@ class FlatControls {
     const hand = this.#hands[side];
     hand.forget();
     this.#aimAt(hand, e);
+    hand.rememberDown();
     hand.driven = true;
     hand.waiting = true;
     hand.waitFrames = 0;
@@ -515,8 +549,16 @@ class FlatControls {
     finger.id = -1;
     if (finger.role >= 0) {
       const hand = this.#hands[finger.role];
+      if (cancelled) {
+        // A swipe that only scrolled the surrounding page never pressed anything.
+        if (hand.held & abi.BTN_TRIGGER) hand.cancelled = true;
+        hand.waiting = false;
+        hand.tapped &= ~abi.BTN_TRIGGER;
+      } else if (hand.waiting || (hand.held & abi.BTN_TRIGGER)) {
+        this.#aimAt(hand, e);
+        hand.rememberUp();
+      }
       hand.held &= ~abi.BTN_TRIGGER;
-      if (cancelled) hand.waiting = false;
       hand.lifted = true;
     } else if (other.id >= 0 && other.role === TOUCH_LOOK) {
       // What is left of a pinch must not turn into a press.
@@ -544,6 +586,7 @@ class FlatControls {
     if (dt === 0) {
       this.#forget();
       this.#keysTapped = hands[0].tapped = hands[1].tapped = 0;
+      hands[0].released = hands[1].released = false;
       this.#walk = this.#wheel = this.#lookX = this.#lookY = this.#pulse = this.#vx = this.#vz = 0;
     }
     this.#clock += dt;
@@ -582,8 +625,6 @@ class FlatControls {
     this.#writeHand(input, 1, extra, 0, 0, dt);
 
     const d = abi.IN_DESKTOP;
-    input[d + abi.DESK_X] = hands[1].x;
-    input[d + abi.DESK_Y] = hands[1].y;
     input[d + abi.DESK_BUTTONS] = this.#mouse;
     // Notches, positive away from you. Looking right and up is positive too.
     input[d + abi.DESK_WHEEL] = this.#wheel;
@@ -676,7 +717,9 @@ class FlatControls {
     const hand = this.#hands[index];
     // The first frame of a touch only aims, so whatever is touched gets to notice the hand first.
     if (hand.waiting) {
-      hand.waitTime += dt;
+      // On the first frame dt includes time before the touch. Give the second finger
+      // the full pinch window, even when the preceding frame was slow.
+      if (hand.waitFrames > 0) hand.waitTime += dt;
       const ready = hand.lifted || hand.moved || (!hand.waitForLift && hand.waitTime >= TOUCH_WAIT);
       if (hand.waitFrames++ > 0 && ready) {
         hand.waiting = false;
@@ -684,13 +727,25 @@ class FlatControls {
         if (hand.lifted) hand.held &= ~abi.BTN_TRIGGER;
       }
     }
+    // The touch preview, first trigger frame and desktop cursor must all pick the
+    // same spot. Keep the drop for one frame too, even if the mouse has moved away.
+    const down = hand.waiting || (hand.tapped & abi.BTN_TRIGGER);
+    const cursorX = down ? hand.downX : hand.released ? hand.upX : hand.x;
+    const cursorY = down ? hand.downY : hand.released ? hand.upY : hand.y;
+    if (!down) hand.released = false;
+    if (index === 1) {
+      input[abi.IN_DESKTOP + abi.DESK_X] = cursorX;
+      input[abi.IN_DESKTOP + abi.DESK_Y] = cursorY;
+    }
     const buttons = hand.held | hand.tapped | extra;
     hand.tapped = 0;
 
     const at = abi.IN_HANDS + index * abi.HAND_STRIDE;
     input[at + abi.HAND_KIND] = abi.HAND_CONTROLLER;
     input[at + abi.HAND_TRACKED] = abi.TRACKED_GRIP | abi.TRACKED_AIM;
-    input[at + abi.HAND_BUTTONS] = input[at + abi.HAND_TOUCHES] = buttons;
+    input[at + abi.HAND_TOUCHES] = buttons;
+    input[at + abi.HAND_BUTTONS] = buttons | (hand.cancelled ? abi.BTN_CANCEL : 0);
+    hand.cancelled = false;
     input[at + abi.HAND_TRIGGER] = buttons & abi.BTN_TRIGGER ? 1 : 0;
     input[at + abi.HAND_SQUEEZE] = buttons & abi.BTN_SQUEEZE ? 1 : 0;
     input[at + abi.HAND_STICK_X] = stickX;
@@ -704,8 +759,8 @@ class FlatControls {
       return;
     }
     // The line of sight through the cursor, in head space.
-    let dx = hand.x * lens[1];
-    let dy = hand.y * lens[0];
+    let dx = cursorX * lens[1];
+    let dy = cursorY * lens[0];
     let dz = -1;
     const n = 1 / Math.sqrt(dx * dx + dy * dy + 1);
     dx *= n; dy *= n; dz *= n;
@@ -715,9 +770,9 @@ class FlatControls {
     const aside = (1 - 0.85 * clamp((this.#reachNow - 0.6) / 0.6, 0, 1)) * Math.min(arc, 1);
     // Tucked in on narrow screens and towards the edges, or the hand would leave the picture.
     const slim = clamp(lens[1] / 0.8, 0.5, 1);
-    const inside = 1 - 0.8 * Math.max(hand.x * hand.side, 0);
+    const inside = 1 - 0.8 * Math.max(cursorX * hand.side, 0);
     const x = dx * reach + HAND_X * hand.side * aside * slim * inside;
-    const y = dy * reach + HAND_Y * aside * (1 - 0.8 * Math.max(-hand.y, 0));
+    const y = dy * reach + HAND_Y * aside * (1 - 0.8 * Math.max(-cursorY, 0));
     const z = dz * reach + HAND_Z * aside * inside;
     if (index === 1) {
       this.#along = x * dx + y * dy + z * dz;

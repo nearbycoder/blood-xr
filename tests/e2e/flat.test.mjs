@@ -230,6 +230,45 @@ test('flat: mouse buttons, and clicks shorter than a frame', async (t) => {
   await page.mouse.up();
 });
 
+for (const pointerType of ['mouse', 'touch']) {
+  test(`flat: a fast ${pointerType} drag picks up what was under the press`, async (t) => {
+    const { page, clear, log, frames: warmup } = await stage(t, FULL, { viewport: { width: 2560, height: 1440 } });
+    await warmup();
+    await clear();
+    // On the Workbench the two positions can be on different rows of the pile.
+    // Deliver both events in one turn so there cannot be a frame between them.
+    await page.evaluate((pointerType) => {
+      const at = { bubbles: true, pointerId: 1, pointerType, buttons: 1 };
+      const { canvas } = window.stage;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { ...at, clientX: 1465, clientY: 809 }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, clientX: 1493, clientY: 828 }));
+    }, pointerType);
+    const frames = (await log()).filter((f) => f[RIGHT + abi.HAND_BUTTONS] & abi.BTN_TRIGGER);
+    assert.ok(frames.length >= 2);
+    for (const [frame, x, y] of [[frames[0], 1465, 809], [frames[1], 1493, 828]]) {
+      const nx = x / 1280 - 1;
+      const ny = 1 - y / 720;
+      assert.ok(Math.abs(frame[abi.IN_DESKTOP + abi.DESK_X] - nx) < 1e-6);
+      assert.ok(Math.abs(frame[abi.IN_DESKTOP + abi.DESK_Y] - ny) < 1e-6);
+      assert.ok(miss(frame, RIGHT, under(frame, nx, ny, 3)) < 0.001);
+    }
+    // Drop on the ring and get out of the way, all before the next frame.
+    await page.evaluate((pointerType) => {
+      const { canvas } = window.stage;
+      const at = { bubbles: true, pointerId: 1, pointerType, clientX: 1805, clientY: 1032 };
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, buttons: 1 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { ...at, buttons: 0 }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, pointerType: 'mouse', clientX: 80, clientY: 80 }));
+    }, pointerType);
+    // A touch has a preview frame without a trigger. Only inspect frames after the drag.
+    const all = await log();
+    const drop = all.findIndex((f, i) => i && all[i - 1][RIGHT + abi.HAND_TRIGGER] && !f[RIGHT + abi.HAND_TRIGGER]);
+    assert.ok(drop > 0 && drop + 1 < all.length);
+    assert.ok(miss(all[drop], RIGHT, under(all[drop], 1805 / 1280 - 1, 1 - 1032 / 720, 3)) < 0.001);
+    assert.ok(miss(all[drop + 1], RIGHT, under(all[drop + 1], 80 / 1280 - 1, 1 - 80 / 720, 3)) < 0.001);
+  });
+}
+
 test('flat: an upward flick throws up and forwards, and velocity settles', async (t) => {
   const { page, input, clear, log } = await stage(t, FULL);
   await page.mouse.move(640, 560);
@@ -402,7 +441,7 @@ test('flat: one finger points and presses, after it has aimed', async (t) => {
 test('flat: two fingers look and walk without pressing', async (t) => {
   const { page, touch, clear, log, input } = await stage(t, FULL, { touch: true, viewport: { width: 390, height: 844 } });
   await clear();
-  await touch('touchStart', [150, 400]);
+  // Place both points in one input event. A debugger round trip can outlast the pinch window.
   await touch('touchStart', [150, 400], [250, 400]);
   for (let i = 1; i <= 8; i++) await touch('touchMove', [150 - i * 10, 400], [250 - i * 10, 400]);
   let now = await input();

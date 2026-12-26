@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { open } from './browser.mjs';
+import * as abi from '../../host/abi.js';
 import { buildPortal, buildPublished } from './portal.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -83,7 +84,7 @@ test('a poster waits for a press, nothing on the page moves, and focus follows',
   assert.equal(await frame(), 'none');
 
   // Keys reach the experience through the shadow root, and walk.
-  const headZ = () => page.evaluate(async () => el.app.x.input[(await import('/host/abi.js')).IN_HEAD + 2]);
+  const headZ = () => page.evaluate((at) => el.app.x.input[at], abi.IN_HEAD + 2);
   const from = await headZ();
   await page.keyboard.down('KeyW');
   await run(30);
@@ -273,7 +274,7 @@ test('entering from a poster, the system menu, leaving, and going in again', asy
   await enter('Enter AR');
   assert.equal(await page.evaluate(() => el.app.mode), 'immersive-ar');
   // What AR told the experience is gone once it is back on the page.
-  const blend = () => page.evaluate(async () => el.app.x.input[(await import('/host/abi.js')).IN_BLEND]);
+  const blend = () => page.evaluate((at) => el.app.x.input[at], abi.IN_BLEND);
   assert.equal(await blend(), 1);
   await page.evaluate(() => el.app.leave());
   await run();
@@ -300,7 +301,7 @@ test('a frame without a pose is skipped, and a third view is ignored', async (t)
   });
   assert.equal(still, 0);
   await run();
-  assert.equal(await page.evaluate(async () => el.app.x.input[(await import('/host/abi.js')).IN_VIEW_COUNT]), 2);
+  assert.equal(await page.evaluate((at) => el.app.x.input[at], abi.IN_VIEW_COUNT), 2);
   assert.deepEqual(errors, []);
 });
 

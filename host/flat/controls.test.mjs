@@ -73,3 +73,30 @@ test('Enter and P reach the world, also when they are let go before the next fra
   `, fileURLToPath(new URL('./controls.js', import.meta.url)), fileURLToPath(new URL('../abi.js', import.meta.url))], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(out), [abi.KEY_ENTER, 0, abi.KEY_ENTER, 0, abi.KEY_P, 0]);
 });
+
+test('a slow frame before a touch does not take away the time to start a pinch', () => {
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', `${PAGE}
+    const abi = await import(process.argv[2]);
+    const touch = (type, id, x) => canvas.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), {
+      pointerType: 'touch', pointerId: id, clientX: x, clientY: 250, buttons: 1,
+    }));
+    const seen = [];
+    const frame = (dt) => {
+      controls.write(input, 800, 600, dt);
+      seen.push(input[abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_BUTTONS]);
+    };
+    frame(0);
+    touch('pointerdown', 1, 300);
+    frame(0.07); // The finger just landed. Most of this frame elapsed before it arrived.
+    frame(0.01);
+    touch('pointerdown', 2, 500);
+    frame(0.01);
+    touch('pointermove', 1, 220);
+    touch('pointermove', 2, 580);
+    for (let i = 0; i < 20; i++) frame(0.016);
+    console.log(JSON.stringify({ seen, z: input[abi.IN_HEAD + 2] }));
+  `, fileURLToPath(new URL('./controls.js', import.meta.url)), fileURLToPath(new URL('../abi.js', import.meta.url))], { encoding: 'utf8' });
+  const { seen, z } = JSON.parse(out);
+  assert.ok(seen.every((buttons) => buttons === 0), 'no stray trigger');
+  assert.ok(z < -0.5, 'spreading both fingers moves forward');
+});

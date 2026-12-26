@@ -42,7 +42,8 @@ export function falls(place, ear, carries = 1) {
  */
 export function levels(heard, known) {
   const by = new Map();
-  for (const h of heard) by.set(h.id, [...(by.get(h.id) ?? []), h]);
+  // A world may choose silence for an action with sound 0.
+  for (const h of heard) if (h.id !== 0) by.set(h.id, [...(by.get(h.id) ?? []), h]);
   const list = [...by].map(([id, all]) => {
     const { level = NaN, name = `sound ${id}` } = known[id] ?? {};
     // The host turns nothing up more than four times.
@@ -75,7 +76,7 @@ function listen(abi) {
     const back = frame(...a);
     for (let i = 0; i < x.out[abi.OUT_EVENTS]; i++) {
       const k = i * abi.EVENT_STRIDE;
-      if (x.events[k] !== abi.EVENT_SOUND) continue;
+      if (x.events[k] !== abi.EVENT_SOUND || x.events[k + 1] === 0) continue;
       const f = x.eventFloats;
       window.heard.push([x.events[k + 1], f[k + 2], f[k + 4], f[k + 5], f[k + 6], f[k + 7], x.input[abi.IN_HEAD], x.input[abi.IN_HEAD + 1], x.input[abi.IN_HEAD + 2]].map((v) => (Number.isNaN(v) ? null : v)));
     }
