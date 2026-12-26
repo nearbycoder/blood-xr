@@ -1,0 +1,240 @@
+namespace noctule
+
+/// Read the events handed to the host, including the last word which gives a spatial sound its reach.
+priv fn audio_event(p: Player, kind: u32, id: u32 = 0xffff_ffff) -> Option<u64> {
+    for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let j = i * bxr.abi.EVENT_STRIDE
+        if p.events[j] == kind && (id == 0xffff_ffff || p.events[j + 1] == id) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn sounded(p: Player, which: u64) -> bool { audio_event(p, bxr.abi.EVENT_SOUND, p.g.sounds[which]).is_some() }
+
+/// Counts both phrases over a stretch of the flight.
+priv fn phrases(mut p: Player, line: u64, frames: u64) -> (u32, u32) {
+    let a: u32 = 0
+    let b: u32 = 0
+    for _ in 0..frames {
+        frame(mut p)
+        if sounded(p, S_KEEPER + line * 2) { a += 1 }
+        if sounded(p, S_KEEPER + line * 2 + 1) { b += 1 }
+    }
+    (a, b)
+}
+
+test "audio stays off on the ledge and the first invitation is said and captioned once" {
+    let p = player(bxr.abi.MODE_FLAT, bxr.abi.HAND_NONE)
+    p.g.toll = 0.0
+    for _ in 0..80u64 {
+        frame(mut p)
+        for kind in [bxr.abi.EVENT_MUSIC, bxr.abi.EVENT_SONG, bxr.abi.EVENT_SOUND] { assert audio_event(p, kind) is .None }
+    }
+    obey(mut p.g, mut p.w, .Fly)
+    frame(mut p)
+    assert audio_event(p, bxr.abi.EVENT_SONG) is .Some(_)
+    assert p.g.keeper.line == WELCOME && p.g.words.caption.letters(p.w) > 20
+    assert !sounded(p, S_KEEPER)
+    assert phrases(mut p, WELCOME, 255) == (1u32, 1u32)
+    assert p.g.words.caption.letters(p.w) == 0
+    obey(mut p.g, mut p.w, .Fly)
+    assert phrases(mut p, WELCOME, 180) == (0u32, 0u32)
+}
+
+test "audio never finishes a question after takeoff, a stall, pause or a new game" {
+    for how in 0..5u64 {
+        let p = visitor([("learnt", "15")])
+        obey(mut p.g, mut p.w, .Hunt)
+        assert phrases(mut p, WELCOME, 30) == (1u32, 0u32)
+        match how {
+            0 => { launch(mut p.g, mut p.w) }
+            1 => { p.f.time += 2.0 }
+            2 => { set_paused(mut p.g, mut p.w, true); frame(mut p); set_paused(mut p.g, mut p.w, false) }
+            3 => { obey(mut p.g, mut p.w, .Restart) }
+            _ => { obey(mut p.g, mut p.w, .Voice); frame(mut p); obey(mut p.g, mut p.w, .Voice) }
+        }
+        assert phrases(mut p, WELCOME, 160) == (0u32, 0u32)
+    }
+}
+
+test "audio keeps old mutes, independent voice and silent captions" {
+    let p = visitor([("sounds", "0"), ("music", "0")])
+    assert !p.g.set.voice && !p.g.set.sounds && !p.g.set.music
+    obey(mut p.g, mut p.w, .Fly)
+    assert phrases(mut p, WELCOME, 140) == (0u32, 0u32)
+    assert p.g.words.caption.letters(p.w) > 20 && p.g.music.track == .Off
+    let q = visitor([("sounds", "0"), ("music", "0"), ("voice", "1")])
+    obey(mut q.g, mut q.w, .Fly)
+    assert phrases(mut q, WELCOME, 140) == (1u32, 1u32)
+    launch(mut q.g, mut q.w)
+    for _ in 0..120u64 { frame(mut q); assert audio_event(q, bxr.abi.EVENT_SOUND) is .None }
+}
+
+test "audio discovers the tail of a string, never a rush of gold or a race distraction" {
+    for how in 0..3u64 {
+        let p = visitor([("learnt", "15")])
+        begin(mut p.g, mut p.w, if how == 2 { .River } else { .Hunt })
+        launch(mut p.g, mut p.w)
+        let at = p.g.flight.pos
+        p.g.prey.lead(p.g.plan, 0, at, forward(p.g.flight.heading), 0.0, 0.0)
+        if how == 1 { p.g.prey.last_light() }
+        p.g.prey.moths[STRING - 1].at = at
+        frame(mut p)
+        assert p.g.prey.caught == 1 && sounded(p, S_SNAP)
+        if how == 0 {
+            assert p.g.keeper.line == DISCOVERY && p.g.words.caption.letters(p.w) > 20
+            assert phrases(mut p, DISCOVERY, 150) == (1u32, 1u32)
+        } else { assert phrases(mut p, DISCOVERY, 150) == (0u32, 0u32) }
+    }
+}
+
+test "audio welcomes a landing after a flight, on a roof or on the results screen" {
+    for mode in [Mode.Free, Mode.Hunt] {
+        let p = visitor([("learnt", "15")])
+        begin(mut p.g, mut p.w, mode)
+        launch(mut p.g, mut p.w)
+        fly_on(mut p, 20)
+        perch(mut p.g, mut p.w)
+        assert phrases(mut p, RETURN, 160) == (0u32, 0u32)
+        launch(mut p.g, mut p.w)
+        fly_on(mut p, 400)
+        if mode == .Free { perch(mut p.g, mut p.w) } else { finish(mut p.g, mut p.w) }
+        assert phrases(mut p, RETURN, 170) == (1u32, 1u32)
+        assert p.g.words.caption.letters(p.w) > 16
+    }
+}
+
+test "audio ducks once on a call, pauses at the heard beat and starts the next verse once" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Hunt)
+    frame(mut p)
+    let .Some(a) = audio_event(p, bxr.abi.EVENT_SONG) else { assert false; return }
+    let full_gain = f32.from_bits(p.events[a + 4])
+    assert full_gain > 0.2
+    p.f.beat = 5.5
+    launch(mut p.g, mut p.w)
+    frame(mut p)
+    let .Some(d) = audio_event(p, bxr.abi.EVENT_VOLUME) else { assert false; return }
+    assert f32.from_bits(p.events[d + 1]) < full_gain * 0.5
+    assert sounded(p, S_CALL)
+    for _ in 0..60u64 { frame(mut p); assert audio_event(p, bxr.abi.EVENT_VOLUME) is .None }
+    let restored: u32 = 0
+    for _ in 0..50u64 {
+        frame(mut p)
+        if audio_event(p, bxr.abi.EVENT_VOLUME) is .Some(i) {
+            assert f32.from_bits(p.events[i + 1]) == full_gain
+            restored += 1
+        }
+    }
+    assert restored == 1
+    p.f.beat = 12.75
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    assert audio_event(p, bxr.abi.EVENT_MUSIC, 0) is .Some(_)
+    p.f.beat = bxr.abi.NO_BEAT
+    for _ in 0..80u64 {
+        frame(mut p)
+        assert audio_event(p, bxr.abi.EVENT_MUSIC) is .None && audio_event(p, bxr.abi.EVENT_SONG) is .None
+        assert audio_event(p, bxr.abi.EVENT_SOUND) is .None
+    }
+    set_paused(mut p.g, mut p.w, false)
+    frame(mut p)
+    let .Some(r) = audio_event(p, bxr.abi.EVENT_SONG) else { assert false; return }
+    assert f32.from_bits(p.events[r + 5]) == 12.75
+    p.f.beat = 63.99
+    frame(mut p)
+    p.f.beat = bxr.abi.NO_BEAT
+    frame(mut p)
+    let .Some(v) = audio_event(p, bxr.abi.EVENT_SONG) else { assert false; return }
+    assert f32.from_bits(p.events[v + 5]) == 0.0
+    for _ in 0..100u64 { frame(mut p); assert audio_event(p, bxr.abi.EVENT_SONG) is .None }
+}
+
+test "audio falls back once without a file, keeps the owl and race scores and honors a stopped headset" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Free)
+    frame(mut p)
+    p.f.dt = 0.1
+    let fallback: u32 = 0
+    for _ in 0..120u64 {
+        frame(mut p)
+        assert audio_event(p, bxr.abi.EVENT_SONG) is .None
+        if audio_event(p, bxr.abi.EVENT_MUSIC, 64.0f32.to_bits()) is .Some(_) { fallback += 1 }
+    }
+    assert fallback == 1
+    for (mode, bpm) in [(Mode.Owl, 124.0f32), (Mode.Bells, 104.0f32), (Mode.Free, 64.0f32)] {
+        begin(mut p.g, mut p.w, mode)
+        frame(mut p)
+        assert audio_event(p, bxr.abi.EVENT_MUSIC, bpm.to_bits()) is .Some(_)
+        assert audio_event(p, bxr.abi.EVENT_SONG) is .None
+    }
+    p.f.dt = 0.0
+    p.f.menu_open = true
+    frame(mut p)
+    assert p.g.paused && audio_event(p, bxr.abi.EVENT_MUSIC, 0) is .Some(_)
+    assert audio_event(p, bxr.abi.EVENT_SOUND) is .None
+    p.f.menu_open = false
+    fly_on(mut p, 10)
+    assert p.g.music.track == .Off
+}
+
+test "audio layers one wing on a beat and throws a skim back from the stone" {
+    let p = player(bxr.abi.MODE_FLAT, bxr.abi.HAND_NONE)
+    p.f.desktop.keys = bxr.abi.KEY_SPACE
+    frame(mut p)
+    assert sounded(p, S_STROKE) && !sounded(p, S_SWEEP) && sounded(p, S_FLAP)
+    p.f.desktop.keys = 0
+    let past: u32 = 0
+    for _ in 0..100u64 {
+        frame(mut p)
+        assert !sounded(p, S_STROKE) && !sounded(p, S_SWEEP)
+        if audio_event(p, bxr.abi.EVENT_SOUND, p.g.sounds[S_SKIM]) is .Some(j) {
+            let at = v3(f32.from_bits(p.events[j + 4]), f32.from_bits(p.events[j + 5]), f32.from_bits(p.events[j + 6]))
+            let stone = p.g.flight.pos.sub(p.g.flight.aside.scale(p.g.flight.near))
+            assert at.distance(stone) < 0.01 && f32.from_bits(p.events[j + 7]) >= 3.0
+            past += 1
+        }
+    }
+    assert past == 1
+    p.f.desktop.keys = bxr.abi.KEY_SPACE
+    frame(mut p)
+    assert sounded(p, S_SWEEP) && !sounded(p, S_STROKE)
+}
+
+test "audio rings on a gate, including an off-centre pass, never on a miss" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Bells)
+    for i in 0..3u64 {
+        p.w.begin()
+        let gate = p.g.run.rings[i]
+        let side = gate.way.cross(math.Vec3.Y).normalize_or_zero().scale(gate.wide * [0.0f32, 2.0, 0.8][i])
+        play(mut p.g, mut p.w, gate.at.sub(gate.way).add(side), gate.at.add(gate.way.scale(4.0)).add(side), 0.1)
+        p.w.finish(p.f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+        assert p.g.run.next == i + 1
+        assert sounded(p, S_GATE) == (i != 1)
+        assert audio_event(p, bxr.abi.EVENT_SOUND, bxr.abi.SND_FAIL).is_some() == (i == 1)
+    }
+}
+
+test "audio lets a moth answer once from its own side at a useful distance" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Hunt)
+    let at = p.g.flight.pos
+    let side = turned(math.Vec3.X, p.g.flight.heading)
+    // The bowl on the next spire would answer earlier, in a lower register of the same sound.
+    for i in 0..p.g.bowls.empty.len() { p.g.bowls.empty[i] = 10.0 }
+    p.g.prey.lead(p.g.plan, 0, at, forward(p.g.flight.heading), 0.0, 0.0)
+    p.g.prey.moths[STRING - 1].at = at.add(side.scale(16.0))
+    call(mut p.g, mut p.w, at)
+    let heard: u32 = 0
+    for _ in 0..26u64 {
+        frame(mut p)
+        if audio_event(p, bxr.abi.EVENT_SOUND, p.g.sounds[S_PING]) is .Some(j) {
+            let from = v3(f32.from_bits(p.events[j + 4]), f32.from_bits(p.events[j + 5]), f32.from_bits(p.events[j + 6]))
+            assert from.sub(at).dot(side) > 13.9
+            assert f32.from_bits(p.events[j + 7]) == 6.0
+            heard += 1
+        }
+    }
+    assert heard == 1 && p.g.prey.moths[STRING - 1].lit > 0.0
+}

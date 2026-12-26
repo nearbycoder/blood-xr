@@ -142,11 +142,13 @@ pub struct Game {
     eager_beats: u32
     bell_rest: [f32; 8]
     toll: f32
-    sounds: [u32; 15]
+    sounds: [u32; 25]
     /// Seconds until the market, the river and a dog are heard again.
     town_due: [f32; 3]
     turn: u64
-    tune: u32
+    music: Music = Music {}
+    keeper: Keeper = Keeper {}
+    stroke_due: f32 = 0.0
 }
 
 // Places in `Game.sounds`.
@@ -165,8 +167,16 @@ const S_MURMUR: u64 = 11
 const S_LAP: u64 = 12
 const S_DOG: u64 = 13
 const S_RUSH: u64 = 14
-/// By name, in the same order. sounds.mjs makes them.
-const SOUNDS: [str; 15] = ["air", "flap", "call", "ping", "snap", "gulp", "bell", "hoot", "shriek", "chime", "gasp", "murmur", "lap", "dog", "rush"]
+const S_STROKE: u64 = 15
+const S_SWEEP: u64 = 16
+const S_GATE: u64 = 17
+const S_SKIM: u64 = 18
+const S_KEEPER: u64 = 19
+/// sounds.mjs makes the first fifteen. The keeper's phrases come in pairs, in caption order.
+const SOUNDS: [str; 25] = [
+    "air", "flap", "call", "ping", "snap", "gulp", "bell", "hoot", "shriek", "chime", "gasp", "murmur", "lap", "dog", "rush",
+    "stroke", "sweep", "gate", "skim", "moths", "fly", "gold", "last", "home", "fold"
+]
 
 // ── Setup ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -186,8 +196,8 @@ pub fn setup(mut w: bxr.World) -> Game {
     let words = Words.new(mut w, menu.kit, bat)
     let feel = Feel.new(mut w)
     let shade = bxr.interact.Shade.new(mut w)
-    let sounds: [u32; 15] = [0; 15]
-    for i in 0..15u64 { sounds[i] = w.load_sound("../../demos/noctule/sounds/night-${SOUNDS[i]}.ogg") }
+    let sounds: [u32; 25] = [0; 25]
+    for i in 0..SOUNDS.len { sounds[i] = w.load_sound("../../demos/noctule/sounds/night-${SOUNDS[i]}.ogg") }
     let flight = Flight.new(ledge.at, ledge.yaw)
     let bowls = Bowls.new(plan)
     let run = Run.new(plan, .Bells)
@@ -197,7 +207,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         tracker: bxr.input.Tracker.new(), menu, sky, air, dawn: 0.0, city, wings, show, owl_shape, shade, leap: .None, device: 99, blend: 0, placed: false, time: 0.0
         hung: bxr.input.Pose.IDENTITY, loose: true, hud: ledge.yaw, quiet: 0.0, still: 0.0, hinted: 0.0, hints: 0, told: 0, learnt: 0, lesson: 0.0, taught: 99, eager: 0.0, eager_beats: 0, bell_rest: [0.0; 8], toll: 12.0
         book: Book {}, words, feel, gone: 0.0, hawks: 0, rival: [], flinch: 0.0, walls: [Wall {}; 3], wings_due: 0.0, heart_due: 0.0, chuff_due: 0.0
-        sounds, town_due: [1.0, 1.5, 21.0], turn: 0, tune: 99
+        sounds, town_due: [1.0, 1.5, 21.0], turn: 0
     }
 }
 
@@ -210,6 +220,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode != g.device || f.blend != g.blend { enter(mut g, mut w, f) }
     if !g.placed {
         g.placed = true
+        g.keeper.hush()
+        music(mut g, mut w, f)
         bring(mut g, mut w, f, Perch { at: g.flight.pos, yaw: g.flight.heading })
         return
     }
@@ -234,7 +246,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let panel = flat && (g.menu.up() || g.menu.corner.hit(f.head.pos, pointers[1].dir).is_some())
     g.arms.update(g.tracker, f, dt, panel)
     if !flat { hang_menu(mut g, mut w, f) }
-    let act = g.menu.step(mut w, pointers, f.head.pos, f.blend, !flat, dt)
+    let act = g.menu.step(mut w, pointers, f.head.pos, f.blend, !flat, g.set.sounds, dt)
     if act is .Some(a) { obey(mut g, mut w, a) }
 
     let up = g.menu.up()
@@ -243,7 +255,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     // The headset's menu stops time by itself. This leaves the pause menu behind it.
     if f.menu_open && g.stage == .Flying && !g.paused { set_paused(mut g, mut w, true) }
-    if g.arms.call && !up { call_out(mut g, mut w) }
+    if g.arms.call && !up && !g.paused && dt > 0.0 { call_out(mut g, mut w) }
     if g.arms.perch && g.stage == .Flying && !g.paused { if g.perched { launch(mut g, mut w) } else { perch(mut g, mut w) } }
     // What pressed a button isn't a wing beat as well.
     if act is .None { take_off(mut g, mut w, f, up, dt) }
@@ -253,8 +265,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let now = if w.rig == f.rig { was } else { g.flight.pos }
     let aloft = g.stage == .Flying && !g.paused && !g.perched
     if aloft { play(mut g, mut w, was, now, dt); roam(mut g, mut w, was, now, speed, dt) }
-    ring_out(mut g, mut w, f.head.pos, dt)
-    brush_bells(mut g, mut w, was, now, dt)
+    if dt > 0.0 { ring_out(mut g, mut w, f.head.pos, dt) }
+    if g.stage == .Flying && !g.paused { brush_bells(mut g, mut w, was, now, dt) }
     leap_when_dark(mut g, mut w, f, flat, dt)
 
     let facing = wrap(f.rig.yaw + g.arms.body)
@@ -271,6 +283,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     // Fewer of them for whoever asked for calm: they are what makes speed felt.
     g.feel.specks(mut w, f.head.pos, g.flight.velocity, if aloft { [0.35f32, 0.75, 1.0][g.set.comfort.to_u64()] * smaller(f.choices.plenty(), 1.0) } else { 0.12 })
     draw(mut g, mut w, f.head.pos, dt)
+    keeper(mut g, mut w, f.time, dt)
+    music(mut g, mut w, f)
     talk(mut g, mut w, f, facing, dt)
     listen(mut g, mut w, speed, dt)
 }
@@ -376,7 +390,6 @@ fn launch(mut g: Game, mut w: bxr.World) {
     // It cries out as it lets go, and the whole town answers.
     g.echo.age = 9.0
     call(mut g, mut w, g.flight.pos)
-    play_music(mut g, mut w)
 }
 
 /// The nearest place to hang, a blink away.
@@ -435,7 +448,7 @@ pub fn call(mut g: Game, mut w: bxr.World, from: math.Vec3) {
         }
     }
     if g.owl.dazzle(from) {
-        say(mut g, mut w, S_SHRIEK, g.owl.at, 0.7, 0.8)
+        say(mut g, mut w, S_SHRIEK, g.owl.at, 0.7, 0.8, 6.0)
         g.words.hush(.Alarm)
         g.words.tell(mut w, 87, "The owl turned away", .Find, 2.0)
         deed(mut g, mut w, DEED_OWL)
@@ -452,7 +465,7 @@ priv fn ring_out(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
         if g.walls[i].due < 0.0 || g.echo.age < g.walls[i].due { continue }
         g.walls[i].due = -1.0
         let d = g.walls[i].at.sub(eye)
-        say(mut g, mut w, S_CALL, eye.add(d.normalize_or_zero().scale(smaller(d.length(), 12.0))), 0.20, 0.86)
+        say(mut g, mut w, S_CALL, eye.add(d.normalize_or_zero().scale(smaller(d.length(), 12.0))), 0.25, 0.86, 7.0)
     }
     let was = g.echo.reach
     let t = g.echo.age
@@ -501,7 +514,7 @@ priv fn ring_out(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
 @inline(never)
 priv fn answer(mut g: Game, mut w: bxr.World, which: u64, eye: math.Vec3, at: math.Vec3, gain: f32, pitch: f32) {
     let d = at.sub(eye)
-    say(mut g, mut w, which, eye.add(d.normalize_or_zero().scale(smaller(d.length(), 14.0))), gain, pitch)
+    say(mut g, mut w, which, eye.add(d.normalize_or_zero().scale(smaller(d.length(), 14.0))), gain, pitch, 6.0)
 }
 
 priv fn brush_bells(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) {
@@ -534,8 +547,8 @@ priv fn toll(mut g: Game, mut w: bxr.World, i: u64, gain: f32) {
     let low = 0.72 + 0.09 * ((i * 3) % 8).to_f32()
     let at = g.plan.bells[i]
     if g.set.sounds {
-        w.sound(g.sounds[S_BELL], at, gain, low)
-        w.sound(bxr.abi.SND_CHIME, at, gain * 0.35, low * 0.42)
+        w.sound(g.sounds[S_BELL], at, gain, low, 19.0)
+        w.sound(bxr.abi.SND_CHIME, at, gain * 0.35, low * 0.42, 19.0)
     }
 }
 
@@ -544,6 +557,9 @@ priv fn toll(mut g: Game, mut w: bxr.World, i: u64, gain: f32) {
 /// The things that last one flight. The town, the night book and the chosen wings last longer.
 @inline(never)
 priv fn ready(mut g: Game, mut w: bxr.World, mode: Mode) {
+    g.keeper.hush()
+    g.keeper.aloft = 0.0
+    g.stroke_due = 0.0
     g.mode = mode
     g.stage = .Flying
     g.paused = false
@@ -596,7 +612,6 @@ pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
     if g.device != bxr.abi.MODE_FLAT { g.arms.rest(0.5) }
     let ledge = g.plan.perches[0]
     if g.leap is .Some(_) || g.flight.pos.sub(ledge.at).length() > 1.5 || wrap(g.flight.heading - ledge.yaw).abs() > 0.12 { g.leap = .Some(ledge) }
-    play_music(mut g, mut w)
 }
 
 /// One step of whatever is being played, between two places of the head.
@@ -607,7 +622,10 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
     let mouth = now.add(v3(0.0, -0.15, 0.0))
     let got: [Catch; 4] = [Catch { at: math.Vec3.ZERO, gold: false, points: 0, run: 0 }; 4]
     let n = g.prey.step(g.plan, mouth, way, dt, mut got, travel)
-    for i in 0..n { eat(mut g, mut w, got[i]) }
+    for i in 0..n {
+        eat(mut g, mut w, got[i])
+        if got[i].gold && !g.prey.rush && (g.mode == .Free || g.mode == .Hunt) { g.keeper.next = DISCOVERY }
+    }
     if g.prey.chase(g.plan, mouth, pace(g.set.comfort.to_u64()).cruise, dt, travel) {
         let at = mouth.add(way)
         eat(mut g, mut w, Catch { at, gold: true, points: HAWK, run: g.prey.run })
@@ -644,7 +662,7 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
             let did = g.owl.step(g.plan, now, g.flight.velocity, pace(g.set.comfort.to_u64()).cruise, unit(g.clock / DAWN), dt, travel)
             match did {
                 .Nothing => {}
-                .Hoots => { say(mut g, mut w, S_HOOT, g.owl.at, 0.9, 1.0) }
+                .Hoots => { say(mut g, mut w, S_HOOT, g.owl.at, 0.9, 1.0, 15.0) }
                 .Screeches => {
                     answer(mut g, mut w, S_SHRIEK, now, g.owl.at, 1.0, 1.0)
                     both(mut w, 0.5, 120.0)
@@ -712,11 +730,14 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
             }
             // Up the scale as the flight goes on.
             let step = [1.0f32, 1.125, 1.25, 1.5, 1.6875][i % 5] * if (i / 5) % 2 == 1 { 1.0 } else { 0.75 }
-            if g.set.sounds { w.sound_near(g.sounds[S_CHIME], 0.6, step) }
             // Through the middle it throws the bat on, and rings a fifth higher as well.
             let clean = g.run.clean > 0
             g.flight.urge(if clean { 0.5 } else { 0.22 })
-            if clean && g.set.sounds { w.sound_near(g.sounds[S_CHIME], 0.4, step * 1.5); w.sound_near(bxr.abi.SND_WHOOSH, 0.4, 0.8) }
+            if g.set.sounds {
+                w.sound_near(g.sounds[S_CHIME], 0.6, step)
+                w.sound_near(g.sounds[S_GATE], if clean { 0.47 } else { 0.31 }, 0.88 + 0.30 * unit(g.flight.speed / 20.0))
+                if clean { w.sound_near(g.sounds[S_CHIME], 0.4, step * 1.5) }
+            }
             both(mut w, if clean { 0.85 } else { 0.45 }, if clean { 90.0 } else { 40.0 })
             g.show.dust.burst(ring.at.add(ring.way.scale(3.0)), ring.way, 26, bxr.anim.Burst {
                 speed: g.flight.speed * 1.15, speed_vary: 0.25, spread: 0.30, radius: ring.wide * 0.8, life: 0.8, size: 0.05, gravity: 0.0, drag: 0.4
@@ -790,7 +811,7 @@ priv fn roam(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, spee
     if g.feel.gone_by(g.flight.near, speed, dt) {
         let at = now.sub(g.flight.aside.scale(g.flight.near))
         let close = 1.0 - unit((g.flight.near - 0.6) / 2.4)
-        say(mut g, mut w, S_RUSH, at, (0.35 + 0.6 * close) * unit(speed / 14.0), 1.35 + 0.3 * close)
+        say(mut g, mut w, S_SKIM, at, (0.30 + 0.40 * close) * unit(speed / 14.0), 0.93 + 0.28 * close, 3.0)
         let off = g.flight.aside.dot(right)
         // On the side it goes by, or in both hands when it is below.
         if off > -0.5 { w.haptic(0, 0.2 + 0.5 * close, 50.0) }
@@ -927,7 +948,6 @@ pub fn finish(mut g: Game, mut w: bxr.World) {
         w.sound_near(bxr.abi.SND_CHIME, 0.5, if better || won { 1.0 } else { 0.7 })
         if better || won { w.sound_near(g.sounds[S_BELL], 0.6, 0.9) }
     }
-    play_music(mut g, mut w)
 }
 
 /// Back to the ledge and its menu.
@@ -936,7 +956,6 @@ pub fn to_ledge(mut g: Game, mut w: bxr.World) {
     g.stage = .Ledge
     g.leap = .Some(g.plan.perches[0])
     g.menu.open(mut w, .Main)
-    play_music(mut g, mut w)
 }
 
 /// Stops in the air, gently, or flies on. The only way in and out.
@@ -950,14 +969,14 @@ pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
 @inline(never)
 fn obey(mut g: Game, mut w: bxr.World, act: Act) {
     match act {
-        .Fly => { begin(mut g, mut w, .Free) }
+        .Fly => { begin(mut g, mut w, .Free); g.keeper.next = WELCOME }
         .OpenGames => { g.menu.open(mut w, .Games) }
         .OpenSettings => { g.menu.open(mut w, .Settings) }
         .OpenHelp => { g.menu.open(mut w, .Help) }
         .OpenBook => { g.menu.open(mut w, .Book) }
         .Wear(i) => { if i <= skin_for(full(g)) { g.book.wear = i; keep_book(mut g, mut w) } }
         .Back => { let to = if g.menu.screens.screen == .Games { Screen.Main } else { g.menu.screens.under }; g.menu.open(mut w, to) }
-        .Hunt => { begin(mut g, mut w, .Hunt) }
+        .Hunt => { begin(mut g, mut w, .Hunt); g.keeper.next = WELCOME }
         .Bells => { begin(mut g, mut w, .Bells) }
         .River => { begin(mut g, mut w, .River) }
         .OutflyOwl => { begin(mut g, mut w, .Owl) }
@@ -967,6 +986,7 @@ fn obey(mut g: Game, mut w: bxr.World, act: Act) {
         .Sitting => { g.set.sitting = !g.set.sitting; keep_settings(mut g, mut w) }
         .Thumbs => { g.set.thumbs = !g.set.thumbs; keep_settings(mut g, mut w) }
         .Sounds => { g.set.sounds = !g.set.sounds; keep_settings(mut g, mut w) }
+        .Voice => { g.set.voice = !g.set.voice; keep_settings(mut g, mut w) }
         .Music => { g.set.music = !g.set.music; keep_settings(mut g, mut w) }
         .Resume => { set_paused(mut g, mut w, false) }
         .Restart => { let m = g.mode; begin(mut g, mut w, m) }
@@ -992,6 +1012,8 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.set.sitting = w.saved_number("sitting", 0) == 1
     g.set.thumbs = w.saved_number("thumbs", 0) == 1
     g.set.sounds = w.saved_number("sounds", 1) == 1
+    // Keep a quiet visit quiet when loading a save made before there was a voice.
+    g.set.voice = w.saved_number("voice", bit(g.set.sounds)) == 1
     g.set.music = w.saved_number("music", 1) == 1
     g.menu.show_settings(g.set)
     recall_book(mut g, mut w)
@@ -1000,9 +1022,8 @@ fn recall(mut g: Game, mut w: bxr.World) {
 
 fn keep_settings(mut g: Game, mut w: bxr.World) {
     let s = g.set
-    for (key, n) in [("comfort", s.comfort), ("sitting", bit(s.sitting)), ("thumbs", bit(s.thumbs)), ("sounds", bit(s.sounds)), ("music", bit(s.music))] { keep_number(mut w, key, n) }
+    for (key, n) in [("comfort", s.comfort), ("sitting", bit(s.sitting)), ("thumbs", bit(s.thumbs)), ("sounds", bit(s.sounds)), ("voice", bit(s.voice)), ("music", bit(s.music))] { keep_number(mut w, key, n) }
     g.menu.show_settings(s)
-    play_music(mut g, mut w)
 }
 
 // ── Pointing ───────────────────────────────────────────────────────────────────────────────────
@@ -1077,9 +1098,9 @@ fn both(mut w: bxr.World, strength: f32, ms: f32) { for i in 0..2u32 { w.haptic(
 
 /// A sound that never comes twice the same.
 @inline(never)
-priv fn say(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3, gain: f32, pitch: f32) {
+priv fn say(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3, gain: f32, pitch: f32, carries: f32 = 1.0) {
     g.turn += 1
-    if g.set.sounds { w.sound(g.sounds[which], at, gain, pitch * (0.95 + 0.1 * bxr.geo.unit(bxr.geo.hash2(3, g.turn.to_i32(), 7)))) }
+    if g.set.sounds && g.stage == .Flying && !g.paused { w.sound(g.sounds[which], at, gain, pitch * (0.95 + 0.1 * bxr.geo.unit(bxr.geo.hash2(3, g.turn.to_i32(), 7))), carries) }
 }
 
 @inline(never)
@@ -1088,22 +1109,33 @@ priv fn say_near(mut g: Game, mut w: bxr.World, which: u64, gain: f32, pitch: f3
     if g.set.sounds { w.sound_near(g.sounds[which], gain, pitch * (0.95 + 0.1 * bxr.geo.unit(bxr.geo.hash2(3, g.turn.to_i32(), 7)))) }
 }
 
+/// The first of the two beats that start a flight is felt on the ledge too.
+priv fn stroke(mut g: Game, mut w: bxr.World, flap: f32) {
+    if g.set.sounds && g.stroke_due == 0.0 {
+        // The deep push of the whole wing and the old papery edge at the tip.
+        let force = unit(flap / 1.4)
+        let which = if g.arms.beats % 2 == 0 { S_SWEEP } else { S_STROKE }
+        w.sound_near(g.sounds[which], 0.43 + 0.36 * force, 1.15 - 0.22 * force)
+        say_near(mut g, mut w, S_FLAP, 0.16 + 0.16 * force, 1.18 - 0.23 * force)
+        g.stroke_due = 0.18
+    }
+    both(mut w, 0.35 + 0.35 * smaller(flap, 1.4), 45.0)
+}
+
 priv fn listen(mut g: Game, mut w: bxr.World, speed: f32, dt: f32) {
-    if dt <= 0.0 { return }
+    if dt <= 0.0 || g.paused { return }
+    let wish = g.arms.wish
+    g.stroke_due = larger(g.stroke_due - dt, 0.0)
+    let flying = g.stage == .Flying && !g.perched
+    if wish.flap > 0.0 && (flying || (g.arms.by_arm && g.eager_beats == 1)) { stroke(mut g, mut w, wish.flap) }
+    if g.stage != .Flying { return }
     // Wind, as breaths laid over each other, louder and higher the faster it goes.
     let fast = unit(speed / 24.0)
-    let wish = g.arms.wish
-    let flying = g.stage == .Flying && !g.paused && !g.perched
     if due(mut g.feel.wind, 0.45, dt) {
         say_near(mut g, mut w, S_AIR, 0.05 + 0.66 * fast * std.f32.sqrt(fast), 0.70 + 0.85 * fast)
         // Folded wings, and stone close by, whistle over it.
         let edge = unit(larger(wish.tuck * fast * 1.3, (1.0 - g.flight.near / 3.5) * fast * 1.2))
         if flying && edge > 0.08 { say_near(mut g, mut w, S_RUSH, 0.34 * edge, 1.75 + 0.45 * fast) }
-    }
-    if wish.flap > 0.0 && (flying || g.arms.by_arm) {
-        say_near(mut g, mut w, S_FLAP, 0.34 + 0.32 * smaller(wish.flap, 1.4), 1.12 - 0.20 * smaller(wish.flap, 1.4))
-        // The air gives way with a thump.
-        both(mut w, 0.35 + 0.35 * smaller(wish.flap, 1.4), 45.0)
     }
     // Each hand feels the air that it pushes down, and a dive shakes them both.
     if due(mut g.feel.buzz, 0.05, dt) && flying {
@@ -1115,29 +1147,17 @@ priv fn listen(mut g: Game, mut w: bxr.World, speed: f32, dt: f32) {
     }
     // The town, to whoever comes down to it: talk in the market, the river against its quays, and a dog somewhere.
     let here = g.flight.pos
-    if !g.paused && due(mut g.town_due[0], 3.3, dt) && MARKET.sub(here).length() < 80.0 { say(mut g, mut w, S_MURMUR, MARKET.add(v3(0.0, 3.0, 0.0)), 1.0, 1.0) }
+    if due(mut g.town_due[0], 3.3, dt) && MARKET.sub(here).length() < 80.0 { say(mut g, mut w, S_MURMUR, MARKET.add(v3(0.0, 3.0, 0.0)), 0.65, 1.0, 13.0) }
     let off = here.x - river(here.z)
-    if !g.paused && due(mut g.town_due[1], 2.0, dt) && here.y < 18.0 && off.abs() < 30.0 {
-        say(mut g, mut w, S_LAP, v3(river(here.z) + if off > 0.0 { RIVER_HALF } else { -RIVER_HALF }, 0.4, here.z), 0.8, 1.0)
+    if due(mut g.town_due[1], 2.0, dt) && here.y < 18.0 && off.abs() < 30.0 {
+        say(mut g, mut w, S_LAP, v3(river(here.z) + if off > 0.0 { RIVER_HALF } else { -RIVER_HALF }, 0.4, here.z), 0.65, 1.0, 6.0)
     }
-    if !g.paused && due(mut g.town_due[2], 24.0 + (g.turn % 23).to_f32(), dt) && here.y < 90.0 {
+    if due(mut g.town_due[2], 24.0 + (g.turn % 23).to_f32(), dt) && here.y < 90.0 {
         let h = g.plan.houses[g.turn * 37 % g.plan.houses.len()].at.sub(here)
-        say(mut g, mut w, S_DOG, here.add(h.normalize_or_zero().scale(std.f32.clamp(h.length(), 12.0, 26.0))), 0.6, 1.0)
+        say(mut g, mut w, S_DOG, here.add(h.normalize_or_zero().scale(std.f32.clamp(h.length(), 12.0, 26.0))), 0.6, 1.0, 5.0)
     }
     // The night train, over the river.
     let train = g.city.funnel()
     let far = train.sub(g.flight.pos).length()
-    if due(mut g.chuff_due, 0.36, dt) && far < 130.0 { say(mut g, mut w, S_RUSH, train, 0.9, 0.55) }
-}
-
-fn play_music(mut g: Game, mut w: bxr.World) {
-    let tune: u32 = if !g.set.music { 0 } else if g.stage == .Flying && g.mode == .Owl { 2 } else if g.stage == .Flying && g.mode != .Free { 3 } else { 1 }
-    if tune == g.tune { return }
-    g.tune = tune
-    match tune {
-        0 => { w.stop_music() }
-        1 => { w.music(64.0, 1412, 0.16) }
-        2 => { w.music(124.0, 666, 0.26) }
-        _ => { w.music(104.0, 77, 0.22) }
-    }
+    if due(mut g.chuff_due, 0.36, dt) && far < 130.0 { say(mut g, mut w, S_RUSH, train, 0.7, 0.55, 10.0) }
 }
