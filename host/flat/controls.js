@@ -77,6 +77,8 @@ class Hand {
     this.side = side;
     this.x = side * 0.25;
     this.y = -0.3;
+    this.downX = this.x;
+    this.downY = this.y;
     this.held = 0;
     // Pressed since the last frame, so a click shorter than a frame is still seen once.
     this.tapped = 0;
@@ -96,6 +98,12 @@ class Hand {
   /** The hand is about to jump somewhere else; that jump is not a throw. */
   forget() {
     this.count = 0;
+  }
+
+  /** A drag can reach a different object before the game sees the press. */
+  rememberDown() {
+    this.downX = this.x;
+    this.downY = this.y;
   }
 
   press() {
@@ -371,6 +379,7 @@ class FlatControls {
     if (!now) this.#pressedHere = false;
     const hand = this.#hands[1];
     if (changed & 1) {
+      if (now & 1) hand.rememberDown();
       if (this.dragLooks && !this.#locked) {
         if (now & 1) this.#dragged = 0;
         else if (this.#dragged < CLICK_SLOP) hand.tapped |= abi.BTN_TRIGGER;
@@ -469,6 +478,7 @@ class FlatControls {
     const hand = this.#hands[side];
     hand.forget();
     this.#aimAt(hand, e);
+    hand.rememberDown();
     hand.driven = true;
     hand.waiting = true;
     hand.waitFrames = 0;
@@ -594,8 +604,6 @@ class FlatControls {
     this.#writeHand(input, 1, extra, 0, 0, dt);
 
     const d = abi.IN_DESKTOP;
-    input[d + abi.DESK_X] = hands[1].x;
-    input[d + abi.DESK_Y] = hands[1].y;
     input[d + abi.DESK_BUTTONS] = this.#mouse;
     // Notches, positive away from you. Looking right and up is positive too.
     input[d + abi.DESK_WHEEL] = this.#wheel;
@@ -696,6 +704,15 @@ class FlatControls {
         if (hand.lifted) hand.held &= ~abi.BTN_TRIGGER;
       }
     }
+    // The touch preview, first trigger frame and desktop cursor must all pick the
+    // same spot. On the following frame take the latest position of the drag.
+    const down = hand.waiting || (hand.tapped & abi.BTN_TRIGGER);
+    const cursorX = down ? hand.downX : hand.x;
+    const cursorY = down ? hand.downY : hand.y;
+    if (index === 1) {
+      input[abi.IN_DESKTOP + abi.DESK_X] = cursorX;
+      input[abi.IN_DESKTOP + abi.DESK_Y] = cursorY;
+    }
     const buttons = hand.held | hand.tapped | extra;
     hand.tapped = 0;
 
@@ -718,8 +735,8 @@ class FlatControls {
       return;
     }
     // The line of sight through the cursor, in head space.
-    let dx = hand.x * lens[1];
-    let dy = hand.y * lens[0];
+    let dx = cursorX * lens[1];
+    let dy = cursorY * lens[0];
     let dz = -1;
     const n = 1 / Math.sqrt(dx * dx + dy * dy + 1);
     dx *= n; dy *= n; dz *= n;
@@ -729,9 +746,9 @@ class FlatControls {
     const aside = (1 - 0.85 * clamp((this.#reachNow - 0.6) / 0.6, 0, 1)) * Math.min(arc, 1);
     // Tucked in on narrow screens and towards the edges, or the hand would leave the picture.
     const slim = clamp(lens[1] / 0.8, 0.5, 1);
-    const inside = 1 - 0.8 * Math.max(hand.x * hand.side, 0);
+    const inside = 1 - 0.8 * Math.max(cursorX * hand.side, 0);
     const x = dx * reach + HAND_X * hand.side * aside * slim * inside;
-    const y = dy * reach + HAND_Y * aside * (1 - 0.8 * Math.max(-hand.y, 0));
+    const y = dy * reach + HAND_Y * aside * (1 - 0.8 * Math.max(-cursorY, 0));
     const z = dz * reach + HAND_Z * aside * inside;
     if (index === 1) {
       this.#along = x * dx + y * dy + z * dz;

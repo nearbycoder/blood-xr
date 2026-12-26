@@ -230,6 +230,31 @@ test('flat: mouse buttons, and clicks shorter than a frame', async (t) => {
   await page.mouse.up();
 });
 
+for (const pointerType of ['mouse', 'touch']) {
+  test(`flat: a fast ${pointerType} drag picks up what was under the press`, async (t) => {
+    const { page, clear, log, frames: warmup } = await stage(t, FULL, { viewport: { width: 2560, height: 1440 } });
+    await warmup();
+    await clear();
+    // On the Workbench the two positions can be on different rows of the pile.
+    // Deliver both events in one turn so there cannot be a frame between them.
+    await page.evaluate((pointerType) => {
+      const at = { bubbles: true, pointerId: 1, pointerType, buttons: 1 };
+      const { canvas } = window.stage;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { ...at, clientX: 1465, clientY: 809 }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, clientX: 1493, clientY: 828 }));
+    }, pointerType);
+    const frames = (await log()).filter((f) => f[RIGHT + abi.HAND_BUTTONS] & abi.BTN_TRIGGER);
+    assert.ok(frames.length >= 2);
+    for (const [frame, x, y] of [[frames[0], 1465, 809], [frames[1], 1493, 828]]) {
+      const nx = x / 1280 - 1;
+      const ny = 1 - y / 720;
+      assert.ok(Math.abs(frame[abi.IN_DESKTOP + abi.DESK_X] - nx) < 1e-6);
+      assert.ok(Math.abs(frame[abi.IN_DESKTOP + abi.DESK_Y] - ny) < 1e-6);
+      assert.ok(miss(frame, RIGHT, under(frame, nx, ny, 3)) < 0.001);
+    }
+  });
+}
+
 test('flat: an upward flick throws up and forwards, and velocity settles', async (t) => {
   const { page, input, clear, log } = await stage(t, FULL);
   await page.mouse.move(640, 560);
