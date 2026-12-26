@@ -94,6 +94,7 @@ const START = [0, 1.625, -1.12];
 
 test('a visitor starts a night with the mouse, shoots, pauses and keeps the score', { timeout: 120_000 }, async (t) => {
   const { page, errors } = await visit(t);
+  await listen(page);
   await page.waitForTimeout(1500);
   await shot(page, 'menu');
   const click = async (x, y) => {
@@ -140,6 +141,7 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 
   // Left alone, the candles go out one by one.
   await until(page, 'The night is over', 60_000);
+  assert.equal(await page.evaluate(() => window.effects.filter((id) => id === 'wick.mp3').length), 5);
   await page.waitForTimeout(900);
   await shot(page, 'result');
   assert.ok(Number(await page.evaluate(() => window.saved('night'))) > 400, 'the best score is kept');
@@ -149,6 +151,7 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 
 test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { viewport: { width: 390, height: 780 } });
+  await listen(page);
   const touch = await fingers(page);
   const tap = async (x, y) => {
     await touch('touchStart', [{ x, y }]);
@@ -166,6 +169,8 @@ test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
   await tap(34, 30);
   await until(page, 'Paused');
   assert.equal(await page.evaluate(() => window.saved('loads by hand')), '1');
+  assert.deepEqual(await page.evaluate(() => window.effects.filter((id) => id !== 'grave.mp3')), ['brass.mp3', 'latch.mp3']);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0]);
   await page.waitForTimeout(wait(450));
   await tap(195, 331);
   await until(page, 'Playing');
@@ -238,6 +243,7 @@ test('a lost controller cannot keep firing and losing both pauses the crowd', { 
 
 test('in a headset each controller is a gun, and B pauses', { timeout: 90_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
+  await listen(page);
   await aim(page, 'controllers.left', HANDS.left, [-0.6, 0.6, -1.2]);
   await aim(page, 'controllers.right', HANDS.right, START);
   await enter(page, 'vr');
@@ -261,6 +267,8 @@ test('in a headset each controller is a gun, and B pauses', { timeout: 90_000 },
   await until(page, 'Paused');
   await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 0));
   await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0]);
+  assert.ok(await page.evaluate(() => window.effects.includes('grave.mp3')));
   await shot(page, 'xr-pause');
   assert.deepEqual(errors, []);
 });
@@ -298,5 +306,88 @@ test('in the player’s own room they come out of the floor', { timeout: 60_000 
     await page.waitForTimeout(60);
   }, () => squeeze(page, (v) => window.headset.controllers.right.updateButtonValue('trigger', v)));
   await shot(page, 'ar');
+  assert.deepEqual(errors, []);
+});
+
+/** Count what Chrome actually starts, including the offset into the score after a pause. */
+async function listen(page) {
+  await page.evaluate((abi) => {
+    const { x, audio } = window.app;
+    const start = AudioBufferSourceNode.prototype.start;
+    window.watch = [];
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.buffer?.duration > 47 && !this.loop) window.watch.push(args[1] ?? 0);
+      return start.apply(this, args);
+    };
+    window.effects = [];
+    const play = audio.play.bind(audio);
+    audio.play = (id, ...args) => {
+      const played = play(id, ...args);
+      const url = x.loads.get(`${abi.LOAD_SOUND} ${id}`);
+      if (played && url?.startsWith('sounds/')) window.effects.push(url.slice(7));
+      return played;
+    };
+    window.beat = () => x.input[abi.IN_BEAT];
+  }, { ...abi });
+}
+
+test('midnight is silent until a press and the score comes back once after the count', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  assert.equal(await page.evaluate(() => window.app.audio.running), false);
+  await listen(page);
+  await press(page, { x: 640, y: 292 });
+  await page.waitForFunction(() => window.watch.length && window.effects.includes('grave.mp3'));
+  await page.evaluate(() => {
+    const { audio } = window.app;
+    const analyser = audio.context.createAnalyser();
+    audio.musicInput.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    window.level = () => {
+      analyser.getFloatTimeDomainData(samples);
+      return Math.max(...samples.map(Math.abs));
+    };
+  });
+  await page.waitForFunction(() => window.level() > 0.002);
+  await press(page, { x: 850, y: 268 });
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => window.effects.includes('latch.mp3'));
+  assert.deepEqual(await page.evaluate(() => window.effects), ['grave.mp3', 'brass.mp3', 'latch.mp3']);
+  const beat = await page.evaluate(() => window.beat());
+  await page.keyboard.press('Escape');
+  await until(page, 'Paused');
+  await page.waitForFunction((off) => window.beat() === off && window.level() < 0.0001, abi.NO_BEAT);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => window.watch.length > 1 && window.beat() > 0);
+  const [start, from] = await page.evaluate(() => window.watch);
+  assert.equal(start, 0);
+  assert.ok(Math.abs(from - beat * 60 / 80) < 0.45, `resumed at ${from}s after beat ${beat}`);
+  await ask(page, 'setting', { name: 'sounds', to: 'off' });
+  await ask(page, 'night', { action: 'start' });
+  await page.waitForFunction(() => window.watch.length >= 3);
+  await press(page, { x: 850, y: 268 });
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => window.beat() > 2);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0, from, 0]);
+  assert.deepEqual(await page.evaluate(() => window.effects), ['grave.mp3', 'brass.mp3', 'latch.mp3']);
+  await ask(page, 'setting', { name: 'music', to: 'off' });
+  await page.waitForFunction((off) => window.beat() === off && window.level() < 0.0001, abi.NO_BEAT);
+  assert.deepEqual([await saved(page, 'sounds'), await saved(page, 'music')], ['0', '0']);
+  assert.deepEqual(errors, []);
+});
+
+test('a slow download cannot interrupt the fallback music', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  await listen(page);
+  const { promise, resolve } = Promise.withResolvers();
+  await page.route('**/the-watch.mp3', (route) => { resolve(route); });
+  const request = page.waitForRequest('**/the-watch.mp3');
+  await press(page, { x: 640, y: 292 });
+  await request;
+  await page.waitForFunction(() => window.beat() > 0.5);
+  const loaded = page.waitForResponse('**/the-watch.mp3');
+  await (await promise).continue();
+  assert.ok((await loaded).ok());
+  await page.waitForFunction(() => window.beat() > 2.5);
+  assert.deepEqual(await page.evaluate(() => window.watch), []);
   assert.deepEqual(errors, []);
 });
