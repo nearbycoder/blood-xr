@@ -75,6 +75,16 @@ priv struct Stroke {
     between: f32 = 0.0
 }
 
+/// Measured from the start of a stroke to a particular frame.
+@derive(Copy)
+priv struct Travel {
+    time: f32 = 0.0
+    /// A hand may disappear behind each hip in turn. Count their gaps separately.
+    unseen: [f32; 2] = [0.0; 2]
+    /// Distance covered by the midpoint of the hands.
+    drift: f32 = 0.0
+}
+
 /// Where everything was at one end of a stroke.
 @derive(Copy)
 priv struct End {
@@ -106,9 +116,8 @@ pub struct Swing {
     priv far: End = End {}
     priv way: f32 = 0.0
     priv reach: f32 = 0.0
-    priv age: f32 = 0.0
-    priv far_age: f32 = 0.0
-    priv unseen: f32 = 0.0
+    priv path: Travel = Travel {}
+    priv far_path: Travel = Travel {}
     priv last: Stroke = Stroke {}
     priv quiet: f32 = 0.0
     priv pace: f32 = 0.0
@@ -206,9 +215,8 @@ priv fn Swing.begin(mut s: Swing, head: bxr.input.Pose) {
     s.far = s.from
     s.way = 0.0
     s.reach = 0.0
-    s.age = 0.0
-    s.far_age = 0.0
-    s.unseen = 0.0
+    s.path = Travel {}
+    s.far_path = Travel {}
 }
 
 priv fn ahead(yaw: f32) -> math.Vec3 { math.Vec3.new(-std.f32.sin(yaw), 0.0, -std.f32.cos(yaw)) }
@@ -234,8 +242,10 @@ priv fn Swing.judge(mut s: Swing, run: Run, head: bxr.input.Pose, k: f32, dt: f3
         s.yaw = turn_to(s.yaw, body, 1.0 - std.f32.exp(-dt / 0.3))
     }
     let fwd = ahead(s.yaw)
-    s.age += dt
-    if s.gap[0] > 0.0 || s.gap[1] > 0.0 { s.unseen += dt }
+    s.path.time += dt
+    for h in 0..2u64 { if s.gap[h] > 0.0 { s.path.unseen[h] += dt } }
+    // Fidgeting hands can end up back on the line after a long detour. Count the whole path.
+    s.path.drift += s.vel[0].add(s.vel[1]).length() * (0.5 * dt)
     let apart = s.vel[0].sub(s.vel[1]).dot(fwd).abs()
     let x = s.span(s.at, fwd)
     if s.way == 0.0 {
@@ -244,30 +254,31 @@ priv fn Swing.judge(mut s: Swing, run: Run, head: bxr.input.Pose, k: f32, dt: f3
         else if x.abs() > TURNED * k {
             s.way = std.f32.signum(x)
             s.far = s.here(head)
-            s.far_age = s.age
+            s.far_path = s.path
         }
     } else {
         s.reach = s.span(s.far.hands, fwd)
         if (x - s.reach) * s.way >= 0.0 {
             s.far = s.here(head)
-            s.far_age = s.age
+            s.far_path = s.path
         } else if (s.reach - x) * s.way > TURNED * k {
-            s.last = s.measure(s.far, s.far_age, fwd, k, FIRST)
+            s.last = s.measure(s.far, s.far_path, fwd, k, FIRST)
             if s.running && !s.last.keeps { s.stop() }
-            let rest = s.age - s.far_age
+            // The time and motion since the turn belong to the new stroke.
+            s.path.time -= s.far_path.time
+            s.path.drift -= s.far_path.drift
+            for h in 0..2u64 { s.path.unseen[h] -= s.far_path.unseen[h] }
             let way = -s.way
             s.from = s.far
             s.way = way
             s.far = s.here(head)
-            s.age = rest
-            s.far_age = rest
-            s.unseen = 0.0
+            s.far_path = s.path
         }
     }
 
-    let now = s.measure(s.here(head), s.age, fwd, k, SECOND)
+    let now = s.measure(s.here(head), s.path, fwd, k, SECOND)
     if !s.running {
-        if s.age > SLOWEST {
+        if s.path.time > SLOWEST {
             s.last = Stroke {}
             s.begin(head)
         } else if s.last.starts && now.starts && s.way != 0.0 && s.together(fwd) {
@@ -284,23 +295,28 @@ priv fn Swing.judge(mut s: Swing, run: Run, head: bxr.input.Pose, k: f32, dt: f3
     let blind = s.gap[0] > 0.0 && s.gap[1] > 0.0
     s.quiet = if blind { s.quiet } else if apart < 0.3 * usual { s.quiet + dt } else { 0.0 }
     // The very first stroke is only half of one, so it says too little about the rhythm.
-    let least: f32 = if s.time < 1.0 { 0.15 } else { 0.075 }
+    // With only one arm in view, its brief pause at the turn stands for both.
+    let least: f32 = if s.time < 1.0 || s.gap[0] > 0.0 || s.gap[1] > 0.0 { 0.15 } else { 0.075 }
     let patience = std.f32.clamp(0.24 * s.last.time, least, 0.17)
-    if s.quiet > patience || s.age > SLOWEST {
+    // The first slow sample marks the start of the pause.
+    if s.quiet - dt > patience || s.path.time > SLOWEST {
         s.stop()
         return
     }
     // Speed follows whole strokes, not the hands themselves, or the view would surge twice a swing.
     let mean = usual * 0.5
-    let so_far = if s.age > s.last.time * 1.15 { now.length / s.age * 0.5 } else { mean }
+    let so_far = if s.path.time > s.last.time * 1.15 { now.length / s.path.time * 0.5 } else { mean }
     s.pace += (std.f32.min(mean, so_far) - s.pace) * (1.0 - std.f32.exp(-dt / 0.12))
 }
 
 /// Both hands are on the move, each the other way, right now.
 priv fn Swing.together(s: Swing, fwd: math.Vec3) -> bool {
+    if s.gap[0] > 0.0 || s.gap[1] > 0.0 { return false }
     let a = s.vel[0].dot(fwd)
     let b = s.vel[1].dot(fwd)
-    a * b < 0.0 && std.f32.min(a.abs(), b.abs()) > 0.25 * (a - b).abs()
+    let apart = (a - b).abs()
+    a * b < 0.0 && std.f32.min(a.abs(), b.abs()) > 0.25 * apart
+        && s.vel[0].add(s.vel[1]).length() < 0.6 * apart
 }
 
 priv fn Swing.stop(mut s: Swing) {
@@ -314,7 +330,8 @@ priv fn Swing.span(s: Swing, hands: [math.Vec3; 2], fwd: math.Vec3) -> f32 {
     hands[0].sub(s.from.hands[0]).sub(hands[1].sub(s.from.hands[1])).dot(fwd)
 }
 
-priv fn Swing.measure(s: Swing, to: End, time: f32, fwd: math.Vec3, k: f32, least: f32) -> Stroke {
+priv fn Swing.measure(s: Swing, to: End, path: Travel, fwd: math.Vec3, k: f32, least: f32) -> Stroke {
+    let time = path.time
     let right = math.Vec3.new(-fwd.z, 0.0, fwd.x)
     let a = to.hands[0].sub(s.from.hands[0])
     let b = to.hands[1].sub(s.from.hands[1])
@@ -345,15 +362,15 @@ priv fn Swing.measure(s: Swing, to: End, time: f32, fwd: math.Vec3, k: f32, leas
     let front = std.f32.max(to.hands[0].dot(fwd), to.hands[1].dot(fwd))
     let on_the_spot = head < ON_THE_SPOT
     out.keeps = length > KEEP * k && opposite && side < forward && rise < 1.8 * forward && top < -0.12 * k
-        && head < 2.0 * ON_THE_SPOT
+        && head < 2.0 * ON_THE_SPOT && path.drift < 0.35 * length
     // Turning round carries both hands and the head by the same angle.
     let swept = bxr.input.wrap_angle(facing_of(second) - facing_of(first))
     let looked = bxr.input.wrap_angle(to.head_yaw - s.from.head_yaw)
     let turning = looked.abs() > 0.15 && looked * swept > 0.0 && looked.abs() > 0.45 * swept.abs()
     out.starts = out.keeps && length > least * k && share > SHARE && side < 0.5 * forward && dips < 0.2 * length && rise < 1.3 * forward
-        && drift < 0.22 * length && parted && !turning && on_the_spot
+        && drift < 0.22 * length && path.drift < 0.25 * length && parted && !turning && on_the_spot
         && time > QUICKEST && time < SLOWEST && length > BRISK * k * time && length < FRANTIC * time
-        && top < -LOW * k && front < AHEAD * k && s.unseen < 0.6 * time
+        && top < -LOW * k && front < AHEAD * k && std.f32.max(path.unseen[0], path.unseen[1]) < 0.6 * time
         && bxr.input.wrap_angle(out.line - s.yaw).abs() < 0.65 && bxr.input.wrap_angle(out.between - s.yaw).abs() < 0.9
     out
 }
