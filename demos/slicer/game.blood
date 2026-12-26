@@ -311,8 +311,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
+    let sources = [g.tracker.hands[0].source, g.tracker.hands[1].source]
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
+    for i in 0..2u64 {
+        let source = g.tracker.hands[i].source
+        if source != sources[i] { g.blades[i].live = false }
+        if !g.present(f, i) { actors[i].active = false }
+    }
     settle(mut g, mut w, f, dt)
     // The page can ask for a picture or signal that it lost focus.
     if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); obey_page(mut g, mut w, order) } }
@@ -357,7 +363,15 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         }
     }
     g.kit.finish(mut w)
-    draw_words(mut g, mut w, eye, dt)
+    draw_words(mut g, mut w, f, dt)
+    g.menu.end(mut w)
+}
+
+/// WebXR can still list a controller and its buttons while both poses are gone.
+/// The tracker keeps its last pose for held objects. It cannot start a stroke there.
+priv fn Game.present(g: Game, f: bxr.input.Frame, h: u64) -> bool {
+    g.tracker.hands[h].live && (g.tracker.hands[h].source != .Controller ||
+        (f.hands[h].tracked & (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM)) != 0)
 }
 
 /// Whether the player was called away in the middle of a song: the page was hidden, the headset came off or
@@ -585,6 +599,11 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         begin_demo(mut g)
         return
     }
+    // A release belongs to the display where the press began.
+    g.menu.turn_over()
+    g.keys = f.desktop.keys
+    g.buttons = [f.hands[0].buttons, f.hands[1].buttons]
+    g.palm = -1.0
     // The song waits while a headset goes on or comes off. What is in the air is still there.
     if g.stage == .Playing || g.stage == .Counting { set_paused(mut g, mut w, true) }
 }
@@ -726,15 +745,15 @@ fn begin_demo(mut g: Game) {
     g.next = 0
 }
 
-priv fn begin_round(mut g: Game) {
+priv fn begin_round(mut g: Game, f: bxr.input.Frame) {
     g.clock.spb = g.track.spb()
     g.clock.beat = -g.track.run_up()
     g.clock.loose = false
     g.rounds += 1
     g.tally = Tally {}
     g.cut_beat = [-1.0; 2]
-    let live = [g.tracker.hands[0].live, g.tracker.hands[1].live]
-    // Two hands unless the headset has only ever seen one of them.
+    let live = [g.present(f, 0), g.present(f, 1)]
+    // A controller that is connected but out of sight cannot take half a pair.
     g.one = g.mode == bxr.abi.MODE_FLAT || (live[0] != live[1])
     let hand = if g.mode != bxr.abi.MODE_FLAT && live[0] && !live[1] { LEFT } else { RIGHT }
     // The same song at the same pace is the same round every time, so that it can be learnt.
@@ -769,7 +788,7 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.stop = g.track.stops()
     g.duck = 0.0
     g.mixed = 1.0
-    begin_round(mut g)
+    begin_round(mut g, f)
     g.next_pop = 0
     for i in 0..POPS {
         g.pop_age[i] = 9.0
@@ -1260,11 +1279,16 @@ priv fn reward(mut g: Game, mut w: bxr.World, c: Cut, note: Note, at: math.Vec3,
     let p = g.next_pop
     g.next_pop = (p + 1) % POPS
     g.pops[p].set_int(mut w, "", won.to_i64())
-    g.pops[p].set_color(mut w, if raw >= 95 { 0xffffff } else if raw >= 80 { 0xffe2ae } else if raw >= 50 { DIM } else { 0x9a6a58 })
+    g.pops[p].set_color(mut w, if raw >= 95 { 0xffffff } else if raw >= 80 { 0xffe2ae } else if raw >= 50 { 0xffc484 } else { 0xf3aa97 })
     g.pop_age[p] = 0.0
     // A number near the best there is, and a heart's, are the ones to look at.
-    g.pop_zoom[p] = if c.big { 2.0 } else if raw >= 95 { 1.35 } else if raw >= 80 { 1.05 } else { 0.8 }
-    g.pop_at[p] = at_home(g, at.add(math.Vec3.new(if c.big { 0.0 } else if at.x < 0.0 { -0.24 } else { 0.24 }, if c.big { 0.30 } else { 0.05 }, -0.5)))
+    g.pop_zoom[p] = if c.big { 2.0 } else if raw >= 95 { 1.35 } else if raw >= 80 { 1.10 } else { 1.0 }
+    // The upper half keeps moving out with the blade. In a headset it can hide the
+    // opening number, which is half a metre farther away than the split.
+    let flat = g.mode == bxr.abi.MODE_FLAT
+    let side: f32 = if c.big { 0.0 } else if flat { 0.24 } else { 0.32 }
+    let up: f32 = if c.big { 0.30 } else if flat { 0.05 } else { 0.20 }
+    g.pop_at[p] = at_home(g, at.add(math.Vec3.new(if at.x < 0.0 { -side } else { side }, up, -0.5)))
     g.pops[p].show(mut w, true)
 }
 
@@ -1305,7 +1329,7 @@ priv fn watch_light(mut g: Game, mut w: bxr.World, dt: f32) {
     }
     if g.wait >= 0.0 { return }
     let heart = !g.coach.done && g.flying.any { s => s.used && s.note.big }
-    if !g.out && g.wait < 0.0 { if g.coach.speak(g.one, heart, dt) is .Some(words) { shout(mut g, mut w, words, 2.8, 0.72) } }
+    if !g.out && g.wait < 0.0 { if g.coach.speak(g.one, heart, dt) is .Some(words) { shout(mut g, mut w, words, 2.8, 0.86) } }
     let goal = if g.out { 0.0 } else { (1.0 - 0.35 * dread) * (1.0 - 0.40 * g.duck) }
     if goal == g.mixed || ((goal - g.mixed).abs() < 0.04 && goal < 1.0 && goal > 0.0) { return }
     g.mixed = goal
@@ -1337,8 +1361,12 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
         w.set_shown(g.bodies[i], b.live)
         w.set_shown(g.edges[i], b.live)
         w.set_shown(g.hilts[i], b.live && b.handle)
-        if !b.live {
+        // A lifted finger can land across the page without the blade ever going there.
+        if !b.live || !b.swept {
             g.trails[i].clear()
+            g.pours[i].left = 0.0
+        }
+        if !b.live {
             w.set_shown(g.sheets[i], false)
             continue
         }
@@ -1386,7 +1414,7 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
         let root = hilt.add(rot.mul_vec3(edge_at(i, 0.42).mul(size)))
         let end = hilt.add(rot.mul_vec3(edge_at(i, 0.985).mul(size)))
         g.trails[i].step(root, end, fast, dt)
-        g.trails[i].draw(mut g.kit, mut w, g.sheets[i], g.sheet_meshes[i], f.head.pos, g.paint.fire[i], g.paint.hot[i])
+        g.trails[i].draw(mut g.kit, mut w, g.sheets[i], g.sheet_meshes[i], f.head.pos, g.paint.fire[i], g.paint.hot[i], g.calm)
         if g.mode != bxr.abi.MODE_AR && b.speed > 0.1 {
             g.kit.below(mut w, hilt.lerp(tip, 0.6), math.Vec3.new(0.10, 0.22, 0.12), g.paint.fire[i], 0.5)
         }
@@ -1435,7 +1463,9 @@ priv fn place_score(mut g: Game, mut w: bxr.World) {
     g.row.place(mut w, bxr.input.Pose { pos: c.add(rot.mul_vec3(math.Vec3.new(0.0, (up - 0.24) * k, 0.0))), rot })
 }
 
-priv fn draw_words(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    let eye = f.head.pos
+    let flat = g.mode == bxr.abi.MODE_FLAT
     let playing = g.stage.in_song()
     g.title.show(mut w, (g.stage == .Menu && !(g.resting && g.wordless)) || g.stage == .How)
     g.points.show(mut w, playing)
@@ -1457,7 +1487,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     }
     for i in 0..POPS {
         if g.pop_age[i] > 0.7 { continue }
-        g.pop_age[i] += dt
+        g.pop_age[i] = if g.stage == .Playing { g.pop_age[i] + dt } else { 9.0 }
         if g.pop_age[i] > 0.7 {
             g.pops[i].show(mut w, false)
             continue
@@ -1465,23 +1495,39 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
         let rise = bxr.anim.ease(.OutCubic, g.pop_age[i] / 0.7) * 0.22
         let at = g.pop_at[i].add(math.Vec3.new(0.0, rise, 0.0))
         // It lands large, settles, and draws in at the end.
-        let zoom = g.pop_zoom[i] * lands(g.pop_age[i], 0.7)
-        g.pops[i].place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }, zoom)
+        let zoom = g.pop_zoom[i]
+        if flat {
+            // The cursor can cut far up the nave. Keep the number legible there, and allow
+            // room for its whole opening motion at either edge of a narrow screen.
+            let far = eye.z - at.z
+            zoom *= far / 2.1
+            let wide = shade_width(g.pops[i].block) * zoom * if g.calm { 1.0 } else { 1.45 }
+            let room = std.f32.max(f.half_view().0 * far * 0.94 - wide, 0.0)
+            at.x = eye.x + std.f32.clamp(at.x - eye.x, -room, room)
+        }
+        zoom *= lands(g.pop_age[i], 0.7, g.calm)
+        let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }
+        if g.blend != bxr.abi.BLEND_ADDITIVE { g.menu.shade(mut w, pose, g.pops[i].block, zoom) }
+        g.pops[i].place_at(mut w, pose, zoom)
     }
     if g.shout_age < g.shout_life {
         if g.stage != .Paused { g.shout_age += dt }
         let shown = g.shout_age < g.shout_life && g.stage == .Playing
         g.shout.show(mut w, shown)
         if shown {
-            let at = at_home(g, math.Vec3.new(0.0, g.eye + 0.34, -2.8))
-            g.shout.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }, g.shout_zoom * lands(g.shout_age, g.shout_life))
+            let at = at_home(g, math.Vec3.new(0.0, g.eye + 0.25, -2.8))
+            let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }
+            let zoom = g.shout_zoom * lands(g.shout_age, g.shout_life, g.calm)
+            if flat { zoom = std.f32.min(zoom, f.half_view().0 * (eye.z - at.z) * 0.94 / shade_width(g.shout.block)) }
+            if g.blend != bxr.abi.BLEND_ADDITIVE { g.menu.shade(mut w, pose, g.shout.block, zoom) }
+            g.shout.place_at(mut w, pose, zoom)
         } else { g.shout_age = 9.0 }
     }
 }
 
 /// The size of words that appear `age` seconds ago for `life` seconds: large, then right, then gone.
-priv fn lands(age: f32, life: f32) -> f32 {
-    let from = 1.0 + 0.45 * std.f32.exp(-age * 16.0)
+priv fn lands(age: f32, life: f32, calm: bool) -> f32 {
+    let from = if calm { 1.0 } else { 1.0 + 0.45 * std.f32.exp(-age * 16.0) }
     from * std.f32.clamp((life - age) / 0.16, 0.05, 1.0)
 }
 

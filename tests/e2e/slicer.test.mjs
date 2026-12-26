@@ -22,6 +22,11 @@ const shot = (page, name) => page.screenshot({ path: `dist/shots/slicer-${name}.
 async function visit(t, options = {}) {
   const { page, errors, close } = await open('/demos/slicer/', { viewport: { width: WIDTH, height: HEIGHT }, ...options });
   t.after(close);
+  await listen(page);
+  return { page, errors };
+}
+
+async function listen(page) {
   await page.waitForFunction(() => {
     window.app = document.querySelector('blood-xr').app;
     return window.app?.frames > 30;
@@ -87,7 +92,6 @@ async function visit(t, options = {}) {
       return play.call(this, id, ...rest);
     };
   }, { ...abi });
-  return { page, errors };
 }
 
 const screen = (page) => page.evaluate(() => window.screenNow());
@@ -153,6 +157,7 @@ async function pull(page, kind, act, arg) {
 const HAND = [0.22, 1.2, -0.35];
 
 const beat = (page) => page.evaluate(() => window.look().beat);
+const score = (page) => page.evaluate(() => JSON.parse(app.x.command('{"op":"tool","name":"round","args":{"action":"score"}}')).result);
 
 /** One quick swing along a seam. */
 async function swingAt(page, shape) {
@@ -344,13 +349,12 @@ test('a song in progress can be paused and ended, and never changed', { timeout:
   await page.waitForFunction(() => window.look().beat > 0, null, { timeout: 15_000 });
 
   // The song used to continue when focus moved to another window without hiding this one.
-  const score = () => page.evaluate(() => JSON.parse(app.x.command('{"op":"tool","name":"round","args":{"action":"score"}}')).result);
   await page.evaluate(() => window.dispatchEvent(new FocusEvent('blur')));
   await arrives(page, 'paused');
-  const frozen = await score();
+  const frozen = await score(page);
   assert.match(frozen, /^Paused, beat/);
   await frames(page, 24);
-  assert.equal(await score(), frozen);
+  assert.equal(await score(page), frozen);
   assert.ok(await beat(page) < -100);
 
   // Leaving during a count needs another explicit resume. There is no audio clock to detect this one.
@@ -367,7 +371,7 @@ test('a song in progress can be paused and ended, and never changed', { timeout:
   await press(page, 'restart');
   await press(page, 'sure');
   await arrives(page, 'playing');
-  assert.match(await score(), /score 0, cut 0, missed 0, 0 in a row/);
+  assert.match(await score(page), /score 0, cut 0, missed 0, 0 in a row/);
   assert.equal(await page.evaluate(() => window.saved('song')), file);
   await key(page, 'p');
   await arrives(page, 'paused');
@@ -421,6 +425,19 @@ test('settings are kept for the next visit', async (t) => {
   const all = await kept();
   assert.deepEqual(all.slice(0, 5), ['3', '1', '1', '261', '1']);
   assert.ok(Number(all[5]) >= 5 && Number(all[5]) <= 7, `volume ${all[5]}`);
+  // Verify the actual controls on a new visit, including the offset behind the timing buttons.
+  await page.reload();
+  await listen(page);
+  await click(page, 0.5, 0.5);
+  await press(page, 'settings');
+  await arrives(page, 'settings');
+  const { items } = await screen(page);
+  const selected = Object.fromEntries(items.filter((i) => i.on).map((i) => [i.act, i.arg]));
+  assert.deepEqual(selected, { pace: 2, words: 1, calm: 0, losing: 1 });
+  assert.equal(items.find((i) => i.act === 'volume').arg, Number(all[5]) - 1);
+  assert.deepEqual(await kept(), all);
+  await press(page, 'timing', 0);
+  await page.waitForFunction(() => window.saved('timing') === '251');
   assert.deepEqual(errors, []);
 });
 
@@ -491,6 +508,22 @@ test('in a headset both controllers point in the menus and have a blade in a son
   await page.waitForTimeout(500);
   assert.equal((await screen(page)).screen, 'paused');
   await shot(page, 'xr-paused');
+  // Leave and put the headset back on while still holding B. The next press is the resume.
+  const frozen = await score(page);
+  await page.evaluate(() => app.session.end());
+  await page.waitForFunction(() => !app.session);
+  await arrives(page, 'paused');
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => app.session);
+  await frames(page, 40);
+  assert.equal((await screen(page)).screen, 'paused');
+  assert.equal(await score(page), frozen);
+  await page.evaluate(() => headset.controllers.right.updateButtonValue('b-button', 0));
+  await frames(page, 10);
+  const cuts = await page.evaluate((id) => window.heard[id], abi.SND_SLICE);
+  await page.evaluate(() => headset.controllers.right.updateButtonValue('b-button', 1));
+  await arrives(page, 'playing');
+  await page.waitForFunction(([id, n]) => window.heard[id] > n, [abi.SND_SLICE, cuts]);
   assert.deepEqual(errors, []);
 });
 
