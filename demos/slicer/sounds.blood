@@ -1,0 +1,109 @@
+/// Kerf's guide sits in the middle. The glass sounds where the blade touched it.
+namespace slicer
+
+struct Sounds {
+    blades: [u32; 2]
+    seam: u32
+    miss: u32
+    single: u32
+    pair: u32
+    first: u32
+    eight: u32
+    complete: u32
+    best: u32
+    full: u32
+    out: u32
+    /// End of the current line, with a little room to breathe.
+    quiet: f32 = 0.0
+    /// Two cuts can land together. Give the first one's caption time even on mute.
+    first_until: f32 = 0.0
+    /// How long a late results cue can still start.
+    waiting: f32 = 0.0
+    /// The light after a round has its own beat. Leave the chart at the end of the song.
+    pulse: f32 = 0.0
+    music: u64 = 10
+    voice: u64 = 10
+    effects: u64 = 10
+    adjusting: bool = false
+}
+
+fn Sounds.load(mut w: bxr.World) -> Sounds {
+    Sounds {
+        blades: [w.load_sound("sounds/red.ogg"), w.load_sound("sounds/gold.ogg")]
+        seam: w.load_sound("sounds/seam.ogg"), miss: w.load_sound("sounds/miss.ogg")
+        single: w.load_sound("sounds/seam-guide.ogg"), pair: w.load_sound("sounds/hands-guide.ogg")
+        first: w.load_sound("sounds/first-cut.ogg"), eight: w.load_sound("sounds/eight.ogg")
+        complete: w.load_sound("sounds/complete.ogg"), best: w.load_sound("sounds/best.ogg")
+        full: w.load_sound("sounds/full.ogg"), out: w.load_sound("sounds/out.ogg")
+    }
+}
+
+/// Like the master slider, the saved value is one higher. Old saves get the full mix.
+fn saved_level(w: bxr.World, key: str, fallback: u64) -> u64 {
+    let n = w.saved_number(key, 0).to_u64()
+    if n > 0 && n <= 11 { n - 1 } else { fallback }
+}
+
+fn Game.channel(g: Game, level: u64) -> f32 {
+    let u = level.to_f32() * 0.1
+    g.loud() * u * u
+}
+
+fn Game.music(g: Game) -> f32 { g.channel(g.audio.music) }
+fn Game.effects(g: Game) -> f32 { g.channel(g.audio.effects) }
+
+/// Never queue a remark behind another one. The moment for it will have passed.
+@inline(never)
+fn guide(mut g: Game, mut w: bxr.World, id: u32, seconds: f32) {
+    let gain = g.channel(g.audio.voice)
+    if gain == 0.0 || g.time < g.audio.quiet { return }
+    w.sound_near(id, 0.85 * gain, 1.0)
+    g.audio.quiet = g.time + seconds
+}
+
+/// A stroke can follow the seam beautifully even before a learner swings far enough for all 100 points.
+fn glass(g: Game, mut w: bxr.World, hand: u64, at: math.Vec3, c: Cut, good: f32) {
+    let gain = g.effects()
+    if gain == 0.0 { return }
+    let level: f32 = if hand == 0 { 0.42 } else { 0.55 }
+    w.sound(g.audio.blades[hand], at, level * (0.60 + 0.40 * good) * gain, 0.94 + 0.08 * good, 1.6)
+    if c.right_hand && c.slant <= 0.14 && c.off.abs() <= 0.18 {
+        w.sound(g.audio.seam, at, 0.33 * gain, 1.0, 1.6)
+    }
+}
+
+/// One verdict, even if it was both a full cut and a record.
+fn Game.verdict_line(g: Game) -> u32 {
+    if g.out { g.audio.out } else if g.tally.full() { g.audio.full }
+    else if g.better && g.before > 0 { g.audio.best } else { g.audio.complete }
+}
+
+fn end_music(mut g: Game, mut w: bxr.World) {
+    g.late = false
+    g.preview_in = 0.0
+    g.heard = NO_TRACK
+    g.audio.waiting = 0.0
+    g.audio.pulse = -0.5
+    guide(mut g, mut w, g.verdict_line(), 2.0)
+    if g.out || g.music() == 0.0 {
+        w.stop_music()
+        return
+    }
+    // Vespers. A half-beat of space for the last sound, then twelve seconds, once.
+    // The host replaces the previous song and can cancel this one even during decode.
+    w.song("sounds/vespers.ogg", 120.0, 0.0, 0.62 * g.music(), -0.5)
+    g.audio.waiting = 1.8
+}
+
+/// The results music never steers the chart or restarts a song preview.
+fn ring_out(mut g: Game, mut w: bxr.World, beat: f32, dt: f32) {
+    if !g.out && beat > -2.0 && beat < 24.0 {
+        g.audio.pulse = beat
+        g.audio.waiting = 0.0
+        return
+    }
+    g.audio.pulse += dt * 2.0
+    if g.audio.waiting <= 0.0 { return }
+    g.audio.waiting -= dt
+    if g.audio.waiting <= 0.0 { w.stop_music() }
+}
