@@ -60,6 +60,21 @@ export async function startAgent(dir, args = [], { era = '2026-07-28', port = 0,
   return { request, notify, call, notices, lastId: () => id, get errors() { return errors; }, stop: () => new Promise((done) => { if (child.exitCode !== null) return done(); child.once('exit', done); child.stdin.end(); }) };
 }
 
+/** Opening a cold copy may still be compiling the world. Use openBrowser's machine-specific timeout. */
+export async function connected(page) {
+  try {
+    await page.waitForFunction(() => window.app?.live?.state.connected);
+  } catch (cause) {
+    // Keep the pairing URL and everything the agent was told out of CI logs.
+    const state = await page.evaluate(() => {
+      const app = window.app;
+      return { document: document.readyState, player: !!app, world: !!app?.x, frames: app?.frames,
+        bridge: !!app?.live, phase: app?.live?.state?.phase, stopped: app?.live?.state?.stopped, error: app?.error?.name };
+    }).catch(() => 'page unavailable');
+    throw new Error(`Live connection failed ${JSON.stringify(state)}`, { cause });
+  }
+}
+
 export async function openBrowser({ headset = false, args = [], ...context } = {}) {
   const browser = await chromium.launch({ channel: 'chrome', headless, args: [...chromeArgs(), ...args] });
   const tab = await browser.newContext({ viewport: { width: 1280, height: 720 }, ...context });

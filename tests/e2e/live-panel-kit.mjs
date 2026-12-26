@@ -3,7 +3,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
+import { connected, copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -73,7 +73,7 @@ export async function visit(t, { mode = 'VR', hands = false, before, prepare } =
   page.on('console', (m) => { if (/panel/.test(m.text())) errors.push(m.text()); });
   const { address } = (await agent.call('live_status')).data.to_connect;
   const enter = async () => {
-    await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 30_000 });
+    await connected(page);
     await page.getByRole('button', { name: `Enter ${mode}` }).click();
     await page.waitForFunction(() => window.app.x.input[3] > 0);
     await page.evaluate(async (bare) => {

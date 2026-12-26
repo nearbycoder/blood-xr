@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import test from 'node:test';
+import { wait as patience } from './browser.mjs';
 import { Voice } from '../../tools/live/voice.mjs';
-import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
+import { connected, copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 
 const skip = !new Voice('').available && 'this computer has no recogniser that tools/live/voice.mjs can use';
 
 for (const headset of [false, true]) {
-  test(`what is said ${headset ? 'in a headset' : 'on the page'} reaches the agent, and its answer is spoken`, { skip, timeout: 90_000 }, async (t) => {
+  test(`what is said ${headset ? 'in a headset' : 'on the page'} reaches the agent, and its answer is spoken`, { skip, timeout: patience(90_000) }, async (t) => {
     const repo = copyRepo();
     t.after(repo.remove);
     const said = join(repo.dir, 'said.wav');
@@ -30,7 +31,7 @@ for (const headset of [false, true]) {
     const page = await tab.newPage();
     const { data } = await agent.call('live_status');
     await page.goto(data.to_connect.address);
-    await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 30_000 });
+    await connected(page);
     const button = (value) => page.evaluate(([on, inside]) => {
       if (inside) window.headset.controllers.left.updateButtonValue('y-button', on);
       else window.app.live.talk(on === 1);

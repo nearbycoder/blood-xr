@@ -2,6 +2,7 @@
 // folded away, and there again after a reload. And talking without it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { wait as patience } from './browser.mjs';
 import { ASKED, item, picture, SPOTS, visit, withTravel, WRIST } from './live-panel-kit.mjs';
 
 const MAIN = 0.48, PILL = 0.17, SMALL = 0.24;
@@ -43,7 +44,7 @@ async function moving(t, options = {}) {
   return { ...v, go, seen, flags, png, drag, drop, turn, arrive };
 }
 
-test('moved by a ray, let go, and there it stays through teleports, turns and a moving floor', { timeout: 90_000 }, async (t) => {
+test('moved by a ray, let go, and there it stays through teleports, turns and a moving floor', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, tapY, go, seen, flags, png, drag, drop, press } = await moving(t);
   await tapY();
   await page.evaluate(() => { app.live.setAgent({ id: 'claude', name: 'Claude Code', model: 'Opus 5.6', asks: false, working: false, agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'x', name: 'Codex' }] }); });
@@ -76,7 +77,7 @@ test('moved by a ray, let go, and there it stays through teleports, turns and a 
   assert.deepEqual(errors, []);
 });
 
-test('moved by hand: a pinch on the bar, and both hands for its size', { timeout: 90_000 }, async (t) => {
+test('moved by hand: a pinch on the bar, and both hands for its size', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, tapY, seen, flags, png } = await moving(t, { hands: true });
   // Y is on a controller, so it opens there first.
   await page.evaluate(() => { headset.primaryInputMode = 'controller'; return me.frames(5); });
@@ -120,7 +121,7 @@ test('moved by hand: a pinch on the bar, and both hands for its size', { timeout
   assert.deepEqual(errors, []);
 });
 
-test('pinned out of sight, a question is told at the wrist and brought from there', { timeout: 90_000 }, async (t) => {
+test('pinned out of sight, a question is told at the wrist and brought from there', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, tapY, flags, png, drag, drop, press, turn, seen } = await moving(t);
   await tapY();
   await drag(SPOTS.grip, [0.4, 1.3, -1.1]);
@@ -146,7 +147,7 @@ test('pinned out of sight, a question is told at the wrist and brought from ther
   assert.deepEqual(errors, []);
 });
 
-test('folded it still tells, and it is there again after a reload', { timeout: 90_000 }, async (t) => {
+test('folded it still tells, and it is there again after a reload', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, tapY, flags, png, drag, drop, press, seen, enter, arrive } = await moving(t);
   await tapY();
   await drag(SPOTS.grip, [0.35, 1.35, -1.1], 40);
@@ -184,7 +185,7 @@ test('folded it still tells, and it is there again after a reload', { timeout: 9
   assert.deepEqual(errors, []);
 });
 
-test('talking with Y shows a caption and never the panel', { timeout: 90_000 }, async (t) => {
+test('talking with Y shows a caption and never the panel', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, flags, png, seen, press } = await moving(t);
   await page.evaluate(() => app.live.setAgent({ id: 'claude', name: 'Claude Code', working: false, agents: [] }));
   await page.evaluate(() => {
@@ -225,7 +226,7 @@ test('talking with Y shows a caption and never the panel', { timeout: 90_000 }, 
   assert.deepEqual(errors, []);
 });
 
-test('a list with a chosen one and small print, and approving everything', { timeout: 90_000 }, async (t) => {
+test('a list with a chosen one and small print, and approving everything', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, tapY, png, press } = await moving(t);
   await page.evaluate(() => {
     window.used = [];

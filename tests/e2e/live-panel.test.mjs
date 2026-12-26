@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { wait as patience } from './browser.mjs';
 import { ASKED, item, SPOTS, visit, WRIST } from './live-panel-kit.mjs';
 
-test('asked by voice, done by an agent, and taken back on the panel', { timeout: 90_000 }, async (t) => {
+test('asked by voice, done by an agent, and taken back on the panel', { timeout: patience(90_000) }, async (t) => {
   const { agent, page, errors, shot, press, tapY, state, get } = await visit(t);
   const was = await get('1:2');
   const seen = await agent.call('frame_stats');
@@ -64,7 +65,7 @@ test('asked by voice, done by an agent, and taken back on the panel', { timeout:
   assert.deepEqual(errors, []);
 });
 
-test('a hand on the panel is not in the world, and a closed panel takes nothing', { timeout: 90_000 }, async (t) => {
+test('a hand on the panel is not in the world, and a closed panel takes nothing', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, press, tapY } = await visit(t);
   // The experience's own cube follows the right hand, so it tells what the experience is given.
   const id = await page.evaluate(() => JSON.parse(app.x.command('{"op":"list"}')).entities[13].id);
@@ -98,7 +99,7 @@ test('a hand on the panel is not in the world, and a closed panel takes nothing'
   assert.deepEqual(errors, []);
 });
 
-test('with bare hands: a palm to the face, and a fingertip', { timeout: 90_000 }, async (t) => {
+test('with bare hands: a palm to the face, and a fingertip', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, shot, state } = await visit(t, { hands: true, mode: 'AR' });
   await page.evaluate(async () => {
     headset.hands.left.poseId = 'open';
@@ -148,7 +149,7 @@ test('with bare hands: a palm to the face, and a fingertip', { timeout: 90_000 }
   assert.deepEqual(errors, []);
 });
 
-test('without speech recognition there are commands, and the experience\'s own tools', { timeout: 90_000 }, async (t) => {
+test('without speech recognition there are commands, and the experience\'s own tools', { timeout: patience(90_000) }, async (t) => {
   const { agent, page, errors, shot, press, tapY, state, get } = await visit(t, {
     before: () => { for (const k of ['SpeechRecognition', 'webkitSpeechRecognition']) Object.defineProperty(window, k, { value: undefined }); },
   });
@@ -173,7 +174,7 @@ test('without speech recognition there are commands, and the experience\'s own t
   assert.deepEqual(errors, []);
 });
 
-test('which agent, stopping it, and what it may do', { timeout: 90_000 }, async (t) => {
+test('which agent, stopping it, and what it may do', { timeout: patience(90_000) }, async (t) => {
   const { page, errors, shot, press, tapY } = await visit(t);
   const { refuse, allow, more } = ASKED;
   const decisions = () => page.evaluate(() => decisions.splice(0).map((d) => [d.id, d.allow]));
@@ -223,7 +224,7 @@ test('which agent, stopping it, and what it may do', { timeout: 90_000 }, async 
   assert.deepEqual(errors, []);
 });
 
-test('it rides with the player, and outlives a rebuild and code that keeps stopping', { timeout: 120_000 }, async (t) => {
+test('it rides with the player, and outlives a rebuild and code that keeps stopping', { timeout: patience(120_000) }, async (t) => {
   const { agent, page, errors, shot, tapY, state } = await visit(t);
   await tapY();
   const from = await page.evaluate(() => me.panel());

@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { wait as patience } from './browser.mjs';
 import { sphere } from '../unit/assets-files.mjs';
-import { copyRepo, openBrowser, pixels, startAgent } from './live-kit.mjs';
+import { connected, copyRepo, openBrowser, pixels, startAgent } from './live-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 const keep = (name, image) => writeFileSync(`dist/shots/${name}.jpg`, Buffer.from(image.data, 'base64'));
-const connected = (page) => page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 30_000 });
 /** Survives everything but a page load. */
 const brand = (page) => page.evaluate(() => { window.brand = Math.random(); return window.brand; });
 const frames = async (page, n = 5) => {
@@ -35,7 +35,7 @@ async function scene(t, { args, headset, port, era } = {}) {
   return { repo, agent, page, errors, tab: browser.tab, status: data, game: join(repo.dir, 'demos/hello/game.blood') };
 }
 
-test('an agent makes a model in steps, changes a part of it, and it is there on the next visit', { timeout: 60_000 }, async (t) => {
+test('an agent makes a model in steps, changes a part of it, and it is there on the next visit', { timeout: patience(60_000) }, async (t) => {
   const { agent, page, errors } = await scene(t);
   const found = await agent.call('model_help', { about: ['car'], parts: 'headlight' });
   assert.equal(found.all.at(-1).parts.headlight.params.bezel, 'chrome');
@@ -71,7 +71,7 @@ test('an agent makes a model in steps, changes a part of it, and it is there on 
   assert.deepEqual(errors, []);
 });
 
-test('a model is kept in the code of the world, and in the library for another', { timeout: 90_000 }, async (t) => {
+test('a model is kept in the code of the world, and in the library for another', { timeout: patience(90_000) }, async (t) => {
   const { agent, page, errors, repo } = await scene(t);
   const call = async (name, args) => { const r = await agent.call(name, args); assert.ok(!r.error, r.text); return r.data; };
   const parts = { bed: { box: [1, 0.3, 2], at: [0, 0.6, 0], look: 'wood' }, wheel: { use: 'classic wheel', axis: 'x', at: [0.6, 0.34, 0.6], mirror: true, moves: 'spin' } };
@@ -92,7 +92,7 @@ test('a model is kept in the code of the world, and in the library for another',
   assert.deepEqual(errors, []);
 });
 
-test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t) => {
+test('an agent describes, edits, sees and undoes', { timeout: patience(60_000) }, async (t) => {
   const { agent, page, errors } = await scene(t, { era: '2025-06-18' });
   const world = await agent.call('world_describe');
   assert.equal(world.data.entities, 14);
@@ -132,7 +132,7 @@ test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t
   assert.deepEqual(errors, []);
 });
 
-test('"give this one a hat" means the thing the person clicked', { timeout: 60_000 }, async (t) => {
+test('"give this one a hat" means the thing the person clicked', { timeout: patience(60_000) }, async (t) => {
   const { agent, page } = await scene(t);
   const wait = agent.call('wait_for_user', { timeout_seconds: 20 });
   await page.waitForFunction(() => window.app.live.state.agentListening);
@@ -157,7 +157,7 @@ test('"give this one a hat" means the thing the person clicked', { timeout: 60_0
   await page.screenshot({ path: 'dist/shots/live-console.png' });
 });
 
-test('an agent paints the one surface of a large thing, and undo takes it off', { timeout: 60_000 }, async (t) => {
+test('an agent paints the one surface of a large thing, and undo takes it off', { timeout: patience(60_000) }, async (t) => {
   const { agent, page, errors } = await scene(t);
   const blue = async () => (await pixels(page, (await agent.call('world_screenshot')).image.data)).blue;
   const before = await blue();
@@ -176,7 +176,7 @@ test('an agent paints the one surface of a large thing, and undo takes it off', 
   assert.deepEqual(errors, []);
 });
 
-test('what an agent or a hand changes is on this device next time, through a rebuild too', { timeout: 120_000 }, async (t) => {
+test('what an agent or a hand changes is on this device next time, through a rebuild too', { timeout: patience(120_000) }, async (t) => {
   const { agent, page, errors, game } = await scene(t);
   const look = async (id) => (await agent.call('world_get', { entities: [id] })).data.entities[0];
   const settled = () => page.waitForTimeout(900);
@@ -222,7 +222,7 @@ test('what an agent or a hand changes is on this device next time, through a reb
   assert.deepEqual(errors, []);
 });
 
-test('saving a file swaps the code under the running world', { timeout: 120_000 }, async (t) => {
+test('saving a file swaps the code under the running world', { timeout: patience(120_000) }, async (t) => {
   const { agent, page, errors, game } = await scene(t);
   const mark = await brand(page);
   await agent.call('experience_call', { name: 'spin', args: { speed: 0.25 } });
@@ -286,7 +286,7 @@ test('saving a file swaps the code under the running world', { timeout: 120_000 
   assert.deepEqual(errors, []);
 });
 
-test('files the world loaded stay on screen through a rebuild, and come back after a failed one', { timeout: 60_000 }, async (t) => {
+test('files the world loaded stay on screen through a rebuild, and come back after a failed one', { timeout: patience(60_000) }, async (t) => {
   const { agent, page, repo, game } = await scene(t);
   writeFileSync(join(repo.dir, 'demos/hello/ball.glb'), sphere());
   let fetched = 0;
@@ -316,7 +316,7 @@ test('files the world loaded stay on screen through a rebuild, and come back aft
   assert.ok(Math.abs((await green()) - first) < first * 0.25, 'it is back');
 });
 
-test('holding the talk button in a headset sends what was said, and what it was about', { timeout: 60_000 }, async (t) => {
+test('holding the talk button in a headset sends what was said, and what it was about', { timeout: patience(60_000) }, async (t) => {
   const { agent, page, tab } = await scene(t, { headset: true });
   // Chrome's own recogniser needs a microphone and a server, so this stands in for it.
   await tab.addInitScript(() => {
@@ -356,7 +356,7 @@ test('holding the talk button in a headset sends what was said, and what it was 
   assert.notEqual(about.pointing.best, '1:2');
 });
 
-test('an edit that breaks the code is survived', { timeout: 60_000 }, async (t) => {
+test('an edit that breaks the code is survived', { timeout: patience(60_000) }, async (t) => {
   const { agent, page } = await scene(t);
   await agent.call('world_edit', { operations: [{ op: 'spawn', shape: 'box', position: [0, 2, -2], name: 'keep' }] });
   const soft = await agent.call('world_edit', { operations: [{ op: 'despawn', entity: '1:2' }] });
@@ -370,7 +370,7 @@ test('an edit that breaks the code is survived', { timeout: 60_000 }, async (t) 
   assert.equal(next.data.named[0].name, 'keep');
 });
 
-test('in a headset, a rebuild and a lost connection leave the session running', { timeout: 120_000 }, async (t) => {
+test('in a headset, a rebuild and a lost connection leave the session running', { timeout: patience(120_000) }, async (t) => {
   const port = 20_000 + Math.floor(Math.random() * 20_000);
   const { repo, agent, page, errors } = await scene(t, { headset: true, port });
   await page.getByRole('button', { name: 'Enter VR' }).click();
@@ -414,7 +414,7 @@ test('in a headset, a rebuild and a lost connection leave the session running', 
   assert.deepEqual(errors, []);
 });
 
-test('over Wi-Fi: accept the warning, type the code, and stay paired', { timeout: 120_000 }, async (t) => {
+test('over Wi-Fi: accept the warning, type the code, and stay paired', { timeout: patience(120_000) }, async (t) => {
   const port = 20_000 + Math.floor(Math.random() * 20_000);
   // No emulated headset here: `navigator.xr` has to be the browser's own.
   const { repo, agent, page, status } = await scene(t, { args: ['--wifi'], port });
