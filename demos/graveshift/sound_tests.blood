@@ -1,0 +1,217 @@
+namespace graveshift
+
+priv fn track_event(s: bxr.stage.Stage, kind: u32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if s.events[k] == kind {
+            assert found is .None
+            found = .Some(k)
+        }
+    }
+    found
+}
+
+test "the watch starts once, waits through the pause count and resumes on its beat" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.wish = .Some(false)
+    frame(mut p)
+    let at = track_event(p.s, bxr.abi.EVENT_SONG) ?? { assert false; return }
+    assert p.s.events[at + 2] == 80.0f32.to_bits()
+    assert p.s.events[at + 5] == 0
+    p.f.beat = 13.75
+    for _ in 0..10u64 {
+        frame(mut p)
+        assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+    }
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    p.f.beat = bxr.abi.NO_BEAT
+    set_paused(mut p.g, mut p.w, false)
+    for _ in 0..245u64 {
+        frame(mut p)
+        if !p.g.pause.still() { break }
+        assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+    }
+    let back = track_event(p.s, bxr.abi.EVENT_SONG) ?? { assert false; return }
+    assert p.s.events[back + 5] == 13.75f32.to_bits()
+    p.f.beat = 15.0
+    frame(mut p)
+    p.g.wish = .Some(false)
+    frame(mut p)
+    let restart = track_event(p.s, bxr.abi.EVENT_SONG) ?? { assert false; return }
+    assert p.s.events[restart + 5] == 0
+}
+
+test "a missing score gives way once to the usual music and stays silent when muted" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    p.g.wish = .Some(false)
+    p.f.beat = bxr.abi.NO_BEAT
+    frame(mut p)
+    assert track_event(p.s, bxr.abi.EVENT_SONG) is .Some(_)
+    p.f.dt = 0.0
+    for _ in 0..12u64 {
+        frame(mut p)
+        assert track_event(p.s, bxr.abi.EVENT_MUSIC) is .None
+    }
+    p.f.dt = 0.05
+    let changes: u32 = 0
+    for _ in 0..105u64 {
+        frame(mut p)
+        changes += p.s.heard(bxr.abi.EVENT_MUSIC, 104.0f32.to_bits())
+        assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+    }
+    assert changes == 1
+    p.g.set.music = false
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    p.g.wish = .Some(false)
+    frame(mut p)
+    assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+    assert p.g.arms.volume == 1.0
+}
+
+test "the last note hands off to the night and the bell goes quiet at dawn" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    p.g.wish = .Some(false)
+    frame(mut p)
+    p.f.beat = 63.98
+    frame(mut p)
+    p.f.beat = bxr.abi.NO_BEAT
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 104.0f32.to_bits()) == 1
+    for _ in 0..10u64 {
+        frame(mut p)
+        assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+        assert track_event(p.s, bxr.abi.EVENT_MUSIC) is .None
+    }
+    p.g.night.hour = 4
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 118.0f32.to_bits()) == 1
+    p.g.night.hour = HOURS
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 132.0f32.to_bits()) == 1
+    p.g.night.phase = .Last
+    p.g.night.t = 1.6
+    frame(mut p)
+    assert p.g.night.phase == .Dawn
+    assert p.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+}
+
+priv fn origin(s: bxr.stage.Stage, id: u32, reach: f32) -> math.Vec3 {
+    assert s.heard(bxr.abi.EVENT_SOUND, id) == 1
+    for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if s.events[k] != bxr.abi.EVENT_SOUND || s.events[k + 1] != id { continue }
+        assert f32.from_bits(s.events[k + 2]) > 0.0 && s.events[k + 7] == reach.to_bits()
+        return v3(f32.from_bits(s.events[k + 4]), f32.from_bits(s.events[k + 5]), f32.from_bits(s.events[k + 6]))
+    }
+    assert false
+    math.Vec3.ZERO
+}
+
+test "the first grave of a pack sounds where it opens and its neighbours stay quiet" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR, bxr.abi.MODE_AR] {
+        let p = player(mode, 1.6)
+        press(mut p, .PlayNight)
+        p.f.dt = 0.05
+        let heard = 0u32
+        for _ in 0..62u64 {
+            frame(mut p)
+            let id = p.g.sounds.grave
+            if p.s.heard(bxr.abi.EVENT_SOUND, id) == 0 { continue }
+            heard += 1
+            let at = origin(p.s, id, 9.0)
+            let close = false
+            for d in p.g.horde.dead {
+                if d.state == .Rising && d.pos.distance(at) < 0.1 { close = true }
+            }
+            assert close
+        }
+        assert heard == 1 && p.g.horde.standing() >= 3
+    }
+}
+
+test "a lost light sputters at that wick and leaves the same written warning without sound" {
+    for sounds in [true, false] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 1)
+        p.g.set.sounds = sounds
+        keep_settings(mut p.g, mut p.w)
+        p.g.night.lives = 2
+        let _ = p.g.horde.raise(.Walker, v3(0.0, 0.0, -1.5), p.f.head.pos)
+        for _ in 0..300u64 {
+            frame(mut p)
+            if p.g.night.lives == 1 { break }
+        }
+        assert p.g.night.lives == 1 && p.g.bonus.shown == (.Candles, 1)
+        let id = p.g.sounds.wick
+        if sounds { assert origin(p.s, id, 3.0).distance(wick(1)) < 0.001 }
+        else { assert p.s.heard(bxr.abi.EVENT_SOUND, id) == 0 }
+        for _ in 0..48u64 {
+            frame(mut p)
+            assert p.s.heard(bxr.abi.EVENT_SOUND, id) == 0
+        }
+    }
+}
+
+test "each reload puts the brass and the latch at that hand just once" {
+    for hand in 0..2u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        press(mut p, .PlayNight)
+        fire_at(mut p, hand, v3(0.0, 2.0, -6.0))
+        let open = p.g.arms.sounds[bxr.arms.S_OPEN]
+        let shut = p.g.arms.sounds[bxr.arms.S_SHUT]
+        assert open != shut && open != p.g.sounds.lid && shut != p.g.sounds.take
+        let x = bxr.input.side(hand) * 0.35
+        bxr.stage.point(mut p.f, hand, v3(x, 0.8, -0.2), v3(x, 0.2, -0.4))
+        let clicks = [0u32; 2]
+        for _ in 0..84u64 {
+            frame(mut p)
+            for i in 0..2u64 {
+                let id = if i == 0 { open } else { shut }
+                if p.s.heard(bxr.abi.EVENT_SOUND, id) == 0 { continue }
+                let at = origin(p.s, id, 1.0)
+                assert at.distance(p.g.arms.grips[hand].at) < 0.001 && at.x * x > 0.0
+                clicks[i] += 1
+            }
+        }
+        assert clicks[0] == 1 && clicks[1] == 1 && p.g.arms.held[hand].silver == 6
+    }
+}
+
+test "a pair of machine pistols leaves room for other sounds without missing a round" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 1)
+    let shot = p.g.arms.sounds[bxr.arms.S_SHOT + bxr.arms.Gun.Machine.index()]
+    for i in 0..2u64 {
+        p.g.arms.give(i, .Machine)
+        point(mut p, i, v3(0.0, 3.0, -6.0))
+        trigger(mut p, i, true)
+    }
+    let shots = 0u32
+    for i in 0..180u64 {
+        frame(mut p)
+        assert p.g.arms.volume == 1.0
+        let count = p.s.heard(bxr.abi.EVENT_SOUND, shot)
+        assert count == p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_SHOOT)
+        assert count == pulses(p.s, 0, 32.0) + pulses(p.s, 1, 32.0)
+        shots += count
+        for j in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = j * bxr.abi.EVENT_STRIDE
+            if p.s.events[k] != bxr.abi.EVENT_SOUND || p.s.events[k + 1] != shot { continue }
+            let gain = f32.from_bits(p.s.events[k + 2])
+            if i == 0 { assert gain > 0.9 } else { assert gain > 0.30 && gain < 0.50 }
+        }
+    }
+    assert shots == 52 && p.g.arms.shots == shots
+    for i in 0..2u64 {
+        assert p.g.arms.held[i].rounds == 6
+        trigger(mut p, i, false)
+    }
+    for _ in 0..18u64 { frame(mut p) }
+    trigger(mut p, 1, true)
+    frame(mut p)
+    assert p.s.heard(bxr.abi.EVENT_SOUND, shot) == 1
+}

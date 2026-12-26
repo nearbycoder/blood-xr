@@ -1,0 +1,184 @@
+namespace graveshift
+
+/// Start with all three guns available, in the same break a regular gets at midnight.
+fn before_midnight(mode: u32) -> Player {
+    let p = player(mode, 1.6)
+    p.g.orders = 127
+    press(mut p, .PlayNight)
+    for _ in 0..150u64 { frame(mut p) }
+    assert p.g.place.offers(1) && p.g.place.offers(2)
+    p
+}
+
+fn fire_at(mut p: Player, hand: u64, at: math.Vec3) {
+    point(mut p, hand, at)
+    trigger(mut p, hand, true)
+    frame(mut p)
+    trigger(mut p, hand, false)
+    for _ in 0..25u64 { frame(mut p) }
+}
+
+test "one pull at an open coffin changes only the hand that fired, even with nine pellets" {
+    for hand in 0..2u64 {
+        let p = before_midnight(bxr.abi.MODE_VR)
+        let other = 1 - hand
+        p.f.hands[other].kind = bxr.abi.HAND_NONE
+        fire_at(mut p, hand, gun_place(1))
+        assert p.g.arms.held[hand].gun == .Shotgun && p.g.arms.held[other].gun == .Revolver
+        fire_at(mut p, hand, gun_place(1))
+        assert p.g.arms.held[other].gun == .Revolver && !p.g.chose[other]
+        point(mut p, hand, gun_place(2))
+        trigger(mut p, hand, true)
+        frame(mut p)
+        assert p.g.arms.held[hand].gun == .Machine && p.g.arms.held[other].gun == .Revolver
+        assert p.s.heard(bxr.abi.EVENT_HAPTIC, other.to_u32()) == 0
+        // The pull that took the machine pistol does not fire it.
+        let shots = p.g.arms.shots
+        for _ in 0..25u64 { frame(mut p) }
+        assert p.g.arms.shots == shots && p.g.arms.held[hand].rounds == 32
+        trigger(mut p, hand, false)
+        frame(mut p)
+        fire_at(mut p, hand, v3(0.0, 3.0, -8.0))
+        assert p.g.arms.shots == shots + 1
+    }
+}
+
+test "one page click buys one gun, a second click can take the pair" {
+    let p = before_midnight(bxr.abi.MODE_FLAT)
+    for hand in 0..2u64 { p.g.arms.give(hand, .Shotgun) }
+    fire_at(mut p, 1, gun_place(2))
+    assert p.g.chose[0] != p.g.chose[1] && p.g.place.offers(2)
+    fire_at(mut p, 1, gun_place(2))
+    assert p.g.arms.held[0].gun == .Machine && p.g.arms.held[1].gun == .Machine
+    assert !p.g.place.offers(2)
+}
+
+test "an interrupted silver reload waits through pause and the count and finishes once" {
+    for hand in 0..2u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        press(mut p, .PlayNight)
+        fire_at(mut p, hand, v3(0.0, 1.0, -6.0))
+        bxr.stage.point(mut p.f, hand, v3(0.0, 0.8, -0.2), v3(0.0, 0.2, -0.4))
+        for _ in 0..10u64 { frame(mut p) }
+        let left = p.g.arms.held[hand].loading
+        assert left > 0.1
+        set_paused(mut p.g, mut p.w, true)
+        for _ in 0..110u64 {
+            frame(mut p)
+            assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.arms.sounds[bxr.arms.S_SHUT]) == 0
+        }
+        assert p.g.arms.held[hand].loading == left && !p.g.handy
+        point(mut p, hand, v3(0.0, 1.0, -6.0))
+        set_paused(mut p.g, mut p.w, false)
+        for _ in 0..150u64 { frame(mut p) }
+        assert p.g.arms.held[hand].loading == left && !p.g.handy
+        let clicks: u32 = 0
+        for _ in 0..150u64 {
+            frame(mut p)
+            clicks += p.s.heard(bxr.abi.EVENT_SOUND, p.g.arms.sounds[bxr.arms.S_SHUT])
+        }
+        assert clicks == 1 && p.g.arms.held[hand].silver == 6 && p.g.handy
+        assert p.g.arms.held[1 - hand].silver == 0 && p.g.arms.shots == 1
+    }
+}
+
+test "the silver hint still works once the gun is loading itself" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    press(mut p, .PlayNight)
+    p.f.dt = 1.0 / 30.0
+    p.g.arms.held[0].rounds = 0
+    for _ in 0..9u64 { frame(mut p) }
+    assert p.g.arms.held[0].loading > 0.0
+    p.f.desktop.keys = bxr.abi.KEY_R
+    frame(mut p)
+    p.f.desktop.keys = 0
+    for _ in 0..15u64 { frame(mut p) }
+    assert p.g.arms.held[0].silver == 6 && p.g.handy
+    assert p.g.told_load == 1
+}
+
+test "pause drops a buffered trigger pull and waits for a held automatic to be released" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    p.g.arms.give(1, .Machine)
+    trigger(mut p, 0, true)
+    trigger(mut p, 1, true)
+    frame(mut p)
+    trigger(mut p, 0, false)
+    for _ in 0..6u64 { frame(mut p) }
+    trigger(mut p, 0, true)
+    frame(mut p)
+    let shots = p.g.arms.shots
+    set_paused(mut p.g, mut p.w, true)
+    trigger(mut p, 0, false)
+    for _ in 0..50u64 { frame(mut p) }
+    assert p.g.arms.shots == shots
+    set_paused(mut p.g, mut p.w, false)
+    for _ in 0..230u64 { frame(mut p) }
+    assert p.g.arms.shots == shots
+    trigger(mut p, 1, false)
+    frame(mut p)
+    trigger(mut p, 1, true)
+    for _ in 0..20u64 { frame(mut p) }
+    assert p.g.arms.shots > shots + 1
+}
+
+test "either hand and the page can reach the open heart even at the tomb" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 7)
+    p.g.night.ringer = false
+    p.g.night.ringing = true
+    let i = p.g.horde.raise(.Ringer, v3(0.0, 0.0, -2.4), p.f.head.pos) ?? { assert false; return }
+    p.g.ringer = .Some(i)
+    p.g.horde.dead[i].state = .Striking
+    p.g.ring_t = WALKS
+    p.g.whole = 42.0
+    let clear = [0u64; 3]
+    let from = [v3(-0.18, 1.35, -0.32), v3(0.18, 1.35, -0.32), p.f.head.pos]
+    // Give each barrel at least a full second of clear shots before the third toll.
+    for _ in 0..243u64 {
+        frame(mut p)
+        let d = p.g.horde.dead[i]
+        if !d.open { continue }
+        for j in 0..3u64 {
+            let dir = d.heart().sub(from[j]).normalize_or_zero()
+            let hit = bxr.arms.aim(p.g.arms.bodies[..], from[j], dir, bxr.arms.Soft {}, 20.0) ?? continue
+            if p.g.arms.bodies[hit.body].part == bxr.arms.AT_HEART { clear[j] += 1 }
+        }
+    }
+    for n in clear { assert n >= 90 }
+}
+
+test "holding a machine pistol across an opening coffin cannot choose a gun" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.orders = 127
+    press(mut p, .PlayNight)
+    p.g.arms.give(0, .Machine)
+    point(mut p, 0, gun_place(1))
+    trigger(mut p, 0, true)
+    for _ in 0..120u64 { frame(mut p) }
+    assert p.g.place.offers(1) && p.g.arms.shots > 10
+    assert !p.g.chose[0] && p.g.arms.held[0].gun == .Machine
+    trigger(mut p, 0, false)
+    for _ in 0..12u64 { frame(mut p) }
+    fire_at(mut p, 0, gun_place(1))
+    assert p.g.chose[0] && p.g.arms.held[0].gun == .Shotgun
+}
+
+test "someone with automatic loading off learns what to do on the first empty chamber" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    press(mut p, .OpenSettings)
+    press(mut p, .AutoLoad)
+    press(mut p, .Back)
+    assert !p.g.set.auto_load && !p.g.arms.auto_load
+    press(mut p, .PlayNight)
+    p.g.arms.held[0].rounds = 1
+    p.g.arms.held[1].rounds = 1
+    fire_at(mut p, 1, v3(0.0, 4.0, -5.0))
+    assert p.g.told_load == 1 && p.g.arms.held[0].loading == 0.0 && p.g.arms.held[1].loading == 0.0
+    p.f.desktop.keys = bxr.abi.KEY_R
+    frame(mut p)
+    p.f.desktop.keys = 0
+    for _ in 0..55u64 { frame(mut p) }
+    assert p.g.handy && p.g.told_load == 1
+}

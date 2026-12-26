@@ -78,13 +78,17 @@ pub fn Bones.first(b: Bones) -> Option<math.Vec3> {
 }
 
 /// Picks a limper who stands far enough off and lets it swing.
-priv fn Bones.pick(mut b: Bones, mut h: bxr.arms.Horde, eye: math.Vec3) {
+priv fn Bones.pick(mut b: Bones, mut h: bxr.arms.Horde, f: bxr.input.Frame) {
+    let (wide, _) = f.half_view()
+    let eye = f.head.pos
     for i in 0..h.dead.len() {
         let d = h.dead[i]
         if d.kind != .Limper || d.state != .Coming || d.t < 0.8 || d.low > 0.3 || d.stun > 0.0 || !d.has(bxr.arms.AT_FOREARM + 1) { continue }
         let far = std.f32.hypot(d.pos.x - eye.x, d.pos.z - eye.z)
         // Not from where nobody looks: a bone has to be seen coming.
-        if far < 3.6 || far > 13.0 || d.pos.z > eye.z - 1.0 { continue }
+        if far < 3.6 || far > 13.0 { continue }
+        let to = f.head.rot.conjugate().mul_vec3(d.pos.sub(eye))
+        if to.z > -1.0 || (f.mode == bxr.abi.MODE_FLAT && to.x.abs() > -to.z * wide * 0.9) { continue }
         h.dead[i].state = .Striking
         h.dead[i].t = 0.0
         b.swings = .Some((i, d.life))
@@ -101,11 +105,12 @@ priv fn Bones.throw(mut b: Bones, from: math.Vec3, eye: math.Vec3, slow: f32) {
 }
 
 /// Moves them, and says what was hit. `every` is how many seconds lie between two throws.
-pub fn Bones.step(mut b: Bones, mut w: bxr.World, mut a: bxr.arms.Arms, mut h: bxr.arms.Horde, eye: math.Vec3, every: f32, slow: f32, dt: f32) -> Caught {
+pub fn Bones.step(mut b: Bones, mut w: bxr.World, mut a: bxr.arms.Arms, mut h: bxr.arms.Horde, f: bxr.input.Frame, every: f32, slow: f32, dt: f32) -> Caught {
     let out = Caught {}
+    let eye = f.head.pos
     b.wait -= dt
-    if b.wait <= 0.0 && b.swings is .None && b.flying() == 0 {
-        b.pick(mut h, eye)
+    if dt > 0.0 && b.wait <= 0.0 && b.swings is .None && b.flying() == 0 {
+        b.pick(mut h, f)
         if b.swings is .Some(_) { b.wait = every }
     }
     if b.swings is .Some((i, life)) {
@@ -113,8 +118,11 @@ pub fn Bones.step(mut b: Bones, mut w: bxr.World, mut a: bxr.arms.Arms, mut h: b
         if d.life != life || d.state != .Striking || !d.has(bxr.arms.AT_FOREARM + 1) { b.swings = .None } else if d.t > 0.70 {
             b.swings = .None
             b.throw(d.joints[bxr.arms.WRIST + 1], eye, slow)
-            w.sound(bxr.abi.SND_WHOOSH, d.joints[bxr.arms.WRIST + 1], 0.9 * a.volume, 0.7)
-            a.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 0.8, 1.25)
+            w.sound(bxr.abi.SND_WHOOSH, d.joints[bxr.arms.WRIST + 1], 0.9 * a.volume, 0.7, 5.0)
+            a.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 0.8, 1.25, FAR)
+        } else {
+            // The same green light as the bone, while there is still time to shoot the arm.
+            a.fx.spot(d.joints[bxr.arms.WRIST + 1], 0.10 + 0.20 * d.t, v3(0.24, 0.62, 0.34))
         }
     }
     for n in 0..a.hits.len() {
@@ -141,7 +149,8 @@ pub fn Bones.step(mut b: Bones, mut w: bxr.World, mut a: bxr.arms.Arms, mut h: b
             p.pos = p.pos.add(p.vel.scale(dt))
             if p.pos.y < a.cover.land.at(p.pos.x, p.pos.z) || p.t > p.life + 2.0 { p.live = false }
         } else {
-            let u = p.t / p.life
+            // Test the end of the arc even if this frame would carry it past the player.
+            let u = smaller(p.t / p.life, 1.0)
             p.pos = p.from.lerp(p.to, u).add(v3(0.0, 0.22 * p.from.distance(p.to) * 4.0 * u * (1.0 - u) * 0.5, 0.0))
             if dt > 0.0 { p.vel = p.pos.sub(before).scale(1.0 / dt) }
             p.smoke -= dt

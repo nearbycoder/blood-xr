@@ -1,0 +1,273 @@
+namespace graveshift
+
+priv fn manual(mut p: Player) {
+    p.g.set.auto_load = false
+    keep_settings(mut p.g, mut p.w)
+    p.g.wish = .Some(false)
+    frame(mut p)
+    p.f.beat = 1.0
+}
+
+priv fn calls(mut p: Player, id: u32, frames: u64) -> u32 {
+    let heard = 0u32
+    for _ in 0..frames {
+        frame(mut p)
+        heard += p.s.heard(bxr.abi.EVENT_SOUND, id)
+    }
+    heard
+}
+
+test "keeper waits until the shared trigger is dry and ducks the watch without losing the beat" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    manual(mut p)
+    let sky = v3(0.0, 5.0, -5.0)
+    let id = p.g.keeper.reload
+    for _ in 0..11u64 { fire_at(mut p, 1, sky) }
+    assert p.g.arms.shots == 11
+    assert calls(mut p, id, 12) == 0 && !p.g.keeper.reminded
+    fire_at(mut p, 1, sky)
+    assert p.g.arms.shots == 12 && p.g.arms.points.pops.live() == 1
+    assert p.g.keeper.next == .Reload && p.g.arms.volume == 1.0
+    let before = std.perf.heap_allocs()
+    for _ in 0..10u64 {
+        frame(mut p)
+        if p.s.heard(bxr.abi.EVENT_SOUND, id) > 0 { break }
+    }
+    assert std.perf.heap_allocs() == before
+    assert p.s.heard(bxr.abi.EVENT_SOUND, id) == 1 && p.g.keeper.clip == id
+    assert p.w.shown(p.g.keeper.slate) && p.g.keeper.words.letters(p.w) == 10
+    assert p.s.heard(bxr.abi.EVENT_VOLUME, (0.48f32 * 0.32).to_bits()) == 1
+    assert p.g.arms.volume == 0.45
+    let back = 0u32
+    p.f.desktop.keys = bxr.abi.KEY_R
+    for _ in 0..160u64 {
+        frame(mut p)
+        p.f.desktop.keys = 0
+        assert p.s.heard(bxr.abi.EVENT_SOUND, id) == 0
+        assert track_event(p.s, bxr.abi.EVENT_SONG) is .None
+        back += p.s.heard(bxr.abi.EVENT_VOLUME, 0.48f32.to_bits())
+    }
+    assert back == 1 && p.g.arms.volume == 1.0 && p.g.music.beat == 1.0
+    assert !p.w.shown(p.g.keeper.slate) && p.g.keeper.words.letters(p.w) == 0
+    for h in p.g.arms.held { assert h.silver == 6 }
+    for i in 0..2u64 { p.g.arms.held[i].rounds = 1 }
+    for _ in 0..2u64 { fire_at(mut p, 1, sky) }
+    assert calls(mut p, id, 50) == 0 && p.g.keeper.next == .None
+}
+
+test "keeper hears either hand alone, even with game effects and music turned off" {
+    for hand in 0..2u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        p.f.hands[1 - hand].kind = bxr.abi.HAND_NONE
+        p.g.set.sounds = false
+        p.g.set.music = false
+        manual(mut p)
+        for _ in 0..6u64 { fire_at(mut p, hand, v3(0.0, 3.0, -5.0)) }
+        assert p.g.arms.held[hand].rounds == 0 && p.g.arms.held[1 - hand].rounds == 6
+        assert p.g.keeper.next == .Reload && p.g.keeper.hand == hand
+        let id = p.g.keeper.reload
+        assert calls(mut p, id, 12) == 1 && p.g.keeper.clip == id
+        assert p.g.keeper.words.letters(p.w) == 10 && p.g.arms.volume == 0.0
+        p.g.set.voice = false
+        keep_settings(mut p.g, mut p.w)
+        assert p.g.keeper.clip == 0 && p.w.shown(p.g.keeper.slate)
+        p.g.set.voice = true
+        keep_settings(mut p.g, mut p.w)
+        assert calls(mut p, id, 160) == 0 && p.g.arms.volume == 0.0
+        assert p.g.music.tune == .Silent && !p.w.shown(p.g.keeper.slate)
+    }
+}
+
+test "keeper drops obsolete reminders before they sound" {
+    for why in 0..7u64 {
+        let p = player(bxr.abi.MODE_AR, 1.6)
+        manual(mut p)
+        p.g.arms.held[0].rounds = 1
+        fire_at(mut p, 0, v3(0.0, 3.0, -5.0))
+        assert p.g.keeper.next == .Reload
+        match why {
+            0 => { p.f.desktop.keys = bxr.abi.KEY_R }
+            1 => { p.g.arms.give(0, .Shotgun) }
+            2 => { p.g.night.blaze = 2.0 }
+            3 => { p.f.hands[0].tracked = 0 }
+            4 => { p.g.set.auto_load = true; keep_settings(mut p.g, mut p.w) }
+            5 => { set_paused(mut p.g, mut p.w, true) }
+            _ => { p.f.dt = 0.0 }
+        }
+        frame(mut p)
+        p.f.dt = 0.05
+        assert p.g.keeper.next == .None
+        let id = p.g.keeper.reload
+        assert calls(mut p, id, 32) == 0
+        assert !p.g.keeper.reminded && !p.w.shown(p.g.keeper.slate)
+    }
+}
+
+test "keeper leaves an automatically loading gun alone and a muted warning readable" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    press(mut p, .OpenSettings)
+    press(mut p, .Voice)
+    assert !p.g.set.voice && p.g.set.music && p.g.set.sounds
+    assert p.w.saved("voice") == .Some("0")
+    p.g.set.voice = true
+    recall(mut p.g, mut p.w)
+    assert !p.g.set.voice
+    press(mut p, .Back)
+    press(mut p, .PlayNight)
+    let id = p.g.keeper.reload
+    for i in 0..2u64 { p.g.arms.held[i].rounds = 0 }
+    assert calls(mut p, id, 42) == 0 && !p.g.keeper.reminded
+    for h in p.g.arms.held { assert h.loading > 0.0 }
+    manual(mut p)
+    for i in 0..2u64 { p.g.arms.held[i].rounds = 0 }
+    assert calls(mut p, id, 42) == 0
+    assert p.g.keeper.reminded && p.g.keeper.words.letters(p.w) == 10
+    assert p.g.arms.volume == 1.0 && p.g.music.volume == 0.48
+}
+
+test "keeper respects a previous visit's Sounds switch until a voice choice is saved" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    p.w.restore("sounds", "0")
+    p.w.restore("music", "0")
+    recall(mut p.g, mut p.w)
+    assert !p.g.set.voice
+    press(mut p, .OpenSettings)
+    press(mut p, .Voice)
+    recall(mut p.g, mut p.w)
+    assert p.g.set.voice && !p.g.set.sounds && !p.g.set.music
+}
+
+/// One walker within arm's reach, with the rest still on their way.
+priv fn lose_candle(mut p: Player) {
+    let was = p.g.night.lives
+    p.g.horde.clear()
+    p.g.night.owed = 1
+    p.g.night.wait = 8.0
+    let _ = p.g.horde.raise(.Walker, v3(0.0, 0.0, -1.5), p.f.head.pos)
+    for _ in 0..300u64 {
+        frame(mut p)
+        if p.g.night.lives < was { return }
+    }
+    assert false
+}
+
+test "keeper warns at one candle only once even after the hour pays back a life" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 1)
+    let id = p.g.keeper.life
+    p.g.night.lives = 3
+    lose_candle(mut p)
+    assert p.g.night.lives == 2 && p.g.keeper.next == .None
+    assert calls(mut p, id, 75) == 0
+    lose_candle(mut p)
+    assert p.g.night.lives == 1 && p.g.keeper.next == .Life
+    assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds.wick) == 1
+    assert calls(mut p, id, 35) == 0
+    assert calls(mut p, id, 9) == 1 && p.g.keeper.words.letters(p.w) == 9
+    assert p.g.bonus.shown == (.Candles, 1)
+    assert calls(mut p, id, 145) == 0 && p.g.keeper.clip == 0
+    let _ = p.g.night.reward()
+    assert p.g.night.lives == 2
+    lose_candle(mut p)
+    assert p.g.night.lives == 1 && calls(mut p, id, 130) == 0
+    assert p.g.keeper.words.letters(p.w) == 0
+    lose_candle(mut p)
+    assert p.g.night.phase == .Lost && calls(mut p, id, 48) == 0
+    assert !p.w.shown(p.g.keeper.slate)
+    manual(mut p)
+    assert !p.g.keeper.warned && !p.g.keeper.reminded
+}
+
+test "keeper gives the last candle priority and leaves a gap between lines" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    manual(mut p)
+    p.g.arms.held[1].rounds = 0
+    frame(mut p)
+    assert p.g.keeper.next == .Reload
+    p.g.keeper.offer(.Life, p.g.time + 0.42)
+    p.g.keeper.offer(.Reload, p.g.time + 0.32, 0)
+    assert p.g.keeper.next == .Life
+    // A recovered light makes the warning obsolete before it can start.
+    frame(mut p)
+    assert p.g.keeper.next == .None && p.g.keeper.clip == 0
+    manual(mut p)
+    p.g.arms.held[1].rounds = 0
+    let reload = p.g.keeper.reload
+    assert calls(mut p, reload, 36) == 1
+    let life = p.g.keeper.life
+    p.g.night.lives = 1
+    p.g.keeper.offer(.Life, p.g.time + 0.42)
+    assert calls(mut p, life, 136) == 0 && p.g.keeper.clip == 0
+    assert calls(mut p, life, 30) == 1 && p.g.keeper.clip == life
+    assert p.g.keeper.words.letters(p.w) == 9
+    // A rebuild can restore the night without replaying its warnings.
+    let q = player(bxr.abi.MODE_VR, 1.6)
+    q.w.restore("load alone", "0")
+    assert tool(mut q.g, mut q.w, "@load", keep(p.g)) == "loaded"
+    assert q.g.keeper.reminded && q.g.keeper.warned && q.g.keeper.clip == 0
+    q.g.arms.held[1].rounds = 0
+    assert calls(mut q, q.g.keeper.reload, 54) == 0
+}
+
+test "keeper clears the caption and mix at a pause, a system hold, exit or restart" {
+    for why in 0..4u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        manual(mut p)
+        p.g.arms.held[0].rounds = 0
+        let id = p.g.keeper.reload
+        assert calls(mut p, id, 36) == 1 && p.w.shown(p.g.keeper.slate)
+        match why {
+            0 => { set_paused(mut p.g, mut p.w, true) }
+            1 => { p.f.dt = 0.0 }
+            2 => { p.f.dt = 0.0; p.w.restore("@keep", "now") }
+            _ => { p.g.wish = .Some(false) }
+        }
+        frame(mut p)
+        assert p.g.keeper.clip == 0 && p.g.arms.volume == 1.0
+        assert !p.w.shown(p.g.keeper.slate) && p.g.keeper.words.letters(p.w) == 0
+        p.f.dt = 0.05
+        if p.g.pause.on { set_paused(mut p.g, mut p.w, false) }
+        assert calls(mut p, id, 84) == 0
+        assert p.g.music.volume == 0.48
+    }
+}
+
+test "keeper greets dawn once after the chimes, with the whole line in portrait even muted" {
+    for voice in [true, false] {
+        let p = player(bxr.abi.MODE_FLAT, 1.6)
+        p.f.device = bxr.abi.DEVICE_PHONE
+        p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, 0.45, 0.05, 300.0)
+        manual(mut p)
+        p.g.set.voice = voice
+        p.g.night.hour = HOURS
+        p.g.night.phase = .Last
+        p.g.night.t = 1.6
+        frame(mut p)
+        let id = p.g.keeper.dawn
+        assert p.g.night.phase == .Dawn && p.g.music.tune == .Silent
+        assert calls(mut p, id, 84) == 0 && !p.w.shown(p.g.keeper.slate)
+        let before = std.perf.heap_allocs()
+        let count = calls(mut p, id, 12)
+        assert std.perf.heap_allocs() == before
+        assert count == if voice { 1u32 } else { 0 }
+        assert p.g.keeper.words.letters(p.w) == 20 && p.w.shown(p.g.keeper.slate)
+        let flash = p.w.find_material("muzzle flash") ?? { assert false; return }
+        let slate = p.w.material_at(p.w.material_of(p.g.keeper.slate))
+        assert slate.layer > p.w.material_at(flash).layer
+        let letters = 0u32
+        for i in 0..p.s.out[bxr.abi.OUT_DRAWS].to_u64() {
+            let k = i * bxr.abi.DRAW_STRIDE
+            let m = p.w.material_at(bxr.MaterialId { raw: p.s.draws[k + bxr.abi.DRAW_MATERIAL] })
+            if m.shade == bxr.abi.SHADE_TEXT && m.layer > slate.layer { letters += p.s.draws[k + bxr.abi.DRAW_COUNT] }
+        }
+        assert letters == 20
+        let (wide, tall) = p.f.half_view()
+        let at = p.w.rig.point_to_room(p.w.pos(p.g.keeper.slate)).sub(p.f.head.pos)
+        let size = p.w.scale(p.g.keeper.slate)
+        assert size.x < -at.z * wide * 1.85
+        assert -at.y + size.y * 0.5 < -at.z * tall * 0.80
+        assert calls(mut p, id, 182) == 0 && p.w.shown(p.g.keeper.slate)
+        assert calls(mut p, id, 240) == 0 && p.g.stage == .Over
+        assert p.g.keeper.words.letters(p.w) == 0 && p.g.keeper.clip == 0
+    }
+}

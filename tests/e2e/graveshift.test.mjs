@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { aim, enter, fingers, visit as play } from './play-kit.mjs';
+import { wait } from './browser.mjs';
+import { aim, ask, button, enter, fingers, frames, press, saved, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -93,6 +94,7 @@ const START = [0, 1.625, -1.12];
 
 test('a visitor starts a night with the mouse, shoots, pauses and keeps the score', { timeout: 120_000 }, async (t) => {
   const { page, errors } = await visit(t);
+  await listen(page);
   await page.waitForTimeout(1500);
   await shot(page, 'menu');
   const click = async (x, y) => {
@@ -139,6 +141,8 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 
   // Left alone, the candles go out one by one.
   await until(page, 'The night is over', 60_000);
+  assert.equal(await page.evaluate(() => window.effects.filter((id) => id === 'wick.mp3').length), 5);
+  assert.deepEqual(await page.evaluate(() => window.effects.filter((id) => id.startsWith('call-') || id === 'still-breathing.mp3')), ['call-life.ogg']);
   await page.waitForTimeout(900);
   await shot(page, 'result');
   assert.ok(Number(await page.evaluate(() => window.saved('night'))) > 400, 'the best score is kept');
@@ -148,24 +152,99 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 
 test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { viewport: { width: 390, height: 780 } });
+  await listen(page);
   const touch = await fingers(page);
+  const tap = async (x, y) => {
+    await touch('touchStart', [{ x, y }]);
+    await frames(page, 4);
+    await touch('touchEnd');
+    await frames(page, 5);
+  };
   await shot(page, 'phone-menu');
-  await page.evaluate(() => window.ask('night', { action: 'start' }));
+  // Start, fire and pause all need to respond on the left half of the screen.
+  await tap(125, 318);
+  await until(page, 'Playing');
+  await tap(97, 280);
+  await tap(195, 725);
+  await page.waitForTimeout(wait(800));
+  await tap(34, 30);
+  await until(page, 'Paused');
+  assert.equal(await page.evaluate(() => window.saved('loads by hand')), '1');
+  assert.deepEqual(await page.evaluate(() => window.effects.filter((id) => id !== 'grave.mp3')), ['brass.mp3', 'latch.mp3']);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0]);
+  await page.waitForTimeout(wait(450));
+  await tap(195, 331);
   await until(page, 'Playing');
   await shootUntil(page, 2, () => {}, async () => {
     const [next] = await page.evaluate(() => window.heads());
     if (!next) return;
-    await touch('touchStart', [{ x: next.x * 390, y: next.y * 780 }]);
-    await page.waitForTimeout(60);
-    await touch('touchEnd');
-    await page.waitForTimeout(100);
+    await tap(next.x * 390, next.y * 780);
   });
   await shot(page, 'phone');
   assert.deepEqual(errors, []);
 });
 
+test('leaving mid-hour saves a new best and the lifetime total once', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { night: '5', 'gentle night': '800', buried: '20' } });
+  await press(page, { x: 640, y: 292 });
+  await until(page, 'Playing');
+  await shootUntil(page, 2, (head) => press(page, { x: head.x * 1280, y: head.y * 720 }), async () => {});
+  const score = (await said(page)).match(/score (\d+)/)[1];
+  // Exercise the host's last frame without pausing or asking the game to end.
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 12);
+  assert.equal(await saved(page, 'night'), score);
+  assert.equal(await saved(page, 'buried'), '22');
+  assert.ok((await ask(page, 'night', { action: 'score' })).includes(`Best scores: night ${score}, gentle 800,`));
+  assert.deepEqual(errors, []);
+});
+
+test('a lost controller cannot keep firing and losing both pauses the crowd', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await aim(page, 'controllers.right', HANDS.right, [0, 4, -3]);
+  await aim(page, 'controllers.left', HANDS.left, [-1, 1, -5]);
+  await enter(page, 'vr');
+  await page.evaluate((abi) => {
+    window.ask('night', { action: 'start', hour: 6 });
+    window.ask('guns', { gun: 'machine pistol', hand: 'both' });
+    for (const kind of ['walker', 'limper', 'runner', 'lantern bearer']) window.ask('raise', { kind, count: 3 });
+    const { x } = window.app;
+    const frame = x.frame.bind(x);
+    window.shots = 0;
+    window.strays = 0;
+    x.frame = (...args) => {
+      const back = frame(...args);
+      for (let i = 0; i < x.out[abi.OUT_EVENTS]; i++) {
+        const at = i * abi.EVENT_STRIDE;
+        if (x.events[at] !== abi.EVENT_SOUND || x.events[at + 1] !== abi.SND_SHOOT) continue;
+        window.shots++;
+        if (!x.input[abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_TRACKED]) window.strays++;
+      }
+      return back;
+    };
+  }, { ...abi });
+  await frames(page, 90);
+  await button(page, 'controllers.right', 1);
+  await page.waitForFunction(() => window.shots >= 2);
+  await page.evaluate(() => { window.headset.controllers.right.connected = false; });
+  await frames(page, 36);
+  assert.equal(await page.evaluate(() => window.strays), 0);
+  assert.match(await said(page), /^Playing/);
+  await page.evaluate(() => { window.headset.controllers.left.connected = false; });
+  await until(page, 'Paused');
+  const still = await page.evaluate(() => window.heads());
+  await page.evaluate(() => { window.headset.controllers.right.connected = true; });
+  await frames(page, 30);
+  assert.deepEqual(await page.evaluate(() => window.heads()), still);
+  await button(page, 'controllers.right', 1, 'b-button');
+  await until(page, 'Playing');
+  await button(page, 'controllers.right', 0, 'b-button');
+  assert.deepEqual(errors, []);
+});
+
 test('in a headset each controller is a gun, and B pauses', { timeout: 90_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
+  await listen(page);
   await aim(page, 'controllers.left', HANDS.left, [-0.6, 0.6, -1.2]);
   await aim(page, 'controllers.right', HANDS.right, START);
   await enter(page, 'vr');
@@ -189,6 +268,8 @@ test('in a headset each controller is a gun, and B pauses', { timeout: 90_000 },
   await until(page, 'Paused');
   await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 0));
   await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0]);
+  assert.ok(await page.evaluate(() => window.effects.includes('grave.mp3')));
   await shot(page, 'xr-pause');
   assert.deepEqual(errors, []);
 });
@@ -227,4 +308,171 @@ test('in the player’s own room they come out of the floor', { timeout: 60_000 
   }, () => squeeze(page, (v) => window.headset.controllers.right.updateButtonValue('trigger', v)));
   await shot(page, 'ar');
   assert.deepEqual(errors, []);
+});
+
+/** Count what Chrome actually starts, including the offset into the score after a pause. */
+async function listen(page) {
+  await page.evaluate((abi) => {
+    const { x, audio } = window.app;
+    const start = AudioBufferSourceNode.prototype.start;
+    window.watch = [];
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.buffer?.duration > 47 && !this.loop) window.watch.push(args[1] ?? 0);
+      return start.apply(this, args);
+    };
+    window.effects = [];
+    const play = audio.play.bind(audio);
+    audio.play = (id, ...args) => {
+      const played = play(id, ...args);
+      const url = x.loads.get(`${abi.LOAD_SOUND} ${id}`);
+      if (played && url?.startsWith('sounds/')) window.effects.push(url.slice(7));
+      return played;
+    };
+    window.beat = () => x.input[abi.IN_BEAT];
+  }, { ...abi });
+}
+
+test('midnight is silent until a press and the score comes back once after the count', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  assert.equal(await page.evaluate(() => window.app.audio.running), false);
+  await listen(page);
+  await press(page, { x: 640, y: 292 });
+  await page.waitForFunction(() => window.watch.length && window.effects.includes('grave.mp3'));
+  await page.evaluate(() => {
+    const { audio } = window.app;
+    const analyser = audio.context.createAnalyser();
+    audio.musicInput.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    window.level = () => {
+      analyser.getFloatTimeDomainData(samples);
+      return Math.max(...samples.map(Math.abs));
+    };
+  });
+  await page.waitForFunction(() => window.level() > 0.002);
+  await press(page, { x: 850, y: 268 });
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => window.effects.includes('latch.mp3'));
+  assert.deepEqual(await page.evaluate(() => window.effects), ['grave.mp3', 'brass.mp3', 'latch.mp3']);
+  const beat = await page.evaluate(() => window.beat());
+  await page.keyboard.press('Escape');
+  await until(page, 'Paused');
+  await page.waitForFunction((off) => window.beat() === off && window.level() < 0.0001, abi.NO_BEAT);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => window.watch.length > 1 && window.beat() > 0);
+  const [start, from] = await page.evaluate(() => window.watch);
+  assert.equal(start, 0);
+  assert.ok(Math.abs(from - beat * 60 / 80) < 0.45, `resumed at ${from}s after beat ${beat}`);
+  await ask(page, 'setting', { name: 'sounds', to: 'off' });
+  await ask(page, 'night', { action: 'start' });
+  await page.waitForFunction(() => window.watch.length >= 3);
+  await press(page, { x: 850, y: 268 });
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => window.beat() > 2);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0, from, 0]);
+  assert.deepEqual(await page.evaluate(() => window.effects), ['grave.mp3', 'brass.mp3', 'latch.mp3']);
+  await ask(page, 'setting', { name: 'music', to: 'off' });
+  await page.waitForFunction((off) => window.beat() === off && window.level() < 0.0001, abi.NO_BEAT);
+  assert.deepEqual([await saved(page, 'sounds'), await saved(page, 'music')], ['0', '0']);
+  assert.deepEqual(errors, []);
+});
+
+test('a slow download cannot interrupt the fallback music', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  await listen(page);
+  const { promise, resolve } = Promise.withResolvers();
+  await page.route('**/the-watch.mp3', (route) => { resolve(route); });
+  const request = page.waitForRequest('**/the-watch.mp3');
+  await press(page, { x: 640, y: 292 });
+  await request;
+  await page.waitForFunction(() => window.beat() > 0.5);
+  const loaded = page.waitForResponse('**/the-watch.mp3');
+  await (await promise).continue();
+  assert.ok((await loaded).ok());
+  await page.waitForFunction(() => window.beat() > 2.5);
+  assert.deepEqual(await page.evaluate(() => window.watch), []);
+  assert.deepEqual(errors, []);
+});
+
+/** Both pistols run dry on the same press. Count the letters actually drawn below the hit tally. */
+async function emptyBoth(page) {
+  await ask(page, 'guns', { gun: 'machine pistol' });
+  await page.mouse.move(920, 150);
+  await page.mouse.down();
+  await page.waitForFunction((abi) => {
+    const { x } = window.app;
+    const v = x.input.subarray(abi.IN_VIEWS, abi.IN_VIEWS + 32);
+    let letters = 0;
+    for (let d = 0; d < x.out[abi.OUT_DRAWS]; d++) {
+      const at = d * abi.DRAW_STRIDE;
+      const m = x.draws[at + abi.DRAW_MATERIAL] * abi.MATERIAL_STRIDE;
+      if (x.materials[m + abi.MAT_SHADE] !== abi.SHADE_TEXT) continue;
+      const first = x.draws[at + abi.DRAW_FIRST];
+      for (let j = first; j < first + x.draws[at + abi.DRAW_COUNT]; j++) {
+        const i = j * abi.INSTANCE_STRIDE;
+        const y = (x.inst[i + 1] + v[13]) * v[21];
+        const z = x.inst[i + 2] + v[14];
+        if (z < 0 && y / z > 0.76 && y / z < 0.94) letters++;
+      }
+    }
+    return letters === 10; // Reload now.
+  }, { ...abi });
+  await page.mouse.up();
+}
+
+test('the keeper switch survives a visit and leaves the captions, effects and score independent', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { 'load alone': '0' } });
+  const lengths = await page.evaluate(async () => {
+    const context = new OfflineAudioContext(1, 1, 48000);
+    const seconds = [];
+    for (const file of ['call-reload.ogg', 'call-life.ogg', 'still-breathing.mp3']) {
+      const buffer = await context.decodeAudioData(await (await fetch('sounds/' + file)).arrayBuffer());
+      seconds.push(Math.round(buffer.duration * 10));
+    }
+    return seconds;
+  });
+  assert.deepEqual(lengths, [11, 10, 19]);
+  await press(page, { x: 640, y: 507 });
+  await page.waitForTimeout(wait(450));
+  await press(page, { x: 640, y: 597 });
+  assert.deepEqual(await Promise.all(['voice', 'sounds', 'music'].map((key) => saved(page, key))), ['0', '1', '1']);
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 40);
+  await listen(page);
+  await press(page, { x: 640, y: 292 });
+  await emptyBoth(page);
+  await page.keyboard.press('r');
+  await page.waitForFunction(() => window.effects.includes('latch.mp3'));
+  assert.ok(await page.evaluate(() => !window.effects.includes('call-reload.ogg') && window.beat() > 0));
+  await ask(page, 'setting', { name: 'voice', to: 'on' });
+  await ask(page, 'setting', { name: 'sounds', to: 'off' });
+  await ask(page, 'night', { action: 'start' });
+  await page.evaluate(() => { window.effects.length = 0; });
+  await emptyBoth(page);
+  await page.keyboard.press('r');
+  await page.waitForTimeout(wait(1350));
+  assert.deepEqual(await page.evaluate(() => window.effects), ['call-reload.ogg']);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0, 0]);
+  assert.deepEqual(errors, []);
+});
+
+test('a missing voice still leaves the instruction, the silver reload and a running score', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { 'load alone': '0' } });
+  const failures = [];
+  page.on('response', (response) => {
+    if (response.status() >= 400) failures.push([new URL(response.url()).pathname, response.status()]);
+  });
+  await page.route('**/call-reload.ogg', (route) => route.fulfill({ status: 404, body: '' }));
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 40);
+  await listen(page);
+  await press(page, { x: 640, y: 292 });
+  await emptyBoth(page);
+  const beat = await page.evaluate(() => window.beat());
+  await page.keyboard.press('r');
+  await page.waitForFunction((then) => window.beat() > then + 2 && window.effects.includes('latch.mp3'), beat);
+  assert.equal(await page.evaluate(() => window.effects.includes('call-reload.ogg')), false);
+  assert.deepEqual(await page.evaluate(() => window.watch), [0]);
+  assert.deepEqual(failures, [['/demos/graveshift/sounds/call-reload.ogg', 404]]);
+  assert.equal(errors.filter((e) => /call-reload\.ogg.*404/.test(e)).length, 1);
+  assert.deepEqual(errors.filter((e) => !/call-reload\.ogg.*404|^Failed to load resource: .*404/.test(e)), []);
 });
