@@ -252,6 +252,20 @@ for (const pointerType of ['mouse', 'touch']) {
       assert.ok(Math.abs(frame[abi.IN_DESKTOP + abi.DESK_Y] - ny) < 1e-6);
       assert.ok(miss(frame, RIGHT, under(frame, nx, ny, 3)) < 0.001);
     }
+    // Drop on the ring and get out of the way, all before the next frame.
+    await page.evaluate((pointerType) => {
+      const { canvas } = window.stage;
+      const at = { bubbles: true, pointerId: 1, pointerType, clientX: 1805, clientY: 1032 };
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, buttons: 1 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { ...at, buttons: 0 }));
+      canvas.dispatchEvent(new PointerEvent('pointermove', { ...at, pointerType: 'mouse', clientX: 80, clientY: 80 }));
+    }, pointerType);
+    // A touch has a preview frame without a trigger. Only inspect frames after the drag.
+    const all = await log();
+    const drop = all.findIndex((f, i) => i && all[i - 1][RIGHT + abi.HAND_TRIGGER] && !f[RIGHT + abi.HAND_TRIGGER]);
+    assert.ok(drop > 0 && drop + 1 < all.length);
+    assert.ok(miss(all[drop], RIGHT, under(all[drop], 1805 / 1280 - 1, 1 - 1032 / 720, 3)) < 0.001);
+    assert.ok(miss(all[drop + 1], RIGHT, under(all[drop + 1], 80 / 1280 - 1, 1 - 80 / 720, 3)) < 0.001);
   });
 }
 

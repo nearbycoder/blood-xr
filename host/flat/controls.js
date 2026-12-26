@@ -79,6 +79,9 @@ class Hand {
     this.y = -0.3;
     this.downX = this.x;
     this.downY = this.y;
+    this.upX = this.x;
+    this.upY = this.y;
+    this.released = false;
     this.held = 0;
     // Pressed since the last frame, so a click shorter than a frame is still seen once.
     this.tapped = 0;
@@ -104,6 +107,13 @@ class Hand {
   rememberDown() {
     this.downX = this.x;
     this.downY = this.y;
+    this.released = false;
+  }
+
+  rememberUp() {
+    this.upX = this.x;
+    this.upY = this.y;
+    this.released = true;
   }
 
   press() {
@@ -315,6 +325,7 @@ class FlatControls {
       hand.tapped = 0;
       hand.held = 0;
       hand.waiting = false;
+      hand.released = false;
     }
   }
 
@@ -384,7 +395,13 @@ class FlatControls {
         if (now & 1) this.#dragged = 0;
         else if (this.#dragged < CLICK_SLOP) hand.tapped |= abi.BTN_TRIGGER;
       } else if (now & 1) hand.press();
-      else hand.held &= ~abi.BTN_TRIGGER;
+      else {
+        if (!this.#locked) {
+          this.#aimAt(hand, e);
+          hand.rememberUp();
+        }
+        hand.held &= ~abi.BTN_TRIGGER;
+      }
     }
     if (changed & 2) {
       if (this.#locked) {
@@ -537,6 +554,9 @@ class FlatControls {
         if (hand.held & abi.BTN_TRIGGER) hand.cancelled = true;
         hand.waiting = false;
         hand.tapped &= ~abi.BTN_TRIGGER;
+      } else if (hand.waiting || (hand.held & abi.BTN_TRIGGER)) {
+        this.#aimAt(hand, e);
+        hand.rememberUp();
       }
       hand.held &= ~abi.BTN_TRIGGER;
       hand.lifted = true;
@@ -566,6 +586,7 @@ class FlatControls {
     if (dt === 0) {
       this.#forget();
       this.#keysTapped = hands[0].tapped = hands[1].tapped = 0;
+      hands[0].released = hands[1].released = false;
       this.#walk = this.#wheel = this.#lookX = this.#lookY = this.#pulse = this.#vx = this.#vz = 0;
     }
     this.#clock += dt;
@@ -705,10 +726,11 @@ class FlatControls {
       }
     }
     // The touch preview, first trigger frame and desktop cursor must all pick the
-    // same spot. On the following frame take the latest position of the drag.
+    // same spot. Keep the drop for one frame too, even if the mouse has moved away.
     const down = hand.waiting || (hand.tapped & abi.BTN_TRIGGER);
-    const cursorX = down ? hand.downX : hand.x;
-    const cursorY = down ? hand.downY : hand.y;
+    const cursorX = down ? hand.downX : hand.released ? hand.upX : hand.x;
+    const cursorY = down ? hand.downY : hand.released ? hand.upY : hand.y;
+    if (!down) hand.released = false;
     if (index === 1) {
       input[abi.IN_DESKTOP + abi.DESK_X] = cursorX;
       input[abi.IN_DESKTOP + abi.DESK_Y] = cursorY;
