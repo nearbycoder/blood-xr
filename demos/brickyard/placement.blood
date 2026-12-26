@@ -99,10 +99,25 @@ priv fn same_place(t: bxr.bricks.Table) -> bool {
     l == r
 }
 
+/// A mouse move after button-up can reach the page before it draws another frame.
+/// Use the last visible fit for a drag, provided a stamped copy hasn't taken it.
+priv fn keep_fit(t: bxr.bricks.Table) -> bool {
+    let .Some(go) = t.hold[1].to else { return false }
+    if t.changed || go.part != 0 || t.hold[1].sticks { return false }
+    // Leave a quick, stationary click to the table's click-to-carry control.
+    if t.hold[1].time < 0.28 && t.hold[1].pressed.dot(t.reach[1].ray.forward()) > 0.9999 { return false }
+    if t.b.parts[t.hold[1].part.to_u64()].count != 1 { return false }
+    let f = go.fit
+    let q = t.b.bricks[t.hold[1].slot.to_u64()].turned(f.turn).moved(f.x, f.y, f.z)
+    t.b.free_for(0, q)
+}
+
 /// A trigger may take a brick off an assembly. Only a deliberate whole-piece grip passes the last one.
 @inline(never)
 fn build_step(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) -> bxr.bricks.News {
     let held = [g.t.hold[0].part, g.t.hold[1].part]
+    let trays = [g.t.hold[0].from_tray, g.t.hold[1].from_tray]
+    let slots = [g.t.hold[0].slot, g.t.hold[1].slot]
     let none = bxr.bricks.NONE
     let passing: Option<str> = .None
     for i in 0..2u64 {
@@ -136,11 +151,17 @@ fn build_step(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) -> bxr.bricks.N
     if g.t.changed || g.t.stage == .Rewinding { g.t.b.spun_part = none }
     let mirror = g.t.mirror
     if g.t.fussy { g.t.mirror = false }
+    let released = f.mode == bxr.abi.MODE_FLAT && right.select.up && !right.grab.held && keep_fit(g.t)
+    // Deliver the release without carrying the brick along the next pointer ray.
+    if released { g.tracker.hands[1].live = false }
     let news = g.t.step(mut w, g.tracker, f)
-    if together { g.tracker.hands[1] = right }
+    if together || released { g.tracker.hands[1] = right }
     if passing is .Some(before) {
         for i in 0..2u64 {
-            if held[i] == none && g.t.hold[i].part == held[1 - i] { g.t.hold[i].before = before.clone() }
+            if held[i] == none && g.t.hold[i].part == held[1 - i] {
+                g.t.hold[i].before = before.clone()
+                g.t.hold[i].from_tray = trays[1 - i]
+            }
         }
     }
     // Two triggers can close on the very same frame, before either has a hover to latch.
@@ -154,8 +175,75 @@ fn build_step(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) -> bxr.bricks.N
         let first: u64 = if held[1] != none { 1 } else { 0 }
         g.t.hold[1 - first].before = g.t.hold[first].before.clone()
     }
+    if news.changed && !together {
+        for i in 0..2u64 {
+            let other = 1 - i
+            if held[other] == none || g.t.hold[other].part != none || g.t.hold[i].part == none || g.t.hold[i].part == held[other] { continue }
+            remember_drop(mut g.t, i, trays[other], slots[other])
+        }
+    }
     for i in 0..2u64 { g.marks[i].draw(mut w, g.t, i) }
     if g.t.mirror { mirror_preview(g.t, mut w) }
     g.t.mirror = mirror
     news
+}
+
+/// After separate releases, closing the game or losing the second hand must keep the
+/// first placement. Simultaneous releases still make just one undo step.
+@inline(never)
+priv fn remember_drop(mut t: bxr.bricks.Table, holding: u64, from_tray: bool, slot: u32) {
+    let p = t.hold[holding].part.to_u64()
+    if t.hold[holding].from_tray {
+        // Leave the tray part out of this snapshot, including any flap on its hinge.
+        t.b.parts[p].live = false
+        t.hold[holding].before = t.text()
+        t.b.parts[p].live = true
+    } else if from_tray && t.b.alive(slot) && t.b.part[slot.to_u64()] == 0 {
+        // A lift from the wall must still be reversible. Keep its old cells in case
+        // the other hand just filled the gap it left.
+        let back = bxr.bricks.Build.new(t.b.wide, t.b.deep)
+        let _ = back.read(t.hold[holding].before)
+        let q = t.b.bricks[slot.to_u64()]
+        if back.free_for(0, q) { let _ = back.add(0, q) }
+        if t.mirror && !t.fussy {
+            let twin = q.mirrored(t.b.wide)
+            if there(t, 0, twin, true) != NOWHERE && back.free_for(0, twin) { let _ = back.add(0, twin) }
+        }
+        t.hold[holding].before = back.text()
+    }
+}
+
+/// An unfinished lift may have taken a whole tower off its studs, or both sides of a mirror.
+/// Cancel the move as one, preserving the player's undo and redo steps.
+@inline(never)
+fn put_back(mut t: bxr.bricks.Table) -> bool {
+    let busy = false
+    for i in 0..2u64 {
+        if t.hold[i].part == bxr.bricks.NONE { continue }
+        busy = true
+        if t.hold[i].from_tray { continue }
+        let before = t.hold[i].before.clone()
+        let past = std.mem.take(mut t.past)
+        let ahead = std.mem.take(mut t.ahead)
+        let _ = t.load(before, 0.12, 0.0)
+        t.past = move past
+        t.ahead = move ahead
+        return true
+    }
+    t.let_go()
+    busy
+}
+
+/// The tracker has already waited through brief gaps. A change of device, or a hand that
+/// never came back, isn't a release at the last place that glowed.
+fn lost_hand(mut g: Game, i: u64) {
+    if g.t.hold[i].part != bxr.bricks.NONE {
+        if g.t.hold[i].from_tray { g.t.bin(g.t.hold[i].part) } else { let _ = put_back(mut g.t) }
+    }
+    g.t.hold[i] = bxr.bricks.Hold {}
+    g.t.over[i] = bxr.bricks.Over {}
+    g.t.reach[i] = bxr.bricks.Reach {}
+    g.asked[i] = -1.0
+    g.folk.release(i)
+    if g.smash.has == i { g.smash.has = 9 }
 }

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { drag, fingers, frames, onPage as placeOnPage, press, visit } from './play-kit.mjs';
+import { wait } from './browser.mjs';
+import { drag, enter, fingers, frames, onPage as placeOnPage, press, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -123,6 +124,7 @@ test('a quarter turn beside a wall and on two floors saves just the bricks set d
     await page.keyboard.up('r');
     await frames(page, 12);
     await page.mouse.up();
+    await page.mouse.move(tray.x, tray.y);
     build += ` 4,0,1,${x},${y},8`;
     await until(page, 'build', new RegExp(`^${build}$`));
   }
@@ -239,6 +241,50 @@ async function place(page, at = HERE) {
 }
 
 const lookDown = (page) => page.evaluate(() => window.headset.quaternion.set(-0.27, 0, 0, 0.963));
+
+test('a lost controller and leaving VR cancel unfinished moves without changing the saved wall', async (t) => {
+  const build = 'board 5,1,0,10,0,8 5,2,0,14,0,8';
+  const { page, errors, close } = await visit('brickyard', { headset: true, saves: { build } });
+  t.after(close);
+  await lookDown(page);
+  await enter(page);
+  const take = async (at, to) => {
+    await reach(page, 'right', at, false);
+    await frames(page, 5);
+    await reach(page, 'right', at, true, 100);
+    await reach(page, 'right', to, true);
+    await frames(page, 8);
+  };
+  const expectWall = async () => {
+    // Let both the tracker's grace period and the delayed save finish.
+    await page.waitForTimeout(wait(1200));
+    assert.equal(await saved(page, 'build'), build);
+  };
+  await take(HEART_TRAY, [-0.09, 0.043, -0.024]);
+  await page.evaluate(() => { window.headset.controllers.right.connected = false; });
+  await expectWall();
+  await page.evaluate(() => {
+    const hand = window.headset.controllers.right;
+    hand.updateButtonValue('trigger', 0);
+    hand.connected = true;
+  });
+  const lift = () => take([-0.096, 0.018, -0.024], [-0.10, 0.155, 0.065]);
+  await lift();
+  await page.evaluate(() => { window.headset.primaryInputMode = 'hand'; });
+  await expectWall();
+  await page.evaluate(() => {
+    window.headset.controllers.right.updateButtonValue('trigger', 0);
+    window.headset.primaryInputMode = 'controller';
+  });
+  await lift();
+  await page.evaluate(() => window.app.session.end());
+  await page.waitForFunction(() => !window.app.session);
+  await expectWall();
+  // The wall is still solid. A new piece can sit on top of the brick lifted in VR.
+  await drag(page, await onPage(page, HEART_TRAY), await onPage(page, [-0.108, 0.024, -0.024]));
+  await until(page, 'build', /^board 5,1,0,10,0,8 5,2,0,14,0,8 4,0,0,10,3,8$/);
+  assert.deepEqual(errors, []);
+});
 
 test('in VR: a brick out of the trays, a finger on the red button, a cannon in each hand', async (t) => {
   const { page, errors, close } = await visit('brickyard', { headset: true });
