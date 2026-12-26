@@ -1,0 +1,187 @@
+namespace workbench
+
+/// Count the events the host will actually receive, including during the opening show.
+priv fn events(s: Sim, kind: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        if s.s.events[i * bxr.abi.EVENT_STRIDE] == kind { n += 1 }
+    }
+    n
+}
+
+priv fn listen_for(mut s: Sim, sound: u32, seconds: f32) -> u32 {
+    let n: u32 = 0
+    for _ in 0..(seconds * 90.0).to_u64() {
+        tick(mut s)
+        n += s.s.heard(bxr.abi.EVENT_SOUND, sound)
+    }
+    n
+}
+
+priv fn switch_at(mut s: Sim, id: u32) {
+    click_at(mut s, s.g.stand.compose(button_pose(id)).point(v3(0.068, 0.0, -0.008)))
+}
+
+test "sound: the opening show is quiet and one cue lasts through resets, pause and headset changes" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    for _ in 0..600u64 {
+        tick(mut s)
+        assert events(s, bxr.abi.EVENT_SOUND) == 0 && events(s, bxr.abi.EVENT_SONG) == 0
+    }
+    assert s.g.gate_open[1]
+    switch_at(mut s, RESET)
+    assert s.g.audio.song
+    s.f.beat = 1.0
+    run(mut s, 1.5)
+    assert s.g.audio.playing
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_AR, bxr.abi.MODE_FLAT] {
+        s.f.mode = mode
+        tick(mut s)
+        assert events(s, bxr.abi.EVENT_SONG) == 0 && events(s, bxr.abi.EVENT_MUSIC) == 0
+        assert s.g.audio.playing
+    }
+    s.f.menu_open = true
+    s.f.dt = 0.0
+    s.f.beat = bxr.abi.NO_BEAT
+    run(mut s, 1.0)
+    assert s.g.audio.playing
+    s.f.menu_open = false
+    s.f.dt = 1.0 / 90.0
+    tick(mut s)
+    assert !s.g.audio.song
+    switch_at(mut s, RESET)
+    assert !s.g.audio.song
+    run(mut s, 10.0)
+    assert !s.g.audio.song
+    switch_at(mut s, GO)
+    assert s.g.audio.song
+    assert listen_for(mut s, s.g.audio.brass, 6.5) == 1
+    assert !s.g.audio.song
+}
+
+test "sound: the gates, dominoes, brass and falling arch have distinct, bounded voices" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.2)
+    switch_at(mut s, GO)
+    let taps: u32 = 0
+    let gates: u32 = 0
+    let brass: u32 = 0
+    let bricks: u32 = 0
+    let cubes: u32 = 0
+    let before = std.perf.heap_allocs()
+    for _ in 0..540u64 {
+        tick(mut s)
+        assert events(s, bxr.abi.EVENT_SOUND) <= 4
+        assert events(s, bxr.abi.EVENT_SONG) == 0
+        taps += s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.domino)
+        gates += s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.latch)
+        brass += s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.brass)
+        bricks += s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.brick)
+        cubes += s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.block)
+    }
+    assert std.perf.heap_allocs() == before
+    assert taps > 25 && taps < 80 && gates == 2 && brass == 1
+    assert bricks > 0 && cubes > 0 && s.g.audio.speaking == 0.0
+}
+
+test "sound: first lift, one-block reminder, chime and praise follow the player's actual tower" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.2)
+    swipe(mut s, TOP_CUBES, s.g.stand.point(RING))
+    assert s.g.audio.line == START && s.g.audio.speaking > 0.0
+    s.f.beat = 1.0
+    let before = std.perf.heap_allocs()
+    assert listen_for(mut s, s.g.audio.lines[TOP], 4.0) == 1
+    assert std.perf.heap_allocs() == before
+    assert s.g.audio.volume < 0.2 && s.g.audio.line == TOP
+    swipe(mut s, TOP_CUBES + 1, s.g.stand.point(RING))
+    assert listen_for(mut s, s.g.audio.stand, 0.9) == 1
+    assert listen_for(mut s, s.g.audio.lines[BEST], 1.0) == 1
+    assert s.g.audio.line == BEST && cm(s.g.record.best) == 10
+    swipe(mut s, TOP_CUBES + 2, s.g.stand.point(RING))
+    assert listen_for(mut s, s.g.audio.lines[TALLEST], 8.0) == 0
+    assert s.g.audio.volume > 0.4 && cm(s.g.record.best) == 15
+    swipe(mut s, TOP_CUBES + 3, s.g.stand.point(RING))
+    assert listen_for(mut s, s.g.audio.lines[TALLEST], 2.0) == 1
+    assert cm(s.g.record.best) == 20
+}
+
+priv fn returning_player() -> Sim {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    s.w.restore("best", "200")
+    run(mut s, 0.2)
+    swipe(mut s, TOP_CUBES, s.g.stand.point(RING))
+    swipe(mut s, TOP_CUBES + 1, s.g.stand.point(RING))
+    s
+}
+
+test "sound: matching a smaller tower and losing an unsteady one get different advice" {
+    let s = returning_player()
+    assert listen_for(mut s, s.g.audio.lines[HELD], 2.0) == 1
+    assert cm(s.g.record.best) == 20 && s.g.cheer == 0.0
+    let t = returning_player()
+    run(mut t, 0.1)
+    assert t.g.record.stood > 0.35 && t.g.record.stood < STAND
+    t.g.p.set_velocity(t.g.ids[TOP_CUBES + 1], v3(1.1, 0.2, 0.0), math.Vec3.ZERO)
+    assert listen_for(mut t, t.g.audio.lines[WIDE], 2.0) == 1
+    assert t.g.audio.line == WIDE && t.g.record.now < LEAST
+}
+
+test "sound: reset cancels pending praise and an assisted tower stays out of the scoring cues" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.2)
+    swipe(mut s, TOP_CUBES, s.g.stand.point(RING))
+    swipe(mut s, TOP_CUBES + 1, s.g.stand.point(RING))
+    run(mut s, 0.7)
+    assert s.g.audio.praise > 0.0
+    tidy(mut s.g, mut s.w)
+    assert listen_for(mut s, s.g.audio.lines[BEST], 1.5) == 0
+    let _ = tool(mut s.g, mut s.w, "build_tower", "{\"cm\":45}")
+    assert listen_for(mut s, s.g.audio.stand, 4.0) == 0
+    assert s.g.helped && s.g.audio.speaking == 0.0 && cm(s.g.record.best) == 10
+}
+
+test "sound: independent switches persist, all silent still captions, and the master wins" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.2)
+    switch_at(mut s, VOICE)
+    assert s.g.audio.mix == 5 && !s.g.audio.song
+    switch_at(mut s, EFFECTS)
+    assert s.g.audio.mix == 1
+    switch_at(mut s, MUSIC)
+    assert s.w.saved_number("mix", 7) == 0
+    let t = start(bxr.abi.MODE_FLAT, 0)
+    t.w.restore("mix", "0")
+    run(mut t, 0.2)
+    assert t.g.audio.mix == 0
+    swipe(mut t, TOP_CUBES, t.g.stand.point(RING))
+    assert t.g.audio.speaking > 0.0 && t.g.audio.line == START
+    assert listen_for(mut t, t.g.audio.lines[TOP], 4.0) == 0
+    assert t.g.audio.line == TOP && !t.g.audio.song
+    s.f.choices.volume = 0.0
+    switch_at(mut s, MUSIC)
+    switch_at(mut s, VOICE)
+    switch_at(mut s, EFFECTS)
+    switch_at(mut s, GO)
+    assert s.g.audio.mix == 7 && !s.g.audio.song
+    for _ in 0..510u64 {
+        tick(mut s)
+        assert events(s, bxr.abi.EVENT_SOUND) == 0 && events(s, bxr.abi.EVENT_SONG) == 0
+    }
+    assert s.g.gate_open[1]
+}
+
+test "sound: either controller can press a switch on its lettering without touching Go or moving the bench" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    run(mut s, 0.2)
+    for i in 0..3u64 {
+        let face = s.g.stand.compose(button_pose(MUSIC + i.to_u32()))
+        let rest = face.point(v3(0.075, 0.0, 0.14))
+        let down = face.point(v3(0.075, 0.0, 0.0))
+        glide_mallet(mut s, i % 2, rest, down, 0.3, false)
+        glide_mallet(mut s, i % 2, down, rest, 0.3, false)
+        assert !s.g.audio.on(MUSIC + i.to_u32())
+        assert s.g.stage == .Ready && !s.g.moving_stand
+    }
+    assert s.g.audio.mix == 0 && !s.g.audio.song
+}
