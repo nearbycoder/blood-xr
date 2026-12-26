@@ -30,6 +30,7 @@ const GOLD: [f32; 6] = [0.0, 5.5, 8.5, 12.0, 92.0, 30.0]
 pub const MEDALS: [str; 4] = ["", "Bronze", "Silver", "Gold"]
 /// Plates that may get away before a rush is over.
 const LIVES: u32 = 3
+const MASTER_POINTS: u32 = 340
 /// Seconds for which a rush waits while somebody loads.
 const PATIENCE: f32 = 5.0
 
@@ -38,7 +39,12 @@ pub struct Drill {
     pub phase: Phase = .Idle
     pub t: f32 = 0.0
     wait: f32 = 0.0
+    pub paused: bool = false
+    /// Last shot before the buzzer or the reload. It may still be in flight.
+    pub before: u32 = 0
     pub shots: u32 = 0
+    /// A shot with several holes earns its best ring.
+    pub rings: [u32; 10] = [0; 10]
     /// Of the reload drill: plates that count, and whether the gun was fed in between.
     pub stage: u32 = 0
     pub down: u32 = 0
@@ -72,7 +78,20 @@ pub fn Task.name(t: Task) -> str { NAMES[t.number()].clone() }
 /// Counted in points and not in seconds, so more is better.
 pub fn Task.counts(t: Task) -> bool { t == .Paper || t == .Rush }
 
-pub fn Drill.shot(mut d: Drill) { if d.phase == .Run { d.shots += 1 } }
+pub fn Drill.shot(mut d: Drill) {
+    if d.phase == .Run && (d.task != .Paper || d.shots < 10) { d.shots += 1 }
+}
+
+/// The countdown and the attempt both own their targets.
+pub fn Drill.active(d: Drill) -> bool { d.phase == .Wait || d.phase == .Run }
+
+/// The next two plates need a reload first.
+pub fn Drill.loading(d: Drill) -> bool { d.phase == .Run && d.task == .Reload && d.stage == 1 }
+
+/// A shot past the ten while the result settles is outside the attempt.
+fn Drill.after_ten(d: Drill, shot: u32) -> bool {
+    d.task == .Paper && !d.over() && shot > d.before && shot - d.before > 10
+}
 
 /// Nothing runs, and nothing comes by itself.
 pub fn Drill.over(d: Drill) -> bool { d.phase == .Idle || (d.phase == .Done && d.wait <= 0.0 && (!d.course || d.task == .Paper)) }
@@ -91,7 +110,8 @@ pub fn medal(t: Task, value: f32) -> u32 {
 /// Seconds with a tenth, or points.
 fn mark(t: Task, value: f32) -> str {
     if t.counts() { return "${value.to_u32()}" }
-    let n = (value * 10.0 + 0.5).to_u32()
+    // A silver just over the limit must not read as the gold time.
+    let n = std.f32.ceil(value * 10.0).to_u32()
     "${n / 10}.${n % 10} s"
 }
 
@@ -100,7 +120,7 @@ pub fn goal(t: Task, has: u32) -> str {
     let k = t.number()
     if has >= 3 { return "Gold" }
     let to = if has == 2 { GOLD[k] } else if has == 1 { SILVER[k] } else { BRONZE[k] }
-    "${MEDALS[has.to_u64() + 1]} ${if t.counts() { "from" } else { "under" }} ${if t.counts() || to != std.f32.floor(to) { mark(t, to) } else { "${to.to_u32()} s" }}"
+    "${MEDALS[has.to_u64() + 1]} ${if t.counts() { "from" } else { "in" }} ${if t.counts() || to != std.f32.floor(to) { mark(t, to) } else { "${to.to_u32()} s" }}"
 }
 
 /// How a drill stands, for its button.
@@ -116,16 +136,19 @@ pub fn Drill.about_course(d: Drill) -> str { if d.course_best == 0 { "Four drill
 pub fn Game.begin_course(mut g: Game, mut w: bxr.World) {
     g.begin(mut w, .Plates)
     g.drill.course = true
-    g.drill.points = 0
     g.drill.again = .Free
 }
 
 /// What the sign downrange offers.
 pub fn Game.go_again(mut g: Game, mut w: bxr.World) { if g.drill.again == .Free { g.begin_course(mut w) } else { let t = g.drill.again; g.begin(mut w, t) } }
 
-pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task) {
+pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task, following: bool = false) {
     g.drill.task = t
     g.drill.phase = if t == .Free { .Idle } else { .Wait }
+    g.targets.sign.offered = t == .Free
+    g.drill.paused = false
+    g.drill.points = 0
+    g.drill.worth = 0
     g.drill.t = 0.0
     g.drill.wait = g.rng.range(2.2, 3.8)
     g.drill.shots = 0
@@ -138,13 +161,14 @@ pub fn Game.begin(mut g: Game, mut w: bxr.World, t: Task) {
     g.drill.missed = 0
     g.drill.next = 0.0
     g.drill.patience = PATIENCE
+    if !following { g.noise.start(mut w, t, g.drill.begun) }
     if t != .Free { g.drill.begun = true; g.drill.again = t }
     if t == .Rush { g.targets.duck() } else { g.targets.raise() }
     if t == .Table { g.targets.lay_table(mut w, mut g.phys) }
-    if t == .Paper { g.targets.fresh_paper(); g.targets.goal = 15.0 }
+    if t == .Paper { g.drill.rings = [0; 10]; g.targets.fresh_paper(); g.targets.goal = 15.0 }
     // Blowing the table up would be too easy a way to clear it.
     g.targets.barrels[0].away = t == .Table
-    w.sound_near(g.noise.ear.tick, 0.6, 0.8)
+    g.noise.near(mut w, g.noise.ear.tick, 0.6, 0.8)
 }
 
 pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
@@ -152,8 +176,10 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         g.drill.wait -= dt
         if g.drill.wait > 0.0 { return }
         g.drill.phase = .Run
+        g.drill.before = g.flight.shots
+        g.drill.wait = 0.0
         g.drill.fed_at = g.fed()
-        w.sound_near(g.noise.ear.buzz, 0.8, 1.0)
+        g.noise.near(mut w, g.noise.ear.buzz, 0.8, 1.0)
         for i in 0..2u32 { w.haptic(i, 0.4, 60.0) }
         return
     }
@@ -161,7 +187,7 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         g.drill.wait -= dt
         if g.drill.course && g.drill.wait <= 0.0 {
             let next: Task = match g.drill.task { .Plates => .Reload, .Reload => .Table, .Table => .Paper, _ => .Free }
-            if next != .Free { let sum = g.drill.points; g.begin(mut w, next); g.drill.course = true; g.drill.again = .Free; g.drill.points = sum }
+            if next != .Free { let sum = g.drill.points; g.begin(mut w, next, true); g.drill.course = true; g.drill.again = .Free; g.drill.points = sum }
         }
         // The result has hung there long enough.
         if g.drill.wait < -25.0 { g.drill.phase = .Idle; g.drill.task = .Free; g.drill.course = false; g.targets.barrels[0].away = false }
@@ -175,14 +201,23 @@ pub fn Game.run_drill(mut g: Game, mut w: bxr.World, dt: f32) {
         .Plates => { g.drill.down = 6 - g.targets.plates_up(); done = g.drill.down == 6 }
         .Reload => {
             let up = g.targets.plates_up()
-            if g.drill.stage == 0 { g.drill.down = 6 - up; if up <= 4 { g.drill.stage = 1; g.drill.fed_at = g.fed() } }
-            else if g.drill.stage == 1 {
-                // Plates shot before the gun was fed stand up again.
-                if g.fed() != g.drill.fed_at { g.drill.stage = 2 } else if up < 4 { g.targets.raise(); g.drill.stage = 0; g.drill.down = 0 }
+            if g.drill.stage == 0 {
+                g.drill.down = 6 - up
+                if up <= 4 {
+                    g.drill.stage = 1
+                    g.drill.fed_at = g.fed()
+                    g.noise.marshal.soon(g.noise.marshal.reload, 0.26)
+                }
+            } else if g.drill.stage == 1 {
+                if g.fed() != g.drill.fed_at { g.drill.stage = 2; g.drill.before = g.flight.shots }
             } else { g.drill.down = 6 - up; done = up <= 2 }
         }
         .Table => { g.drill.down = 9 - g.targets.standing(); done = g.targets.standing() == 0 }
-        .Paper => { g.drill.down = g.drill.shots; if g.drill.shots >= 10 { g.drill.stage += 1; done = g.drill.stage > 50 } }
+        .Paper => {
+            g.drill.down = g.drill.shots
+            // Let the last shot reach the sheet even on a slow display.
+            if g.drill.shots == 10 { g.drill.wait += dt; done = g.drill.wait >= 0.4 }
+        }
         .Rush => { done = g.rush(mut w, dt) }
         .Free => {}
     }
@@ -210,10 +245,11 @@ priv fn Game.rush(mut g: Game, mut w: bxr.World, dt: f32) -> bool {
         g.targets.plates[i].rising = false
         g.targets.plates[i].speed = 5.0
         g.drill.missed += 1
-        w.sound_near(g.noise.ear.buzz, 0.45, 0.7)
+        g.noise.near(mut w, g.noise.ear.buzz, 0.45, 0.7)
+        if g.drill.missed == LIVES - 1 { g.noise.marshal.soon(g.noise.marshal.life, 0.22) }
         for h in 0..2u32 { w.haptic(h, 0.5, 90.0) }
+        if g.drill.missed == LIVES { g.targets.duck(); return true }
     }
-    if g.drill.missed >= LIVES { g.targets.duck(); return true }
     g.drill.next -= dt
     if g.drill.next > 0.0 && up > 0 { return false }
     let (stay, pause) = hurry(g.drill.down)
@@ -261,12 +297,12 @@ priv fn Game.finish_drill(mut g: Game, mut w: bxr.World) {
     let k = task.number()
     g.drill.phase = .Done
     g.drill.wait = 3.2
-    let now = match task { .Paper => g.targets.score.to_f32(), .Rush => g.drill.down.to_f32(), _ => g.drill.t }
+    let now = match task { .Paper => g.drill.worth.to_f32(), .Rush => g.drill.down.to_f32(), _ => g.drill.t }
     let was = g.drill.best[k]
     g.drill.record = now > 0.0 && (was == 0.0 || (if task.counts() { now > was } else { now < was }))
     if g.drill.record { g.drill.best[k] = now; w.save(KEYS[k], "$now") }
     g.drill.medal = medal(task, now)
-    g.drill.worth = match task { .Plates => worth_of(now, 5.0, 40.0), .Reload => worth_of(now, 6.0, 45.0), .Table => worth_of(now, 10.0, 70.0), _ => std.num.min(g.targets.score, 100) }
+    g.drill.worth = match task { .Plates => worth_of(now, 5.0, 40.0), .Reload => worth_of(now, 6.0, 45.0), .Table => worth_of(now, 10.0, 70.0), _ => std.num.min(now.to_u32(), 100) }
     if task == .Rush { g.targets.raise() }
     let cheer = g.drill.medal
     if g.drill.record && was > 0.0 { cheer += 1 }
@@ -283,15 +319,20 @@ priv fn Game.finish_drill(mut g: Game, mut w: bxr.World) {
     }
     g.panel.tell_drills(mut w, g.drill)
     g.cheer(mut w, cheer)
+    // In a course the four medals belong on the board. Speak only the overall result.
+    if !g.drill.course { g.noise.marshal.soon(g.noise.marshal.results[g.drill.medal.to_u64()], 0.62) }
+    else if task == .Paper {
+        g.noise.marshal.soon(if g.drill.points >= MASTER_POINTS { g.noise.marshal.master } else { g.noise.marshal.course }, 0.62)
+    }
 }
 
 /// Bells for whatever it was, and fireworks over the bank for a good one. `much` is from 0 up to about 10.
 pub fn Game.cheer(mut g: Game, mut w: bxr.World, much: u32) {
     let n = std.num.min(much, 9)
-    w.sound_near(g.noise.ear.bell, 0.8, 1.0)
+    g.noise.near(mut w, g.noise.ear.bell, 0.56, 1.0)
     // A chord that climbs with how good it was.
     let notes: [f32; 5] = [1.0f32, 1.26, 1.5, 2.0, 2.52]
-    for i in 1..std.num.min(n + 1, 5).to_u64() { g.noise.soon(g.noise.ear.bell, 0.7, notes[i], 0.13 * i.to_f32()) }
+    for i in 1..std.num.min(n + 1, 5).to_u64() { g.noise.soon(g.noise.ear.bell, 0.48, notes[i], 0.13 * i.to_f32()) }
     if n < 2 { return }
     let hues: [u32; 6] = [0xffb43a, 0xff4a3a, 0x58b8ff, 0x6ce07a, 0xffe9b0, 0xd97bff]
     for i in 0..(n + n / 3).to_u64() { g.show.rocket(0.55 + 0.34 * i.to_f32() + g.rng.unit() * 0.18, hues[(i + n.to_u64()) % 6], 0.85 + 0.35 * g.rng.unit()) }
@@ -299,25 +340,30 @@ pub fn Game.cheer(mut g: Game, mut w: bxr.World, much: u32) {
 
 pub fn Drill.read(mut d: Drill, w: bxr.World) {
     for k in 1..TASKS { if w.saved(KEYS[k]) is .Some(s) { d.best[k] = (std.num.parse_f64(s) ?? 0.0).to_f32() } }
+    // Earlier sheets could count every pellet. Honour the gold without showing more than 100.
+    d.best[4] = std.f32.min(d.best[4], 100.0)
     d.course_best = w.saved_number("course", 0)
 }
 
 /// Points of a whole course, in words.
 pub fn grade(points: u32) -> str {
-    if points >= 340 { "Master" } else if points >= 270 { "Expert" } else if points >= 190 { "Marksman" } else if points >= 100 { "Good shot" } else { "Keep at it" }
+    if points >= MASTER_POINTS { "Master" } else if points >= 270 { "Expert" } else if points >= 190 { "Marksman" } else if points >= 100 { "Good shot" } else { "Keep at it" }
 }
 
 // ── The board above the lanes ──────────────────────────────────────────────────────────────────
 
 /// What the board says while nothing is being timed.
 @derive(Copy, Eq)
-pub enum Talk { Closed, Take, Try, Sign, Paper, Streak }
+pub enum Talk { Closed, Take, Grip, Grasp, Release, Trigger, Try, Sign, Paper, Streak }
 
 /// Everything that the board reads, so that it writes only when one of them has changed.
 @derive(Copy, Eq)
-priv struct Reads { talk: Talk, phase: Phase, task: Task, a: u32, b: u32, c: u32 }
+priv struct Reads { talk: Talk, phase: Phase, task: Task, a: u32, b: u32, c: u32, paused: bool = false, course: bool = false }
 
 pub struct Board {
+    frame: Vec<bxr.Entity>
+    at: bxr.input.Pose
+    moved: bool = false
     title: bxr.ui.Text
     big: bxr.ui.Text
     note: bxr.ui.Text
@@ -333,8 +379,10 @@ priv fn chalk(size: f32) -> bxr.ui.TextStyle { bxr.ui.TextStyle { size, color: 0
 pub fn Board.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Board {
     let lean = math.Quat.from_rotation_y(0.30).mul(math.Quat.from_rotation_x(0.16))
     let at = bxr.input.Pose { pos: BOARD, rot: lean }
+    let frame: Vec<bxr.Entity> = []
     for (size, back, hex) in [(v3(1.16, 0.50, 0.024), 0.0f32, 0x7a5230u32), (v3(1.10, 0.44, 0.026), 0.002f32, 0x1b2422u32)] {
         let e = w.spawn(l.box, l.dull, at.point(v3(0.0, 0.0, back)))
+        frame.push(e)
         w.set_rot(e, lean)
         w.set_scale(e, size)
         w.set_param(e, 0.004)
@@ -342,15 +390,31 @@ pub fn Board.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Board {
     }
     for x in [-0.45f32, 0.45] {
         let e = w.spawn(l.stick, l.metal, at.point(v3(x, 0.50, 0.0)))
+        frame.push(e)
         w.set_scale(e, v3(0.008, 0.56, 0.008))
         w.set_param(e, 0.002)
         w.set_color(e, tint(0x55585e))
     }
     Board {
-        title: bxr.ui.Text.new(mut w, kit, "Dry Fire", line(at, 0.155), chalk(0.040))
-        big: bxr.ui.Text.new(mut w, kit, "Free range", line(at, 0.03), chalk(0.078))
-        note: bxr.ui.Text.new(mut w, kit, "", line(at, -0.135), chalk(0.032))
+        frame, at
+        title: bxr.ui.Text.new(mut w, kit, "Dry Fire", line(at, 0.155), chalk(0.046), 36)
+        big: bxr.ui.Text.new(mut w, kit, "Free range", line(at, 0.02), chalk(0.086), 28)
+        note: bxr.ui.Text.new(mut w, kit, "", line(at, -0.135), chalk(0.042), 48)
     }
+}
+
+/// Hang the score over the range when there isn't room beside it.
+fn Board.fit(mut b: Board, mut w: bxr.World, compact: bool) {
+    let pos = if compact { v3(0.34, BOARD.y, BOARD.z) } else { BOARD }
+    if b.at.pos == pos { return }
+    let rot = math.Quat.from_rotation_y(if compact { 0.0 } else { 0.30 }).mul(math.Quat.from_rotation_x(0.16))
+    b.at = bxr.input.Pose { pos, rot }
+    for i in 0..2u64 {
+        w.set_pos(b.frame[i], b.at.point(v3(0.0, 0.0, 0.002 * i.to_f32())))
+        w.set_rot(b.frame[i], rot)
+        w.set_pos(b.frame[i + 2], b.at.point(v3(if i == 0 { -0.45 } else { 0.45 }, 0.50, 0.0)))
+    }
+    b.moved = true
 }
 
 /// Writes only when something reads differently.
@@ -362,10 +426,17 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
             .Streak => Reads { talk, phase: .Idle, task: .Free, a: streak, b: longest, c: 0 }
             _ => Reads { talk, phase: .Idle, task: .Free, a: 0, b: 0, c: 0 }
         }
-    } else { Reads { talk: .Closed, phase: d.phase, task: d.task, a: if d.task.counts() { t.score } else { tenths }, b: d.down * 16 + d.missed * 4 + d.stage % 4, c: if d.phase == .Run { d.shots } else { d.points } } }
-    if now == b.last { return }
-    let new_task = now.task != b.last.task || now.phase != b.last.phase
+    } else { Reads { talk: .Closed, phase: d.phase, task: d.task, a: if d.task.counts() { d.worth } else { tenths }, b: d.down * 16 + d.missed * 4 + d.stage, c: if d.phase == .Run { d.shots } else { d.points }, paused: d.paused, course: d.course } }
+    if now == b.last && !b.moved { return }
+    let new_task = b.moved || now.task != b.last.task || now.phase != b.last.phase || now.course != b.last.course
+    b.moved = false
     b.last = now
+    let course_end = d.course && d.task == .Paper
+    let award = d.phase == .Done && !course_end
+    let gold = if course_end { d.phase == .Done && d.points >= MASTER_POINTS } else { award && d.medal == 3 }
+    let urgent = d.phase == .Run && !d.paused && (d.loading() || (d.task == .Rush && d.missed == LIVES - 1))
+    b.big.set_color(mut w, if gold { 0xffd461 } else if award && d.medal == 1 { 0xffb27d } else { 0xfff5df })
+    b.note.set_color(mut w, if urgent { 0xffaf49 } else { 0xe9e6da })
     let k = d.task.number()
     // An empty title leaves the one that hangs there.
     let title: str = ""
@@ -375,7 +446,16 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
         title = "Dry Fire"
         match talk {
             .Closed => { big = "Opening up"; note = "The guns are on their way to the bench" }
-            .Take => { big = "Pick up a gun"; note = "Any of them. They are loaded" }
+            .Take | .Grip | .Grasp => {
+                big = "Pick up a gun"
+                note = match talk {
+                    .Grip => "Hold the grip button on either controller"
+                    .Grasp => "Close either hand around the grip"
+                    _ => "Choose one on the bench"
+                }
+            }
+            .Release => { big = "Release trigger"; note = "Keep holding the grip button" }
+            .Trigger => { big = "Press the trigger"; note = "Hit the orange sign for the course" }
             .Try => { big = "Shoot anything"; note = "Bottles, steel, red barrels" }
             .Sign => { title = "Free range"; big = "Now the sign"; note = "Shoot the orange one for the course" }
             .Paper => { title = "${t.holes.len()} on paper at ${t.goal.to_u32()} m"; big = "${t.last}"; note = "${t.score} points" }
@@ -389,18 +469,19 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
         return
     }
     if new_task { title = if d.course { "Course: ${NAMES[k]}" } else { NAMES[k].clone() } }
+    if d.paused { b.say(mut w, title, "Paused", "Waiting for hand tracking"); return }
     match d.phase {
         .Wait => {
-            big = "Wait for it"
-            note = match d.task { .Plates => "Six white plates on the left", .Reload => "Two plates, load again, two more", .Table => "Bottles and melons, any order", .Rush => "Plates pop up. Don't let three go", _ => "Ten shots at the paper. No hurry" }
+            big = "Wait for the buzzer"
+            note = match d.task { .Plates => "Six white plates on the left", .Reload => "Two plates, load again, two more", .Table => "Bottles and melons, any order", .Rush => "Plates pop up. Don't let three go", _ => "Ten shots. Best ring per shot" }
         }
         .Run => {
             match d.task {
-                .Paper => { big = "${t.score}"; note = "Shot ${d.shots} of 10" }
-                .Rush => { big = "${d.down}"; note = if d.missed == 0 { "Faster and faster" } else { "${d.missed} of $LIVES got away" } }
+                .Paper => { big = "${d.worth} of 100"; note = "Shot ${d.shots} of 10" }
+                .Rush => { big = "${d.down}"; note = if d.missed == LIVES - 1 { "Last life" } else { "${LIVES - d.missed} lives left" } }
                 _ => {
                     big = "${tenths / 10}.${tenths % 10}"
-                    note = if d.task == .Reload && d.stage == 1 { "Now load" } else { "${d.down} of ${match d.task { .Plates => 6u32, .Reload => 4, _ => 9 }}" }
+                    note = if d.loading() { "2 of 4   Reload now" } else { "${d.down} of ${match d.task { .Plates => 6u32, .Reload => 4, _ => 9 }}" }
                 }
             }
         }
@@ -408,11 +489,12 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
             if d.course && d.task == .Paper {
                 title = if d.record { "Your best course yet" } else { "Best ${d.course_best}" }
                 big = grade(d.points)
-                note = "${d.points} of 400"
+                note = if d.points >= MASTER_POINTS { "${d.points} of 400" } else { "Course complete. ${d.points} of 400" }
             } else {
-                let value = match d.task { .Paper => t.score.to_f32(), .Rush => d.down.to_f32(), _ => d.t }
+                let value = match d.task { .Paper => d.worth.to_f32(), .Rush => d.down.to_f32(), _ => d.t }
                 big = mark(d.task, value)
                 if d.medal > 0 { big = "$big  ${MEDALS[d.medal.to_u64()]}" }
+                else if !d.course { big = "$big  Complete" }
                 if d.record && !d.course { title = "${NAMES[k]}: your best yet" }
                 note = if d.course { "${d.worth} points. Next in a moment" } else if d.medal < 3 { goal(d.task, d.medal) } else if d.record { "The sign lets you try to beat it" } else { "Best ${mark(d.task, d.best[k])}" }
             }
@@ -424,7 +506,13 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
 
 @inline(never)
 priv fn Board.say(mut b: Board, mut w: bxr.World, title: str, big: str, note: str) {
-    if title.len() > 0 { b.title.set(mut w, title) }
-    b.big.set(mut w, big)
-    b.note.set(mut w, note)
+    if title.len() > 0 { write_row(mut w, mut b.title, line(b.at, 0.155), title) }
+    write_row(mut w, mut b.big, line(b.at, 0.02), big)
+    write_row(mut w, mut b.note, line(b.at, -0.135), note)
+}
+
+@inline(never)
+priv fn write_row(mut w: bxr.World, mut row: bxr.ui.Text, pose: bxr.input.Pose, s: str) {
+    row.set(mut w, s)
+    row.place_at(mut w, pose, 1.04 / std.f32.max(row.block.width, 1.04))
 }

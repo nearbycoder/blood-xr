@@ -41,6 +41,10 @@ pub const BELL: math.Vec3 = math.Vec3 { x: -0.62, y: 0.985, z: -1.02 }
 /// Seconds that things take to come home.
 pub const HOMING: f32 = 0.7
 
+/// A hit waiting for an earlier shot to reach its target.
+@derive(Copy)
+struct Credit { shot: u32, met: Met, at: math.Vec3 }
+
 pub struct Game {
     pub look: Look
     pub range: Range
@@ -81,12 +85,13 @@ pub struct Game {
     pub caught: u32 = 0
     pub twirls: u32 = 0
     pub turned: f32 = 0.0
-    /// Shots in a row that hit something, the longest there ever was, and the last shot that did.
+    /// Shots in a row that hit something, the longest there ever was, and the last shot decided.
     pub streak: u32 = 0
     /// Seconds until a new longest is written down: not in the thick of it.
     note_in: f32 = 0.0
     pub longest: u32 = 0
     hit_shot: u32 = 0
+    pending: Vec<Credit> = []
     /// What the board is about while nothing is timed.
     talk: Talk = .Closed
     held_one: bool = false
@@ -140,6 +145,8 @@ priv fn lying(x: f32, z: f32, turn: f32, high: f32) -> bxr.input.Pose {
 }
 
 pub fn setup(mut w: bxr.World) -> Game {
+    w.saves_late()
+    let noise = Noise.new(mut w)
     let look = Look.new(mut w)
     w.env = evening()
     let range = Range.new(mut w, look)
@@ -191,10 +198,9 @@ pub fn setup(mut w: bxr.World) -> Game {
 
     let targets = Targets.new(mut w, mut phys, look, kit)
     let show = Show.new(mut w, look)
-    let noise = Noise.new(mut w)
     let board = Board.new(mut w, look, ink)
     let panel = Panel.new(mut w, kit, guns)
-    let page = Page.new(mut w, kit)
+    let page = Page.new(mut w, kit, look)
     let pops = Pops.new(mut w, look, kit)
     let loco = bxr.interact.Locomotion.new(mut w, bxr.interact.Look.new(mut w))
     // The hall and the yard outside the roller door. The bench and the wall behind it stop everybody.
@@ -244,6 +250,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         look, range, phys, rounds, guns, things, targets, flight: Flight.new(), show, noise, gloves, sunshade: Sunshade.new(mut w, look), hands: [Hand {}, Hand {}], board, panel, page, pops, card
         tracker: bxr.input.Tracker.new(), loco, rng: bxr.anim.Rng.new(90125), words, bell, names, thanks, rod: bxr.input.Pose.IDENTITY, said: (99, 99), asks: (99, 99)
     }
+    g.pending.reserve(MOST_BULLETS)
     g.settle_down()
     g
 }
@@ -386,7 +393,7 @@ pub fn Game.tidy(mut g: Game, all: bool) {
         g.things.all[t].fly = HOMING
     }
     for i in 0..g.things.loose.len() { if g.things.loose[i].there { g.things.pick_up(mut g.phys, i) } }
-    if g.drill.task != .Rush { g.targets.raise() }
+    if !g.drill.active() { g.targets.raise() }
 }
 
 priv fn Game.refill_spares(mut g: Game, k: u64) {
@@ -412,7 +419,6 @@ priv fn Game.obey_page(mut g: Game, mut w: bxr.World, order: str) {
         if order != "hold ${g.guns[k].arm.id}" || !g.flat { continue }
         g.guns[k].fill()
         g.take_grip(mut w, 1, k.to_u32())
-        g.hands[1].closed = true
         g.page.shown = true
     }
 }
@@ -420,19 +426,31 @@ priv fn Game.obey_page(mut g: Game, mut w: bxr.World, order: str) {
 // ── A frame ────────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // The last frame before leaving has no time in it.
+    if w.must_save() && g.note_in > 0.0 {
+        w.save("streak", "${g.longest}")
+        g.note_in = 0.0
+    }
     let dt = std.f32.min(f.dt, 0.05)
     if g.mode != f.mode { g.arrive(mut w, f) }
     g.tracker.update(f)
     g.head = f.head
     g.show.plenty = f.choices.plenty()
-    if dt <= 0.0 { return }
+    if dt <= 0.0 {
+        g.noise.queue.clear()
+        g.noise.marshal.next = Call {}
+        return
+    }
+    // Entering XR takes a gesture. A mouse merely crossing the page doesn't.
+    if !g.flat || g.tracker.hands[1].select.held || f.desktop.buttons != 0 || f.desktop.keys != 0 { g.noise.awake = true }
+    g.noise.audible = f.choices.volume > 0.0
     g.time += dt
     // The page leaves an order here when it wants a picture of somebody shooting.
     if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); g.obey_page(mut w, order.clone()) } }
     g.noise.step(mut w, f.head.pos, dt)
 
     let free = [g.hands[0].has == .Nothing, g.hands[1].has == .Nothing]
-    let wish = g.panel.step(mut w, f, g.tracker, if g.flat { [false, true] } else { free })
+    let wish = g.panel.step(mut w, f, g.tracker, if g.flat { [false, true] } else { free }, g.noise.gain(EFFECTS))
     if wish != .None { g.grant(mut w, wish) }
     if g.flat { g.read_page(mut w, f, g.panel.busy[1]) } else { g.read_hands(mut w, f, dt) }
     for i in 0..2u64 {
@@ -443,11 +461,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     if !g.flat { for i in 0..2u64 { g.decide(mut w, i, dt) } }
     for k in 0..g.guns.len() { g.pose_gun(mut w, k, dt) }
-    for i in 0..2u64 { g.work_hands(mut w, i, dt) }
+    for i in 0..2u64 { if g.hands[i].now.gap == 0.0 { g.work_hands(mut w, i, dt) } }
     for i in 0..2u64 {
+        if g.hands[i].now.gap > 0.0 { continue }
         if g.hands[i].has == .Thing { g.carry(mut w, i, dt) }
         if g.hands[i].has == .Rod { g.rod = g.ram(mut w, i) }
-        if g.hands[i].has == .Rounds { let had = g.hands[i].rounds; g.feed_round(mut w, i); if g.hands[i].rounds < had { g.pushed += 1 } }
+        if g.hands[i].has == .Rounds { g.feed_round(mut w, i) }
     }
     for k in 0..g.guns.len() {
         // One that hangs or lies still has nothing going on inside.
@@ -457,8 +476,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     g.phys.step(dt)
     g.after_physics(mut w, dt)
-    g.downrange(mut w, dt)
-    g.run_drill(mut w, dt)
+    g.drill.paused = g.drill.active() && !g.flat && g.hands[0].now.gap > 0.0 && g.hands[1].now.gap > 0.0
+    if !g.drill.paused {
+        g.downrange(mut w, dt)
+        g.run_drill(mut w, dt)
+    }
+    g.noise.accompany(mut w, g.drill, f.beat, dt)
     g.draw(mut w, f, dt)
 }
 
@@ -471,11 +494,34 @@ priv fn Game.arrive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.best_trick = w.saved_number("trick", 0)
         g.panel.set_helpers(g.hints, g.easy)
         g.panel.tell_drills(mut w, g.drill)
+        for i in 0..3u64 {
+            let level = w.saved_number(VOLUMES[i], 10, 10)
+            g.noise.level[i] = level
+            g.panel.set_level(i, level)
+        }
+    } else {
+        g.noise.queue.clear()
+        // A throw on the page can't be caught by a hand in the headset, or vice versa.
+        if g.page.tossed != NOBODY { g.send_home(g.page.tossed.to_u64()); g.page.tossed = NOBODY }
+        g.page.up = 0.0
+        g.page.work = 0.0
+        g.page.keys = f.desktop.keys
+        g.page.let_go = false
+        g.panel.wait_for_release = [true; 2]
+        for i in 0..2u64 {
+            g.hands[i].swing = math.Vec3.ZERO
+            g.hands[i].twist = math.Vec3.ZERO
+            if g.hands[i].has == .Gun || g.hands[i].has == .Hold { g.send_home(g.hands[i].gun.to_u64()) }
+            else if g.hands[i].has != .Nothing { g.let_go(mut w, i) }
+            // Treat the first new pose like a return from tracking loss.
+            g.hands[i] = Hand { now: HandIn { gap: bxr.input.GRACE } }
+            g.accel[i] = math.Vec3.ZERO
+            g.was[i] = math.Vec3.ZERO
+            g.buttons[i] = 0
+        }
     }
-    for i in 0..2u64 { if g.hands[i].has != .Nothing { g.let_go(mut w, i) } }
     g.mode = f.mode
     g.flat = f.mode == bxr.abi.MODE_FLAT
-    if g.flat { w.rig = bxr.input.Rig {} }
     // A page sees less at once, so it stands back until the bench is in the picture.
     w.rig.stand(f.head, v3(0.0, 0.0, if g.flat { 0.85 } else { 0.12 }), 0.0)
 }
@@ -489,16 +535,23 @@ priv fn Game.grant(mut g: Game, mut w: bxr.World, wish: Wish) {
         .Bring(gun) => { g.bring_gun(gun); g.noise.play(mut w, g.noise.ear.clatter, v3(0.24, BENCH_TOP, -0.7), 0.4) }
         .Hints(on) => { g.hints = on; w.save("hints", if on { "1" } else { "0" }) }
         .Easy(on) => { g.easy = on; w.save("easy", if on { "1" } else { "0" }) }
+        .Volume { channel, level } => {
+            if level != g.noise.level[channel] {
+                g.noise.level[channel] = level
+                w.save(VOLUMES[channel], "${level}")
+            }
+            g.panel.set_level(channel, level)
+        }
         .Click { up, right } => {
             let k = g.last_gun()
             g.guns[k].up_clicks += up
             g.guns[k].side_clicks += right
-            w.sound_near(g.noise.ear.tick, 0.5, 1.2)
+            g.noise.near(mut w, g.noise.ear.tick, 0.5, 1.2)
             g.panel.tell_sights(mut w, g.guns[k].up_clicks, g.guns[k].side_clicks)
         }
         .Zero => { let k = g.last_gun(); g.guns[k].up_clicks = 0.0; g.guns[k].side_clicks = 0.0; g.panel.tell_sights(mut w, 0.0, 0.0) }
-        .Clean => { g.targets.fresh_paper(); g.targets.goal = g.targets.goal; g.noise.play(mut w, g.noise.ear.paper, g.targets.paper().pos, 0.8, 0.7) }
-        .Tidy => { g.tidy(true); g.targets.lay_table(mut w, mut g.phys); g.show.clean(mut w); g.noise.play(mut w, g.noise.ear.bell, BELL, 0.8) }
+        .Clean => { g.targets.fresh_paper(); g.noise.play(mut w, g.noise.ear.paper, g.targets.paper().pos, 0.8, 0.7) }
+        .Tidy => { g.tidy(true); if !g.drill.active() || g.drill.task != .Table { g.targets.lay_table(mut w, mut g.phys) }; g.show.clean(mut w); g.noise.play(mut w, g.noise.ear.bell, BELL, 0.8) }
     }
 }
 
@@ -517,6 +570,20 @@ priv fn Game.read_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f
         let s = g.tracker.hands[i]
         let raw = f.hands[i]
         let was = g.hands[i].now
+        if !s.tracked || raw.tracked == 0 {
+            // Keep the last grip during the tracker's grace period. Neither a throw nor
+            // a fresh press can be inferred from the first pose after a gap.
+            let gap = was.gap + dt
+            let palm = Palm { pos: was.palm.pos, rot: was.palm.rot }
+            g.hands[i].now = HandIn { live: was.live && s.live && gap <= bxr.input.GRACE, gap, palm, tip: was.tip, bare: was.bare, grip: was.grip, pinch: was.pinch }
+            g.hands[i].swing = math.Vec3.ZERO
+            g.hands[i].twist = math.Vec3.ZERO
+            g.hands[i].since = 9.0
+            g.accel[i] = math.Vec3.ZERO
+            g.was[i] = math.Vec3.ZERO
+            if g.hands[i].has == .Gun { g.hands[i].mark = 9.0 }
+            continue
+        }
         let h = HandIn { live: s.live, bare: s.source == .Hand }
         let m: f32 = if i == 0 { -1.0 } else { 1.0 }
         let holds = g.hands[i].has == .Gun
@@ -538,16 +605,16 @@ priv fn Game.read_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f
             h.grip = raw.squeeze > (if was.grip { 0.30 } else { 0.55 })
             h.pinch = !holds && raw.trigger > (if was.pinch { 0.30 } else { 0.60 })
             h.finger = raw.trigger > 0.02 || (raw.touches & bxr.abi.BTN_TRIGGER) != 0
-            let fresh = raw.buttons & ~g.buttons[i]
+            let fresh = if was.gap > 0.0 { 0u32 } else { raw.buttons & ~g.buttons[i] }
             h.a = (fresh & bxr.abi.BTN_PRIMARY) != 0
             h.b = (fresh & bxr.abi.BTN_SECONDARY) != 0
             h.stick = (fresh & bxr.abi.BTN_STICK) != 0
             h.tip = h.palm.pos.add(h.palm.rot.mul_vec3(v3(PINCH_AT.x * m, PINCH_AT.y, PINCH_AT.z)))
         }
         g.buttons[i] = raw.buttons
-        // A hand on the panel presses its buttons and takes nothing.
-        if g.panel.busy[i] && !holds { h.pinch = false; if g.panel.holder.caught(i) { h.grip = false } }
-        if !h.live { h.palm = was.palm; h.tip = was.tip }
+        // Remember a press even over the panel. Moving off it with the button down isn't another press.
+        h.began = was.gap == 0.0 && !was.grip && (h.grip || (h.pinch && !was.pinch))
+        if was.gap > 0.0 { h.palm.velocity = math.Vec3.ZERO; h.palm.spin = math.Vec3.ZERO }
         let acc = h.palm.velocity.sub(g.was[i]).scale(1.0 / dt)
         if acc.length() > 90.0 { acc = acc.scale(90.0 / acc.length()) }
         g.accel[i] = g.accel[i].lerp(acc, bxr.anim.damp_factor(30.0, dt))
@@ -641,24 +708,51 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
         g.rng = rng
         // All the pellets on paper make one number.
         let points: u32 = 0
-        let on_paper: Option<math.Vec3> = .None
-        let timed = g.drill.phase == .Run
+        let on_paper = false
+        let warned: u32 = 0
         for i in 0..g.flight.hits.len() {
             let h = g.flight.hits[i]
+            let timed = g.drill.phase == .Run
+            if h.met != .Block {
+                if g.drill.phase == .Wait || timed && h.shot <= g.drill.before {
+                    if warned != h.shot && g.drill.phase == .Wait {
+                        g.pops.say(mut w, "Wait for buzzer", h.at.add(v3(0.0, 0.42, 0.0)), 0xffb43a)
+                        warned = h.shot
+                    }
+                    continue
+                }
+                // All contacts for a frame are found before any are applied.
+                if h.met == .Plate {
+                    if !g.targets.plates[h.index].up() || timed && g.drill.task == .Rush && g.targets.plates[h.index].left == 0.0 { continue }
+                    if timed && g.drill.task == .Reload && g.targets.plates_up() <= (if g.drill.stage == 2 { 2u32 } else { 4 }) {
+                        if g.drill.stage == 2 { continue }
+                        if warned != h.shot { g.pops.say(mut w, "Reload first", h.at.add(v3(0.0, 0.48, 0.0)), 0xffb43a); warned = h.shot }
+                        continue
+                    }
+                }
+                if h.met == .Barrel && !g.targets.barrels[h.index].there() { continue }
+                if h.met == .Prop && g.targets.props[h.index].gone { continue }
+                g.credit(h)
+                if h.met == .Paper && g.drill.after_ten(h.shot) { continue }
+            }
             g.show.impact(mut w, h, g.targets.gongs)
-            g.count(mut w, h)
             let small: f32 = if h.mass < 0.0025 { 0.45 } else { 1.0 }
             let quiet = i > 5
             match h.met {
-                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) }; on_paper = .Some(h.at) }
+                .Paper => { if !on_paper { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.65 * small, 1.0, 6.0) }; on_paper = true }
                 .Gong => {
-                    if !quiet { g.noise.play(mut w, g.noise.ear.gong, h.at, 0.95 * small, 0.20 / std.f32.max(g.targets.gongs[h.index].radius, 0.1) * 0.95) }
-                    if g.targets.gongs[h.index].flash < 0.8 { g.pops.say(mut w, "${(-g.targets.gongs[h.index].at.z).to_u32()} m", g.targets.gongs[h.index].at.add(v3(0.0, 0.16, 0.0)), 0xffd45a) }
+                    let at = g.targets.gongs[h.index].at
+                    if g.targets.gongs[h.index].flash < 0.8 {
+                        if -at.z > 30.0 { g.noise.play(mut w, g.noise.foley.echo, h.at, 0.9 * small, 1.0, 21.0) }
+                        else { g.noise.play(mut w, g.noise.foley.ring, h.at, 0.85 * small, if -at.z > 20.0 { 0.9 } else { 1.08 }, 5.0 - 0.3 * at.z) }
+                        g.pops.say(mut w, "${(-at.z).to_u32()} m", at.add(v3(0.0, 0.16, 0.0)), 0xffd45a)
+                    }
                 }
                 .Plate => {
-                    if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) }
-                    let at = g.targets.plates[h.index].at.add(v3(0.0, 0.48, 0.0))
-                    let counts = g.targets.plates[h.index].speed <= 0.0
+                    if !quiet { g.noise.play(mut w, g.noise.foley.ting, h.at, 0.82 * small, 1.0, 8.0) }
+                    // Keep the split clear of both the next plate and the sign as it rises.
+                    let at = g.targets.plates[h.index].at.add(v3(0.0, 1.87, 0.0))
+                    let counts = h.mass * h.speed > 0.35
                     if timed && counts && g.drill.task == .Rush {
                         g.drill.down += 1
                         // It climbs with every plate, and rings at each ten.
@@ -671,8 +765,8 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                 }
                 .Prop => {}
                 .Sign => {
-                    g.noise.play(mut w, g.noise.ear.gong, h.at, 1.0, 0.8)
                     if g.targets.sign.offered { g.go_again(mut w) }
+                    g.noise.play(mut w, g.noise.ear.gong, h.at, 0.85, 0.8, 4.0)
                 }
                 .Barrel => { g.blow(mut w, h.index) }
                 .Block => {
@@ -683,12 +777,22 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                     if h.glanced && h.left > 0.3 && !quiet { g.noise.play(mut w, g.noise.ear.whine, h.at, 0.7) }
                 }
             }
-            points += g.targets.take(mut g.phys, h)
+            if h.met == .Paper && timed && g.drill.task == .Paper {
+                let n = (h.shot - g.drill.before - 1).to_u64()
+                let previous = g.drill.rings[n]
+                points = g.targets.take(mut g.phys, h, previous)
+                g.drill.rings[n] = points
+                g.drill.worth += points - previous
+            } else { points += g.targets.take(mut g.phys, h) }
             if h.met == .Prop && !g.targets.props[h.index].gone {
-                if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.can, h.at, 0.8) }
+                if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.can, h.at, 0.8, 1.0, 3.5) }
             }
         }
-        if on_paper is .Some(at) { g.pops.say(mut w, "$points", at.add(v3(PAPER.x + 0.16, 0.0, 0.05)), if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 }) }
+        g.tally(mut w)
+        if on_paper {
+            let at = g.targets.paper().pos.add(v3(PAPER.x + 0.055 * g.targets.far, 0.048 * g.targets.far, 0.05))
+            g.pops.say(mut w, "$points", at, if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 })
+        }
     }
     for i in 0..g.targets.barrels.len() { if g.targets.barrels[i].step(mut w, dt) { g.blow(mut w, i) } }
     g.targets.sign.offered = g.drill.over()
@@ -700,7 +804,7 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
     if g.drill.over() && g.targets.plates_up() == 0 && g.targets.plates[0].speed == 0.0 && !g.targets.plates[0].rising { g.targets.raise() }
     let pace = g.targets.step(mut w, g.phys, dt)
     g.motor -= dt
-    if pace > 0.3 && g.motor <= 0.0 { g.motor = 0.42; w.sound(g.noise.ear.motor, v3(0.0, 2.3, -std.f32.min(g.targets.far, 8.0)), 0.5, 0.85 + pace * 0.04) }
+    if pace > 0.3 && g.motor <= 0.0 { g.motor = 0.42; g.noise.play(mut w, g.noise.ear.motor, v3(0.0, 2.3, -std.f32.min(g.targets.far, 8.0)), 0.5, 0.85 + pace * 0.04) }
 }
 
 /// A bottle or a melon in pieces.
@@ -708,7 +812,7 @@ priv fn Game.shatter(mut g: Game, mut w: bxr.World, i: u64, way: math.Vec3) {
     let kind = g.targets.props[i].kind
     let (at, _) = g.phys.pose(g.targets.props[i].body)
     g.show.burst(at, way, kind, g.targets.props[i].hue)
-    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 1.0)
+    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 0.89, 1.0, 3.5)
     g.targets.burst(mut w, mut g.phys, i)
 }
 
@@ -739,14 +843,40 @@ priv fn Game.blow(mut g: Game, mut w: bxr.World, i: u64) {
     for k in 0..g.targets.barrels.len() { if k != i && g.targets.barrels[k].there() && g.targets.barrels[k].middle().distance(at) < BLAST { g.targets.barrels[k].fuse = 0.18 } }
 }
 
-/// Shots in a row that found something. Pellets of one shell count once, and only a bullet can miss.
-priv fn Game.count(mut g: Game, mut w: bxr.World, h: Hit) {
-    if h.met == .Block {
-        if h.shot > g.hit_shot && h.mass >= 0.0025 && !h.glanced && g.streak > 0 { g.streak = 0; g.hit_shot = h.shot }
-        return
-    }
+/// The first target that any of a shot's pellets found.
+priv fn Game.credit(mut g: Game, h: Hit) {
     if h.shot <= g.hit_shot { return }
-    g.hit_shot = h.shot
+    for q in g.pending { if q.shot == h.shot { return } }
+    g.pending.push(Credit { shot: h.shot, met: h.met, at: h.at })
+}
+
+/// Count in firing order. A miss is final only after the last pellet leaves the range.
+priv fn Game.tally(mut g: Game, mut w: bxr.World) {
+    if g.drill.phase == .Wait { g.hit_shot = g.flight.shots; g.pending.clear(); return }
+    while g.hit_shot < g.flight.shots {
+        let next = g.hit_shot + 1
+        let hit = false
+        for i in 0..g.pending.len() {
+            if g.pending[i].shot != next { continue }
+            let q = g.pending[i]
+            let last = g.pending.len() - 1
+            g.pending[i] = g.pending[last]
+            g.pending.truncate(last)
+            if q.met != .Sign && !(q.met == .Paper && g.drill.after_ten(q.shot)) { g.count(mut w, q) }
+            hit = true
+            break
+        }
+        if !hit {
+            for b in g.flight.bullets {
+                if b.shot == next && b.pos.z >= BANK && b.pos.z <= BACK && b.pos.y < HIGH + 3.0 && b.pos.x.abs() < 13.0 { return }
+            }
+            g.streak = 0
+        }
+        g.hit_shot = next
+    }
+}
+
+priv fn Game.count(mut g: Game, mut w: bxr.World, h: Credit) {
     g.streak += 1
     g.talk = if h.met == .Paper { .Paper } else { .Streak }
     if g.streak > g.longest {
@@ -755,7 +885,8 @@ priv fn Game.count(mut g: Game, mut w: bxr.World, h: Hit) {
     }
     if g.streak % 5 == 0 && g.drill.phase != .Run {
         g.talk = .Streak
-        g.pops.say(mut w, "${g.streak} in a row", h.at.add(v3(0.0, 0.35, 0.0)), 0xffb43a, 1.25)
+        let rise = if h.met == .Plate { 1.87 } else { 0.35 + 0.06 * h.at.distance(g.head.pos) }
+        g.pops.say(mut w, "${g.streak} in a row", h.at.add(v3(0.0, rise, 0.0)), 0xffb43a, 1.25)
         let up = std.f32.min(g.streak.to_f32() * 0.03, 0.9)
         g.noise.soon(g.noise.ear.bell, 0.45, 1.0 + up, 0.05)
         g.noise.soon(g.noise.ear.bell, 0.45, 1.26 + up, 0.15)
@@ -829,7 +960,11 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         g.panel.set_helpers(g.hints, g.easy)
         return "Hints ${if g.hints { "on" } else { "off" }}, easy hands ${if g.easy { "on" } else { "off" }}."
     }
-    if name == "tidy" { g.tidy(false); g.targets.lay_table(mut w, mut g.phys); return "Everything is on its way back." }
+    if name == "tidy" {
+        g.tidy(false)
+        if !g.drill.active() || g.drill.task != .Table { g.targets.lay_table(mut w, mut g.phys) }
+        return "Everything is on its way back."
+    }
     if name == "state" {
         let out = ""
         for k in 0..g.guns.len() {

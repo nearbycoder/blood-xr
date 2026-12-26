@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
+import { enter, fingers, frames, onPage, press, saved, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 const shot = (page, name) => page.screenshot({ path: `dist/shots/dry-fire-${name}.png` });
@@ -93,6 +94,9 @@ test('a visitor with a mouse takes a gun, hits the paper, and loads it again', {
   await click((await gun('pistol')).mid);
   await until(page, () => window.where().hands[1].has === 'Gun');
   const before = (await gun('pistol')).rounds;
+  await click([-0.62, 0.985, -1.02]);
+  await frames(page, 6);
+  assert.equal((await gun('pistol')).shots, 0, 'the bell used the click');
 
   // The sights come up with the right button, and what they cover is what gets hit.
   const paper = [0, 1.5, -(await where(page)).paper];
@@ -211,16 +215,22 @@ test('bare fingers pick up a magazine and let it go', { timeout: 60_000 }, async
   assert.deepEqual(errors, []);
 });
 
+// The page chooses its first hint from the primary pointer before the first tap.
+async function touchScreen(page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+}
+
 for (const phone of [false, true]) {
-  test(`${phone ? 'a finger on a phone' : 'a mouse'} starts the course at the orange sign and knocks the six plates down`, { timeout: 60_000 }, async (t) => {
-    const { page, errors } = await visit(t, phone ? { viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true } : {});
-    const cdp = phone && await page.context().newCDPSession(page);
+  test(`${phone ? 'a finger on a phone' : 'a mouse'} starts the course at the sign, knocks down six plates and reloads between pairs`, { timeout: wait(60_000) }, async (t) => {
+    const { page, errors } = await visit(t, phone ? { viewport: { width: 844, height: 390 }, before: touchScreen } : {});
+    const finger = phone && await fingers(page);
     const click = async (place) => {
       const [x, y] = await page.evaluate((p) => window.onPage(p), place);
-      if (phone) await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 0 }] });
+      if (phone) await finger('touchStart', [{ x, y }]);
       else { await page.mouse.move(x, y); await page.waitForTimeout(60); await page.mouse.down(); }
       await page.waitForTimeout(70);
-      if (phone) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      if (phone) await finger('touchEnd');
       else await page.mouse.up();
       await page.waitForTimeout(260);
     };
@@ -231,14 +241,145 @@ for (const phone of [false, true]) {
     await click([-1.55, 1.86, -8]);
     await until(page, () => window.where().drill === 'Run');
     assert.equal((await where(page)).task, 'plates');
-    for (let k = 0; k < 6; k++) await click([-3.35 + k * 0.32, 1.075, -12]);
+    assert.equal((await where(page)).streak, 0, 'the sign starts the clock without awarding a hit');
+    const plate = (k) => click([-3.35 + k * 0.32, 1.075, -12]);
+    for (let k = 0; k < 6; k++) await plate(k);
     await until(page, () => window.where().drill === 'Done');
     await shot(page, phone ? 'phone-plates' : 'page-plates');
     // It goes on by itself, as a course does.
     await until(page, () => window.where().task === 'reload');
+    await until(page, () => window.where().drill === 'Run');
+    await plate(0);
+    await plate(1);
+    await until(page, () => window.where().stage === 1);
+    const shots = (await where(page)).gun.pistol.shots;
+    if (phone) await plate(2);
+    else await page.keyboard.press('r');
+    await until(page, () => window.where().stage === 2 && window.where().gun.pistol.next === 'Ready');
+    await page.waitForTimeout(wait(550));
+    assert.equal((await where(page)).gun.pistol.shots, shots, 'reloading never spends a shot');
+    await plate(2);
+    await plate(3);
+    await until(page, () => window.where().drill === 'Done');
+    assert.equal((await where(page)).down, 4);
     assert.deepEqual(errors, []);
   });
 }
+
+test('a portrait tap starts Six plates, landscape finishes it and a clean visit remembers it', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors, close } = await play('dry-fire', { viewport: { width: 390, height: 844 } });
+  t.after(close);
+  await touchScreen(page);
+  const reload = async () => {
+    await page.reload();
+    await until(page, () => window.app?.frames > 15 && JSON.parse(ask('where')).guns[0].here);
+  };
+  await reload();
+  assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), true);
+  const read = () => page.evaluate(() => JSON.parse(ask('where')));
+  const finger = await fingers(page);
+  const tap = async (point) => {
+    await finger('touchStart', [point]);
+    await page.waitForTimeout(wait(60));
+    await finger('touchEnd');
+    await page.waitForTimeout(wait(300));
+  };
+  await tap(await onPage(page, (await read()).guns[0].mid));
+  await tap(await onPage(page, [-0.62, 0.985, -1.02]));
+  assert.equal((await read()).guns[0].shots, 0, 'the bell is clear of the menu');
+  // The left button below Rush, beside the score on a 390 by 844 phone.
+  await tap({ x: 53, y: 296 });
+  assert.equal((await read()).task, 'plates');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await until(page, () => JSON.parse(ask('where')).drill === 'Phase.Run');
+  for (const k of [0, 5, 1, 4, 2, 3]) await tap(await onPage(page, [-3.35 + k * 0.32, 1.075, -12]));
+  await until(page, () => JSON.parse(ask('where')).drill === 'Phase.Done');
+  const game = await read();
+  assert.equal(game.down, 6);
+  assert.equal(game.longest, 6);
+  assert.ok(game.platesBest > 0);
+  assert.equal(Number(await saved(page, 'plates')), game.platesBest);
+  await reload();
+  const back = await read();
+  assert.equal(back.task, 'free');
+  assert.equal(back.streak, 0);
+  assert.equal(back.longest, 6, 'the last hit was less than three seconds before leaving');
+  assert.equal(back.platesBest, game.platesBest);
+  assert.deepEqual(errors, []);
+});
+
+test('the bench works with touch, mouse and a headset on the same page', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors, close } = await play('dry-fire', { viewport: { width: 844, height: 390 }, headset: true });
+  t.after(close);
+  const read = () => page.evaluate(() => JSON.parse(ask('where')));
+  await until(page, () => JSON.parse(ask('where')).guns[0].here);
+  const home = (await read()).guns[0].mid;
+  const touch = await fingers(page);
+  await touch('touchStart', [await onPage(page, home)]);
+  await page.waitForTimeout(wait(65));
+  await touch('touchEnd');
+  await until(page, () => JSON.parse(ask('where')).hands[1].gun === 'pistol');
+  assert.equal(await page.evaluate(() => !!app.session), false, 'Enter VR must leave the pistol clear');
+  await page.waitForTimeout(wait(250));
+  await press(page, await onPage(page, [0, 1.42, -15]));
+  await until(page, () => JSON.parse(ask('where')).holes === 1);
+  assert.ok((await read()).score >= 9);
+  await page.keyboard.down('e');
+  await until(page, () => JSON.parse(ask('where')).hands[1].gun === '');
+  await page.keyboard.up('e');
+  await enter(page);
+  await frames(page, 30);
+  await page.evaluate(() => app.session.end());
+  await until(page, () => !app.session);
+  await frames(page, 24);
+  const back = await read();
+  assert.ok(back.hands.every((h) => !h.gun));
+  assert.ok(back.guns[0].mid.every((v, i) => Math.abs(v - home[i]) < 0.02), 'a page toss stays on the bench');
+  const z = await page.evaluate((i) => app.x.input[i], abi.IN_HEAD + 2);
+  assert.ok(Math.abs(z - 0.85) < 0.01, 'back at the same distance from the bench');
+  assert.equal(back.guns[0].shots, 1);
+  assert.deepEqual(errors, []);
+});
+
+test('Rush keeps a grip through a short gap and pauses when both controllers vanish', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  const { go, press, tap } = await controllers(page);
+  await go('right', (await where(page)).gun.pistol.grip);
+  await press('right', 'squeeze', 1);
+  await go('right', [0.16, 1.35, -0.32]);
+  await page.evaluate(() => window.ask('drill', { which: 'rush' }));
+  await until(page, () => window.where().drill === 'Run' && window.where().plates.some((p) => p === 1));
+  await page.evaluate(() => { window.headset.controllers.right.connected = false; });
+  await frames(page, 2);
+  assert.equal((await where(page)).hands[1].has, 'Gun');
+  await page.evaluate(() => {
+    const c = window.headset.controllers.right;
+    c.connected = true;
+    c.updateButtonValue('squeeze', 1);
+    c.updateButtonValue('trigger', 1);
+  });
+  await frames(page, 8);
+  const back = await where(page);
+  assert.equal(back.hands[1].has, 'Gun');
+  assert.equal(back.gun.pistol.shots, 0);
+  await press('right', 'trigger', 0);
+  await tap('right', 'trigger');
+  assert.equal((await where(page)).gun.pistol.shots, 1);
+  const connect = (value) => page.evaluate((connected) => {
+    for (const side of ['left', 'right']) window.headset.controllers[side].connected = connected;
+  }, value);
+  await connect(false);
+  await until(page, () => window.where().paused);
+  const lost = await where(page);
+  await until(page, () => window.where().hands[1].has === 'Nothing');
+  const off = await where(page);
+  assert.equal(off.elapsed, lost.elapsed);
+  assert.equal(off.missed, lost.missed);
+  await connect(true);
+  await until(page, (when) => window.where().elapsed > when, lost.elapsed);
+  assert.equal((await where(page)).paused, false);
+  assert.deepEqual(errors, []);
+});
 
 test('somebody left-handed shoots, loads with the other hand and starts the course', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
@@ -262,19 +403,47 @@ test('somebody left-handed shoots, loads with the other hand and starts the cour
   await press('right', 'squeeze', 0);
   assert.ok((await where(page)).gun.pistol.rounds >= held - 1, 'it is loaded');
   await go('right', [0.25, 1.2, -0.1]);
+  await startAtSign(page, 'left', go, tap);
+  assert.deepEqual(errors, []);
+});
 
-  // Aim at the sign: the gun is turned from where it points now to where the sign is.
-  await go('left', [-0.08, 1.45, -0.38]);
-  await page.waitForTimeout(300);
+test('a panel press stays on the panel and the right grip still works after trying the trigger', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  const { go, place, press, tap } = await controllers(page);
+  const { gun, magazines } = await where(page);
+  await go('left', [-1, 1.32, -0.1]);
+  await press('left', 'trigger', 1);
+  await place('left', magazines.find((m) => m.gun === 'pistol').at, FORWARD);
+  await frames(page, 10);
+  assert.equal((await where(page)).hands[0].has, 'Nothing');
+  await press('left', 'trigger', 0);
+  await go('left', [-0.25, 1.2, -0.1]);
+  await go('right', gun.pistol.grip);
+  await press('right', 'trigger', 1);
+  await page.waitForTimeout(wait(150));
+  assert.equal((await where(page)).hands[1].has, 'Nothing');
+  await press('right', 'squeeze', 1);
+  await until(page, () => window.where().hands[1].has === 'Gun');
+  await press('right', 'trigger', 0);
+  assert.equal((await where(page)).gun.pistol.shots, 0);
+  await startAtSign(page, 'right', go, tap);
+  assert.deepEqual(errors, []);
+});
+
+// Turn from where the gun points now to the sign.
+async function startAtSign(page, side, go, tap) {
+  const at = [side === 'left' ? -0.08 : 0.08, 1.45, -0.38];
+  await go(side, at);
+  await page.waitForTimeout(wait(300));
   const turn = (await where(page)).gun.pistol;
   const to = [-1.55, 1.86, -8].map((v, i) => v - turn.mid[i] - (i === 1 ? 0.02 : 0));
   const mul = (p, q) => [p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1], p[3] * q[1] - p[0] * q[2] + p[1] * q[3] + p[2] * q[0], p[3] * q[2] + p[0] * q[1] - p[1] * q[0] + p[2] * q[3], p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2]];
   const up = Math.asin(to[1] / Math.hypot(...to)) / 2;
   const left = Math.atan2(-to[0], -to[2]) / 2;
   const aim = mul(mul([0, Math.sin(left), 0, Math.cos(left)], [Math.sin(up), 0, 0, Math.cos(up)]), [-turn.turn[0], -turn.turn[1], -turn.turn[2], turn.turn[3]]);
-  await go('left', [-0.08, 1.45, -0.38], aim);
-  await tap('left', 'trigger');
-  await shot(page, 'left');
+  await go(side, at, aim);
+  await tap(side, 'trigger');
+  await shot(page, side);
   await until(page, () => window.where().drill === 'Wait');
-  assert.deepEqual(errors, []);
-});
+  assert.equal((await where(page)).task, 'plates');
+}

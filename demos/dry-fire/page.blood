@@ -2,6 +2,9 @@
 /// is; the right button brings its sights up to the eye, and what they cover is what gets hit.
 namespace dry_fire
 
+@derive(Copy, Eq)
+enum PageHint { Hidden, Take, Shoot, Working, Keys, Sign, Pair, EmptyOnly, Empty, Again }
+
 pub struct Page {
     /// 0 at the hip, 1 with the eye behind the sights.
     pub up: f32 = 0.0
@@ -12,19 +15,24 @@ pub struct Page {
     work: f32 = 0.0
     /// Held up to be looked at, for a picture.
     pub shown: bool = false
-    /// The press that took the gun is over, so the next one is for the trigger.
+    /// The press that used the panel, bell or bench is over.
     let_go: bool = true
-    twirl: bool = false
     pub lines: bxr.ui.Text
-    said: u32 = 0
+    card: bxr.Entity
+    touch: bool = false
+    said: PageHint = .Hidden
     /// Seconds with nothing in hand, for the first hint.
     idle: f32 = 0.0
 }
 
-pub fn Page.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Page {
-    let lines = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0046, color: 0xf4ecdb, align: .Center, anchor: .Middle })
+pub fn Page.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Page {
+    let lines = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0055, color: 0xfff3d6, align: .Center, anchor: .Middle }, 48)
+    lines.let_through(mut w)
     lines.show(mut w, false)
-    Page { lines }
+    let card = w.spawn_hidden(l.box, l.dull, false)
+    w.set_color(card, tint(0x14201c, 0.5))
+    w.set_param(card, 0.0007)
+    Page { lines, card }
 }
 
 /// The turn that points a gun's sights along `way`, upright.
@@ -52,8 +60,6 @@ pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_pa
     let k = if has { g.hands[1].gun.to_u64() } else { 0 }
     g.page.idle = if has { 0.0 } else { g.page.idle + dt }
 
-    // Where the pointer meets the world, a good way off.
-    let far = eye.pos.add(way.scale(std.f32.max(g.targets.far, 5.0)))
     // The host's own ray starts beside the eye, and has to know how far off to meet the line of sight.
     let met = g.panel.hit(ray.pos, way) ?? 0.0
     if met <= 0.0 { met = if way.y < -0.05 { std.f32.min((ray.pos.y - BENCH_TOP) / -way.y, 9.0) } else { 9.0 } }
@@ -61,9 +67,12 @@ pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_pa
     let sights = has && (f.desktop.buttons & 2) != 0
     g.page.up = bxr.anim.damp(g.page.up, if sights { 1.0 } else { 0.0 }, 14.0, dt)
 
-    if !select.held { g.page.let_go = true }
+    let clicked = select.down && g.page.let_go && !over_panel && g.page.tossed == NOBODY
+    let bell = clicked && ray_near(ray, BELL) < 0.07
+    if !select.held { g.page.let_go = true } else if over_panel || bell { g.page.let_go = false }
     let h = HandIn { live: true, finger: true }
     if has {
+        let far = g.pointed_at(eye.pos, way)
         let long = g.guns[k].arm.long
         let hip = eye.point(if long { v3(0.15, -0.20, -0.30) } else { v3(0.12, -0.15, -0.47) })
         let rear = g.guns[k].arm.rear
@@ -71,6 +80,8 @@ pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_pa
         let hip_way = far.sub(hip).normalize_or_zero()
         let rot = g.guns[k].look_along(hip_way)
         let grip = g.guns[k].arm.grip.pos
+        let from = hip.add(rot.mul_vec3(rear.sub(grip)))
+        rot = g.guns[k].look_along(far.sub(from).normalize_or_zero())
         let at_hip = bxr.input.Pose { pos: hip.sub(rot.mul_vec3(grip)), rot }
         let up_way = far.sub(eye.pos).normalize_or_zero()
         let up_rot = g.guns[k].look_along(up_way)
@@ -81,14 +92,22 @@ pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_pa
         // Loading is done where one can see it. The stroke between two shots isn't, or it would hide what was hit.
         let step = g.guns[k].auto.step
         let near = g.guns[k].auto.on && step != .Work && step != .Fire && step != .Cock
-        g.page.work = bxr.anim.damp(g.page.work, if near { 1.0 } else { 0.0 }, 12.0, dt)
+        // Once it's ready, a quick press mustn't follow the loading animation.
+        if clicked && !bell && next_step(g.guns[k].arm, g.guns[k].works, false) == .Fire { g.page.work = 0.0 }
+        else { g.page.work = bxr.anim.damp(g.page.work, if near { 1.0 } else { 0.0 }, 12.0, dt) }
         let q = g.page.work
         if q > 0.001 { to = to.compose(bxr.input.Pose { pos: v3(-0.03, 0.03, 0.04).scale(q), rot: math.Quat.from_rotation_y(0.35 * q).mul(math.Quat.from_rotation_x(0.22 * q)).mul(math.Quat.from_rotation_z(-0.25 * q)) }) }
         if g.page.shown { to = eye.compose(bxr.input.Pose { pos: v3(0.10, -0.02, -0.40), rot: math.Quat.from_rotation_y(1.05).mul(math.Quat.from_rotation_x(0.16)) }) }
         h.palm = Palm { pos: to.point(grip), rot: to.rot.mul(g.guns[k].arm.grip.rot) }
         h.grip = true
-        h.trigger = if select.held && !over_panel && g.page.let_go { 1.0 } else { 0.0 }
-        if g.guns[k].auto.on && g.guns[k].works.count(g.guns[k].arm) > 0 && select.down { g.guns[k].auto.on = false }
+        // Touch has no R key. During the break between pairs, a tap starts the
+        // same assist and the finger must lift before the next shot.
+        if clicked && !bell && f.device == bxr.abi.DEVICE_PHONE && g.drill.loading() && g.can_reload(k) && g.gun_under(ray) is .None {
+            if !g.guns[k].auto.on { g.guns[k].auto = Auto { on: true, fill: true } }
+            g.page.let_go = false
+        }
+        h.trigger = if select.held && g.page.let_go { 1.0 } else { 0.0 }
+        if g.guns[k].auto.on && g.guns[k].works.count(g.guns[k].arm) > 0 && select.down && g.page.let_go { g.guns[k].auto.on = false }
 
         if (fresh & bxr.abi.KEY_R) != 0 { g.guns[k].auto = Auto { on: true, fill: true } }
         let spin = (keys & bxr.abi.KEY_Q) != 0 && !long
@@ -124,13 +143,12 @@ pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_pa
     g.hands[0].now = HandIn {}
 
     // A click on a gun, a box or the bell. With a gun in the hand only another gun close by counts.
-    if select.down && !over_panel && g.page.tossed == NOBODY {
-        if ray_near(ray, BELL) < 0.07 { g.noise.play(mut w, g.noise.ear.bell, BELL, 0.9); g.tidy(false) }
+    if clicked {
+        if bell { g.noise.play(mut w, g.noise.ear.bell, BELL, 0.9); g.tidy(false) }
         else if g.gun_under(ray) is .Some(n) {
             if !(has && n == k) && !(has && g.page.up > 0.3) {
                 if has { g.send_home(k); g.hands[1].has = .Nothing }
                 g.take_grip(mut w, 1, n.to_u32())
-                g.hands[1].closed = true
                 g.hands[1].now.trigger = 0.0
                 g.page.let_go = false
             }
@@ -166,22 +184,50 @@ fn Game.gun_under(g: Game, ray: bxr.input.Pose) -> Option<u64> {
     best
 }
 
-/// A line or two at the lower edge of the view, about what comes next.
+/// Some props only let the page refill them when empty.
+priv fn Game.can_reload(g: Game, k: u64) -> bool { next_step(g.guns[k].arm, g.guns[k].works, true) != .Fire }
+
+priv fn Game.page_hint(g: Game, touch: bool) -> PageHint {
+    if !g.flat || g.page.shown || g.page.tossed != NOBODY { return .Hidden }
+    if g.hands[1].has != .Gun { return .Take }
+    let k = g.hands[1].gun.to_u64()
+    if g.guns[k].auto.on { return .Working }
+    if g.drill.loading() { return if g.can_reload(k) { .Pair } else { .EmptyOnly } }
+    if g.drill.phase == .Done && g.drill.over() && g.drill.wait < -2.0 && !touch { return .Again }
+    if g.guns[k].works.count(g.guns[k].arm) == 0 { return .Empty }
+    if g.drill.phase != .Idle { return .Hidden }
+    if g.fired < 3 { .Shoot } else if !g.drill.begun { .Sign } else if g.fired < 24 && !touch { .Keys } else { .Hidden }
+}
+
+/// A line at the lower edge of the page, about what comes next.
 pub fn Game.write_line(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    if !g.flat { if g.page.said != 0 { g.page.said = 0; g.page.lines.show(mut w, false) }; return }
     let touch = f.device == bxr.abi.DEVICE_PHONE
-    let k = if g.hands[1].has == .Gun { g.hands[1].gun.to_u64() } else { 99 }
-    let now: u32 = if g.page.shown { 5 } else if k == 99 { 1 } else if g.guns[k].auto.on { 3 } else if g.fired < 3 { 2 } else if !g.drill.begun && g.drill.phase == .Idle { 6 } else if g.fired < 24 && !touch { 4 } else { 5 }
-    if now != g.page.said {
+    let now = g.page_hint(touch)
+    if now != g.page.said || touch != g.page.touch {
         g.page.said = now
-        g.page.lines.show(mut w, now != 5)
+        g.page.touch = touch
+        g.page.lines.show(mut w, now != .Hidden)
+        w.set_shown(g.page.card, now != .Hidden)
         g.page.lines.set(mut w, match now {
-            1 => if touch { "Tap a gun to take it. Drag to look around" } else { "Click a gun to take it. Drag to look around" }
-            2 => if touch { "Tap where you want to hit" } else { "Click to shoot, right button for the sights" }
-            3 => "Working on it"
-            6 => if touch { "Tap the orange sign for the course" } else { "Shoot the orange sign for the course" }
-            _ => "R loads, Q twirls, E throws it up, Space goes again"
+            .Hidden => ""
+            .Take => if touch { "Tap a gun. Drag to look around" } else { "Click a gun. Drag to look around" }
+            .Shoot => if touch { "Tap to shoot" } else { "Click to shoot. Hold right for sights" }
+            .Working => "Loading"
+            .Sign => if touch { "Tap the orange sign for the course" } else { "Shoot the orange sign for the course" }
+            .Pair => if touch { "Tap to reload, then hit two more" } else { "R to reload, then hit two more" }
+            .EmptyOnly => "This one reloads when empty"
+            .Empty => if touch { "Empty. Tap to reload" } else { "Empty. Press R to reload" }
+            .Again => "Press Space to try again"
+            .Keys => "R reloads   Q spins   E tosses"
         })
     }
-    g.page.lines.place(mut w, bxr.input.Pose { pos: f.head.point(v3(0.0, -0.119, -0.24)), rot: f.head.rot })
+    if now == .Hidden { return }
+    let (wide, high) = f.half_view()
+    let width = g.page.lines.block.width + 0.012
+    let zoom = std.f32.min(high / 0.56, 0.24 * wide * 1.84 / width)
+    let at = bxr.input.Pose { pos: f.head.point(v3(0.0, -0.24 * high * 0.91, -0.24)), rot: f.head.rot }
+    g.page.lines.place_at(mut w, at, zoom)
+    w.set_pos(g.page.card, at.point(v3(0.0, 0.0, -0.001)))
+    w.set_rot(g.page.card, at.rot)
+    w.set_scale(g.page.card, v3(width * zoom, 0.012 * zoom, 0.001))
 }

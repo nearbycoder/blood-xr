@@ -3,10 +3,21 @@
 namespace dry_fire
 
 @derive(Copy)
-priv struct Later { id: u32, at: math.Vec3, gain: f32, pitch: f32, wait: f32, near: bool = false }
+priv struct Later { id: u32, at: math.Vec3, gain: f32, pitch: f32, wait: f32, near: bool = false, carries: f32 = 1.0 }
+
+struct Foley {
+    latch: u32, slide: u32, snap: u32, hammer: u32
+    ting: u32, ring: u32, echo: u32
+}
 
 pub struct Noise {
     pub ear: Ear
+    foley: Foley
+    marshal: Marshal
+    song: Song = Song {}
+    level: [u32; 3] = [10; 3]
+    awake: bool = false
+    audible: bool = true
     queue: Vec<Later> = []
     pub head: math.Vec3 = math.Vec3.ZERO
     /// 1 under the roof, 0 outside, and in between at the door.
@@ -14,6 +25,8 @@ pub struct Noise {
     rng: bxr.anim.Rng
     /// Sounds begun this frame. A shotgun's pellets don't need one each.
     pub now: u32 = 0
+    /// A slide can rebound against its stop twice in the same frame.
+    closed: [f32; 12] = [-1.0; 12]
     /// Seconds since a shot last filled the hall, and since the last loud thing of any kind.
     filled: f32 = 9.0
     pub quiet: f32 = 9.0
@@ -32,32 +45,63 @@ pub enum Under { Boards, Cloth, Stone, Ground }
 const SPEED_OF_SOUND: f32 = 343.0
 
 pub fn Noise.new(mut w: bxr.World) -> Noise {
-    let n = Noise { ear: Ear.new(mut w), rng: bxr.anim.Rng.new(77) }
+    // After the first four requests the host favours meshes. Get the opening call,
+    // buzzer, first bench report and plate reply under way before them.
+    let pistol = w.load_sound("sounds/dry-pistol.ogg")
+    let buzz = w.load_sound("sounds/dry-buzz.ogg")
+    let ting = w.load_sound("sounds/range-ting.ogg")
+    let marshal = Marshal.new(mut w)
+    let n = Noise {
+        ear: Ear.new(mut w, pistol, buzz), rng: bxr.anim.Rng.new(77), marshal
+        foley: Foley {
+            latch: w.load_sound("sounds/range-latch.ogg"), slide: w.load_sound("sounds/range-slide.ogg")
+            snap: w.load_sound("sounds/range-snap.ogg"), hammer: w.load_sound("sounds/range-hammer.ogg")
+            ting, ring: w.load_sound("sounds/range-ring.ogg")
+            echo: w.load_sound("sounds/range-echo.ogg")
+        }
+    }
     n.queue.reserve(64)
     n
 }
 
+/// The host applies master volume once, after all channels have been mixed.
+fn Noise.gain(n: Noise, channel: u64) -> f32 {
+    if n.awake && n.audible { n.level[channel].to_f32() * 0.1 } else { 0.0 }
+}
+
+fn Noise.near(n: Noise, mut w: bxr.World, id: u32, gain: f32, pitch: f32) {
+    let level = n.gain(EFFECTS)
+    if level > 0.0 { w.sound_near(id, gain * level, pitch) }
+}
+
 /// A sound from somewhere, never twice the same.
-pub fn Noise.play(mut n: Noise, mut w: bxr.World, id: u32, at: math.Vec3, gain: f32, pitch: f32 = 1.0) {
+@inline(never)
+pub fn Noise.play(mut n: Noise, mut w: bxr.World, id: u32, at: math.Vec3, gain: f32, pitch: f32 = 1.0, carries: f32 = 1.0) {
+    let level = n.gain(EFFECTS)
+    if level <= 0.0 { return }
     let p = pitch * (0.965 + 0.07 * n.rng.unit())
     let far = at.distance(n.head)
-    if far < 8.0 { w.sound(id, at, gain, p); n.now += 1; return }
+    if far < 8.0 { w.sound(id, at, gain * level, p, carries); n.now += 1; return }
     if n.queue.len() >= 64 { return }
-    n.queue.push(Later { id, at, gain, pitch: p, wait: far / SPEED_OF_SOUND })
+    n.queue.push(Later { id, at, gain, pitch: p, wait: far / SPEED_OF_SOUND, carries })
 }
 
 pub fn Noise.step(mut n: Noise, mut w: bxr.World, head: math.Vec3, dt: f32) {
     n.head = head
     n.now = 0
-    n.outside(mut w, dt)
     let into = std.f32.min(std.f32.min(head.x - LEFT, RIGHT - head.x), std.f32.min(head.z - FRONT, BACK - head.z))
     n.roof = std.f32.clamp(0.5 + into * 0.8, 0.0, 1.0)
+    let level = n.gain(EFFECTS)
+    if level <= 0.0 { n.queue.clear(); return }
+    n.outside(mut w, dt, level)
     let i: u64 = 0
     while i < n.queue.len() {
         n.queue[i].wait -= dt
         if n.queue[i].wait > 0.0 { i += 1; continue }
         let s = n.queue[i]
-        if s.near { w.sound_near(s.id, s.gain, s.pitch) } else { w.sound(s.id, s.at, s.gain, s.pitch) }
+        let duck = s.id == n.ear.boom && n.marshal.talking > 0.0
+        if s.near { w.sound_near(s.id, s.gain * level * (if duck { 0.32 } else { 1.0 }), s.pitch) }
+        else { w.sound(s.id, s.at, s.gain * level, s.pitch, s.carries) }
         let last = n.queue.len() - 1
         n.queue[i] = n.queue[last]
         n.queue.truncate(last)
@@ -66,23 +110,25 @@ pub fn Noise.step(mut n: Noise, mut w: bxr.World, head: math.Vec3, dt: f32) {
 
 /// A sound without a place, `wait` seconds from now.
 pub fn Noise.soon(mut n: Noise, id: u32, gain: f32, pitch: f32, wait: f32) {
-    if n.queue.len() < 64 { n.queue.push(Later { id, at: math.Vec3.ZERO, gain, pitch, wait, near: true }) }
+    if n.gain(EFFECTS) > 0.0 && n.queue.len() < 64 { n.queue.push(Later { id, at: math.Vec3.ZERO, gain, pitch, wait, near: true }) }
 }
 
 /// Something blows up out there: it is seen first and heard after, and then the hills answer.
 pub fn Noise.blast(mut n: Noise, at: math.Vec3, big: f32) {
     let wait = at.distance(n.head) / SPEED_OF_SOUND
     let less = big / (1.0 + at.distance(n.head) * 0.012)
-    n.soon(n.ear.boom, std.f32.min(less * 0.95, 1.3), if big > 1.0 { 1.0 } else { 1.24 }, wait)
+    n.soon(n.ear.boom, std.f32.min(less * 0.54, 0.62), if big > 1.0 { 1.0 } else { 1.24 }, wait)
     n.quiet = 0.0
 }
 
 /// A shot of the gun with number `gun` on the wall: its own report, and what the hall and the range make of it.
 pub fn Noise.report(mut n: Noise, mut w: bxr.World, gun: u64, r: Round, at: math.Vec3, share: f32) {
+    let level = n.gain(EFFECTS) * (if n.marshal.talking > 0.0 { 0.56 } else { 0.78 })
+    if level <= 0.0 { return }
     let joules = 0.5 * r.mass * r.speed * r.speed
     // From a pistol's 450 joules to a rifle's 3000.
     let big = std.f32.clamp(std.f32.sqrt(joules / 2600.0), 0.3, 1.2) * share
-    w.sound(n.ear.shots[gun], at, std.f32.min(0.72 + 0.3 * big, 1.0), (1.06 - 0.06 * share) * (0.985 + 0.03 * n.rng.unit()))
+    w.sound(n.ear.shots[gun], at, std.f32.min(0.72 + 0.3 * big, 1.0) * level, (1.06 - 0.06 * share) * (0.985 + 0.03 * n.rng.unit()))
     n.quiet = 0.0
     // Shots that follow each other this fast fill the hall once, or their tails would use up every voice.
     let full = n.filled < 0.13
@@ -90,24 +136,24 @@ pub fn Noise.report(mut n: Noise, mut w: bxr.World, gun: u64, r: Round, at: math
     n.filled = 0.0
     // A tail comes from everywhere, so it has no place.
     let vary = 0.97 + 0.06 * n.rng.unit()
-    if n.roof > 0.05 { w.sound_near(if big > 0.62 { n.ear.hall_big } else { n.ear.hall }, (0.55 + 0.35 * big) * n.roof, vary) }
+    if n.roof > 0.05 { w.sound_near(if big > 0.62 { n.ear.hall_big } else { n.ear.hall }, (0.55 + 0.35 * big) * n.roof * level, vary) }
     let tail = if r.deep >= 0.8 { n.ear.range_deep } else if r.speed > 500.0 { n.ear.range_big } else { n.ear.range }
     // One stands behind walls, so less of the open comes in than one hears outside.
-    w.sound_near(tail, (0.50 + 0.40 * big) * (1.0 - 0.4 * n.roof), vary)
+    w.sound_near(tail, (0.50 + 0.40 * big) * (1.0 - 0.4 * n.roof) * level, vary)
 }
 
 /// The evening goes on by itself. Birds keep quiet for a while after a shot, crickets don't mind.
-priv fn Noise.outside(mut n: Noise, mut w: bxr.World, dt: f32) {
+priv fn Noise.outside(mut n: Noise, mut w: bxr.World, dt: f32, level: f32) {
     n.filled += dt
     n.quiet += dt
     n.evening -= dt
-    if n.evening <= 0.0 { n.evening = EVENING; w.sound_near(n.ear.evening, 1.0 - 0.35 * n.roof, 1.0) }
+    if n.evening <= 0.0 { n.evening = EVENING; w.sound_near(n.ear.evening, (1.0 - 0.35 * n.roof) * level, 1.0) }
     n.bird -= dt
     if n.bird > 0.0 { return }
     n.bird = 5.0 + 13.0 * n.rng.unit()
     if n.quiet < 9.0 { return }
     let a = (n.rng.unit() - 0.5) * 2.2
-    w.sound(n.ear.bird, n.head.add(v3(std.f32.sin(a) * 7.0, 2.2, -std.f32.cos(a) * 7.0)), 0.5 + 0.7 * n.rng.unit(), 0.9 + 0.25 * n.rng.unit())
+    w.sound(n.ear.bird, n.head.add(v3(std.f32.sin(a) * 7.0, 2.2, -std.f32.cos(a) * 7.0)), (0.5 + 0.7 * n.rng.unit()) * level, 0.9 + 0.25 * n.rng.unit())
 }
 
 /// What an empty case, a shell or a ball says when it lands on something at `loud`.

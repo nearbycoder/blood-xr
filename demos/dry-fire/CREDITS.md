@@ -33,7 +33,11 @@ The jacket and gloves in `wear/` were made for this demo: `bake/sleeve.py` lets 
 
 So were the bench and its mat (`bake/bench.py`), the grain of the hall's timber (`bake/grain.py`), the ground, trees and
 sky outside (`bake/yard.py` films them, `bake/yard_pack.py` puts them together), the fire, smoke and dust
-(`bake/burst.py`, `bake/fx_pack.py`), and every sound (`sounds.mjs`). They come from nothing but those scripts.
+(`bake/burst.py`, `bake/fx_pack.py`), and the `dry-*` sounds (`sounds.mjs`).
+
+The original instrumental *Last Light*, the range marshal's ten calls (`call-*`) and seven mechanical
+and target sounds (`range-*`) were made for Dry Fire with OpenAI Sound. The marshal uses a VoiceCaster
+catalogue voice. Each cue was edited and mixed for the range.
 
 ## What was changed
 

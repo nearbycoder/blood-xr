@@ -98,8 +98,9 @@ test "medals go by time in some drills and by points in others" {
     assert medal(.Rush, 30.0) == 3 && medal(.Rush, 7.0) == 0
     // Nothing shot yet is no medal, though no seconds are less than any.
     for t in [Task.Free, Task.Plates, Task.Reload, Task.Table, Task.Paper, Task.Rush] { assert medal(t, 0.0) == 0 }
-    assert goal(.Plates, 0) == "Bronze under 20 s"
-    assert goal(.Plates, 2) == "Gold under 5.5 s"
+    assert goal(.Plates, 0) == "Bronze in 20 s"
+    assert goal(.Plates, 2) == "Gold in 5.5 s"
+    assert mark(.Plates, 5.51) == "5.6 s" && mark(.Plates, 5.5) == "5.5 s"
     assert goal(.Rush, 1) == "Silver from 18"
 }
 
@@ -281,6 +282,10 @@ test "what was saved before there were medals still counts" {
     assert d.about(.Plates) == "Gold, 4.3 s" && d.about(.Paper) == "Bronze, 71"
     assert d.about(.Rush) == "Bronze from 8"
     assert d.about_course() == "Marksman, 233 of 400"
+    p.w.restore("paper", "113")
+    d.read(p.w)
+    assert d.about(.Paper) == "Gold, 100"
+    assert p.w.saved("paper") == .Some("113")
 }
 
 test "every page of the panel leads back to the first" {
@@ -526,4 +531,214 @@ test "the pump is felt sliding, harder the further it goes, and not while it is 
     assert felt.len() >= 6 && felt.len() <= 10
     for i in 1..felt.len() { assert felt[i] > felt[i - 1] }
     assert felt[0] < 0.14 && felt[felt.len() - 1] > 0.2 && felt[felt.len() - 1] < 0.3
+}
+
+test "the buzzer closes out early shots and the sign is no hit for a streak" {
+    let p = player(bxr.abi.MODE_VR)
+    p.snipe(SIGN)
+    assert p.g.streak == 0 && !p.g.targets.sign.offered
+    let at = p.g.targets.plates[0].at
+    p.snipe(at)
+    p.g.drill.wait = DT
+    let rng = p.g.rng
+    p.g.flight.fire(p.g.guns[0].arm.round, at.add(v3(0.0, 0.0, 10.0)), math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+    p.run(8)
+    assert p.g.drill.phase == .Run && p.g.drill.down == 0 && p.g.streak == 0
+    p.snipe(at)
+    assert p.g.drill.down == 1 && p.g.streak == 1
+    p.g.tidy(false)
+    p.run(50)
+    assert p.g.drill.down == 1
+    p.g.begin(mut p.w, .Table)
+    let fruit = p.g.targets.props[3].home
+    p.snipe(fruit)
+    p.wait_for_it()
+    assert p.g.targets.standing() == 9 && p.g.targets.barrels[0].away
+}
+
+test "a reload holds two plates and counts filling by the page" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let at = p.g.guns[1].middle()
+    p.point(at)
+    p.shoot(1)
+    p.run(40)
+    p.g.begin(mut p.w, .Reload)
+    p.wait_for_it()
+    for k in 0..2u64 { let aim = p.g.targets.plates[k].at; p.point(aim); p.run(10); p.shoot(1); p.run(16) }
+    assert p.g.drill.stage == 1 && p.g.drill.down == 2
+    let third = p.g.targets.plates[2].at
+    p.snipe(third)
+    p.run(40)
+    assert p.g.drill.stage == 1 && p.g.targets.plates_up() == 4
+    p.f.desktop.keys = bxr.abi.KEY_R
+    p.frame()
+    p.f.desktop.keys = 0
+    p.run(180)
+    assert p.g.drill.stage == 2 && p.g.drill.down == 2
+    for k in 2..4u64 { let aim = p.g.targets.plates[k].at; p.point(aim); p.run(10); p.shoot(1); p.run(16) }
+    assert p.g.drill.phase == .Done && p.g.drill.down == 4
+}
+
+test "one best ring per shot on paper even with nine holes and an extra shot" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.begin(mut p.w, .Paper)
+    let center = p.g.targets.paper().pos
+    p.snipe(center)
+    p.wait_for_it()
+    assert p.g.targets.score == 0 && p.g.targets.holes.len() == 0
+    let r = p.g.guns[2].arm.round
+    r.spread = 0.0
+    let rng = p.g.rng
+    for k in 0..11u64 {
+        let at = p.g.targets.paper().pos.add(v3(0.0, 0.0, 4.0))
+        p.g.flight.fire(r, at, math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+        p.g.drill.shot()
+        p.run(3)
+        assert p.g.targets.score == std.num.min(k.to_u32() + 1, 10) * 10
+    }
+    p.run(90)
+    assert p.g.drill.phase == .Done && p.g.drill.medal == 3 && p.g.drill.shots == 10
+    assert p.g.targets.holes.len() == 90 && p.g.drill.best[4] == 100.0 && p.g.streak == 10
+    p.g.targets.fresh_paper()
+    p.run(3)
+    assert p.g.drill.worth == 100 && p.g.drill.best[4] == 100.0
+    assert ring_at(RING, 0.0, 0.0) == 10 && ring_at(10.0 * RING, 0.0, 0.0) == 1
+}
+
+test "a sky miss ends a streak and crossing shots count in firing order" {
+    let p = player(bxr.abi.MODE_VR)
+    let at = p.g.targets.paper().pos
+    p.snipe(at)
+    let rng = p.g.rng
+    let r = p.g.guns[0].arm.round
+    r.spread = 0.0
+    p.g.flight.fire(r, v3(0.0, 2.0, -4.0), math.Vec3.Y, math.Vec3.ZERO, 1.0, mut rng)
+    p.run(15)
+    assert p.g.streak == 0 && p.g.longest == 1
+    p.g.flight.fire(r, at.add(v3(0.0, 0.0, 12.0)), math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+    let near = p.g.targets.gongs[0].middle()
+    p.snipe(near)
+    p.run(20)
+    assert p.g.streak == 2 && p.g.longest == 2
+}
+
+test "one barrel starts a delayed pair and scores a single hit" {
+    let p = player(bxr.abi.MODE_VR)
+    let at = p.g.targets.barrels[1].middle()
+    p.snipe(at)
+    assert !p.g.targets.barrels[1].there() && p.g.targets.barrels[3].there() && p.g.targets.barrels[3].fuse > 0.0
+    p.run(20)
+    assert !p.g.targets.barrels[3].there() && p.g.targets.barrels[0].there() && p.g.targets.barrels[2].there()
+    assert p.g.streak == 1 && p.g.targets.standing() == 9
+    p.run(720)
+    assert p.g.targets.barrels[1].there() && p.g.targets.barrels[3].there()
+}
+
+test "tracking blips keep a grip, an outage pauses rush, held buttons never fire on return" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    p.g.begin(mut p.w, .Rush)
+    p.wait_for_it()
+    p.run(24)
+    let now = p.g.drill.t
+    let before = p.f.hands
+    for i in 0..2u64 { p.f.hands[i].kind = bxr.abi.HAND_NONE; p.f.hands[i].tracked = 0; p.f.hands[i].squeeze = 0.0; p.put(i, bxr.input.Pose.IDENTITY) }
+    p.run(3)
+    assert p.g.hands[1].has == .Gun && p.g.hands[1].now.palm.pos.distance(before[1].grip.pos) < 0.001
+    assert p.g.drill.t == now
+    p.f.hands = before
+    p.f.hands[1].trigger = 1.0
+    p.run(16)
+    assert p.g.fired == 0 && p.g.hands[1].has == .Gun && p.g.drill.t > now
+    p.f.hands[1].trigger = 0.0
+    p.run(4)
+    p.shoot(1)
+    assert p.g.fired == 1
+    let lost = p.g.drill.t
+    for i in 0..2u64 { p.f.hands[i].tracked = 0 }
+    p.run(900)
+    assert p.g.drill.phase == .Run && p.g.drill.missed == 0 && p.g.drill.t == lost
+    assert p.g.hands[1].has == .Nothing
+    p.f.hands = before
+    p.run(10)
+    assert p.g.drill.t > lost && p.g.hands[1].has == .Nothing
+}
+
+test "Rush gives one point per plate through gold and resets on the sign" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    p.g.begin(mut p.w, .Rush)
+    p.wait_for_it()
+    for n in 1..31u32 {
+        for _ in 0..80u64 {
+            p.frame()
+            let found = false
+            for i in 0..6u64 {
+                if p.g.targets.plates[i].left == 0.0 || p.g.targets.plates[i].down > 0.0 { continue }
+                let at = p.g.targets.plates[i].at
+                if n == 1 {
+                    // Two simultaneous contacts with the same disc.
+                    let rng = p.g.rng
+                    p.g.flight.fire(p.g.guns[0].arm.round, at.add(v3(0.0, 0.0, 4.0)), math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+                }
+                p.snipe(at)
+                found = true
+                break
+            }
+            if found { break }
+        }
+        assert p.g.drill.down == n && p.g.drill.missed == 0
+    }
+    p.run(700)
+    assert p.g.drill.phase == .Done && p.g.drill.missed == 3
+    assert p.g.drill.medal == 3 && p.g.drill.best[5] == 30.0
+    let streak = p.g.streak
+    p.snipe(SIGN)
+    assert p.g.drill.task == .Rush && p.g.drill.phase == .Wait
+    assert p.g.drill.down == 0 && p.g.drill.missed == 0 && p.g.drill.medal == 0 && p.g.streak == streak
+}
+
+test "a later pellet improves the ring, even across frames" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.begin(mut p.w, .Paper)
+    p.wait_for_it()
+    let r = p.g.guns[2].arm.round
+    r.spread = 0.0
+    let rng = p.g.rng
+    let at = p.g.targets.paper().pos
+    p.g.flight.fire(r, at.add(v3(0.14, 0.0, 1.0)), math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+    p.g.flight.bullets[0].pos = at.add(v3(0.0, 0.0, 11.0))
+    p.g.drill.shot()
+    p.frame()
+    assert p.g.drill.worth == 5 && p.g.targets.holes.len() == 8
+    p.run(6)
+    assert p.g.drill.worth == 10 && p.g.targets.score == 10 && p.g.targets.holes.len() == 9
+    assert p.g.streak == 1
+}
+
+test "the paint follows a falling plate, warns before it falls and resets with the target" {
+    let p = player(bxr.abi.MODE_VR)
+    let disc = p.g.targets.plates[0].disc
+    let face = p.g.targets.plates[0].face
+    let white = p.w.color(face)
+    assert white != p.w.color(disc)
+    p.g.targets.plates[0].left = 0.4
+    p.frame()
+    assert p.w.color(face) != white
+    p.snipe(p.g.targets.plates[0].at)
+    for _ in 0..24u64 {
+        p.frame()
+        let offset = p.w.pos(face).sub(p.w.pos(disc))
+        assert offset.dot(p.w.rot(disc).mul_vec3(math.Vec3.Y)) > 0.009
+        assert p.w.rot(face) == p.w.rot(disc)
+    }
+    assert p.g.targets.plates[0].down == 1.0 && p.w.color(face) == white
+    p.g.targets.raise()
+    p.run(50)
+    assert p.g.targets.plates[0].up() && p.w.color(face) == white
+    for i in 0..p.g.targets.gongs.len() {
+        let gong = p.g.targets.gongs[i]
+        assert p.w.pos(gong.face).sub(gong.middle()).dot(gong.facing()) >= 0.010
+        assert p.w.color(gong.face) == white
+    }
 }
