@@ -8,15 +8,19 @@ import { findChrome } from '../../tools/live/browse/chrome.mjs';
 import { ENGINES } from '../../tools/live/browse/browser.mjs';
 import { startSite } from '../fakes/site.mjs';
 import { spot, startWorld, until, wait } from './browse-kit.mjs';
+import { wait as patience } from './browser.mjs';
 
 const skip = findChrome() ? false : 'Google Chrome is not installed';
 let site, w, page, bridge;
 const title = () => page.evaluate(() => app.live.browse.page.title);
 const aim = (x, y) => page.evaluate((to) => me.aim('right', to), spot(x, y));
 const press = (button) => page.evaluate((b) => me.press('right', b), button);
+// A port or line number in an exception's stack can also contain 401.
+const unexpected = (error) => !/401|data:,/.test(error.split('\n', 1)[0]);
 const go = async (path) => {
   await page.evaluate((to) => app.live.browse.show(to), site.url + path);
-  await until(() => page.evaluate((to) => app.live.browse.page.address === to && !app.live.browse.page.loading, site.url + path), `the page at ${path}`);
+  await until(() => page.evaluate((to) => app.live.browse.page.address === to && !app.live.browse.page.loading, site.url + path),
+    `the page at ${path}`, patience(20_000) / 1000);
 };
 
 /** In the page: where in the world the sheet with the page on it was drawn. */
@@ -468,7 +472,7 @@ test('it closes, gives the hands back, and has left no error behind', { skip }, 
   await page.evaluate(() => app.live.browse.close());
   await until(() => !bridge.browse.open && page.evaluate(() => !app.live.browse.shown), 'it is gone');
   assert.equal(await page.evaluate(() => app.reading), false);
-  assert.deepEqual(w.errors.filter((e) => !/401|data:,/.test(e)), []);
+  assert.deepEqual(w.errors.filter(unexpected), []);
 });
 
 test('pinned, it keeps its place in every picture while the person walks and turns', { skip }, async () => {
@@ -494,6 +498,6 @@ test('pinned, it keeps its place in every picture while the person walks and tur
     });
     assert.ok(far.walked > 0.3 && far.turned > 0.03, JSON.stringify(far));
     assert.ok(far.worst < 0.002, JSON.stringify(far));
-    assert.deepEqual(other.errors.filter((e) => !/401|data:,/.test(e)), []);
+    assert.deepEqual(other.errors.filter(unexpected), []);
   } finally { await other.close(); }
 });

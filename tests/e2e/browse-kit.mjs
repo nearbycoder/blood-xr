@@ -57,7 +57,7 @@ export async function startWorld({ site, headset = true, experience = 'hello', b
   const page = await tab.newPage();
   const errors = [];
   try {
-    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('pageerror', (e) => errors.push(e.stack || e.message));
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     await page.goto(`${bridge.addresses[0]}/demos/${experience}/#pair=${bridge.pairing.link()}`);
     await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 60_000 });
