@@ -57,6 +57,9 @@ pub struct Game {
     chose: [bool; 2]
     /// A press used by a menu or a coffin must end before it can fire a new gun.
     release: [bool; 2] = [false; 2]
+    /// Missing hands wait for a tracked release. A pointer-only headset never arms this timer.
+    missing: [bool; 2] = [false; 2]
+    away: f32 = -1.0
     ringer: Option<u64>
     ring_t: f32
     /// How many parts of the ringer are beaten, all he can take, and what he had when this peal began.
@@ -72,6 +75,9 @@ pub struct Game {
     /// Orders filled on all nights, one bit each, and how many were put down in all.
     orders: u32
     buried: u32
+    /// This night's part of the lifetime total, and whether it beat the previous best.
+    counted: u32 = 0
+    record: bool = false
     fresh: u32
     /// Orders were filled that no later visit would know of yet.
     unsaved: bool
@@ -82,6 +88,8 @@ pub struct Game {
     empty: [bool; 2] = [false; 2]
     was_blazing: bool
 
+    rounds: [Lettering; 2]
+    told_rounds: [u32; 2] = [NOTHING; 2]
     score: Lettering
     times: Lettering
     bonus: Bonus
@@ -109,6 +117,7 @@ const PAGE_BACK: f32 = 1.05
 const COFFIN: u32 = 1000
 /// How far what comes for the player carries, in metres. They rise up to 19 m away.
 const FAR: f32 = 3.0
+const MAX_DEAD: u64 = 22
 /// Seconds the ringer walks, and seconds he rings.
 const WALKS: f32 = 6.5
 const RINGS: f32 = 3.6
@@ -120,20 +129,24 @@ const RED: u32 = 0xff4a2c
 // ── Setup ──────────────────────────────────────────────────────────────────────────────────────
 
 pub fn setup(mut w: bxr.World) -> Game {
+    w.saves_late()
     w.env.exposure = 1.2
     let arms = bxr.arms.Arms.new(mut w)
-    let horde = bxr.arms.Horde.new(mut w, 22)
+    let horde = bxr.arms.Horde.new(mut w, MAX_DEAD)
     horde.carries = FAR
     let place = Place.new(mut w, mut arms)
     horde.scores = false
     arms.space = true
     arms.by_hand = 1.7
+    arms.count = false
     let bones = Bones.new(mut w)
     let menu = Menu.new(mut w)
     let ui = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let here = bxr.input.Pose.IDENTITY
     let style = bxr.ui.TextStyle { size: 0.1, color: BONE_WHITE, align: .Center, anchor: .Middle }
     // With room for the longest words they will hold, so that nothing grows during play.
+    let small = bxr.ui.TextStyle { size: 0.017, ..style }
+    let rounds = [Lettering.new(mut w, ui, small, 2), Lettering.new(mut w, ui, small, 2)]
     let score = Lettering.new(mut w, ui, style, 9)
     let times = Lettering.new(mut w, ui, bxr.ui.TextStyle { color: AMBER, ..style }, 2)
     let bonus = Bonus { shown: (.None, 0), earned: (.None, 0), words: Lettering.new(mut w, ui, bxr.ui.TextStyle { size: 0.048, color: AMBER, ..style }, 22) }
@@ -163,13 +176,17 @@ pub fn setup(mut w: bxr.World) -> Game {
         tracker: bxr.input.Tracker.new(), loco, arms, horde, place, menu, mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
         hurt: bxr.interact.Shade.new(mut w), sore: 0.0, mercy: 0.0, used: [9999; 8], next_used: 0, idle: 0.2, phase: .Break, chose: [false; 2], ringer: .None, ring_t: 0.0
         part: 0, whole: 1.0, peal: 0.0, bones, hits: bxr.play.Impact.new(16.0, 5.0), dread: [0.0; 2], steps: 0.0, orders: 0, buried: 0, fresh: 0, unsaved: false, handy: false, told_load: 0, silver: [false; 2], was_blazing: false
-        score, times, bonus, big, title, line, said: 0.0, told: (NOTHING, 0), swell: 0.0, shown_score: 0.0, bar, tune: 99, heart: 0.0, rng: bxr.anim.Rng.new(11)
+        rounds, score, times, bonus, big, title, line, said: 0.0, told: (NOTHING, 0), swell: 0.0, shown_score: 0.0, bar, tune: 99, heart: 0.0, rng: bxr.anim.Rng.new(11)
     }
 }
 
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if w.must_save() {
+        save_run(mut g, mut w)
+        if f.dt == 0.0 { return }
+    }
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
@@ -188,9 +205,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.gift = [.None; 2]
     let flat = f.mode == bxr.abi.MODE_FLAT
     hang_menu(mut g, mut w, f)
-    if g.pause.asked(g.tracker, f) is .Some(on) { set_paused(mut g, mut w, on) }
-    if g.pause.step(dt) is .Some(n) { count_down(mut g, mut w, n) }
-    let still = g.pause.still()
+    let stop = lost_both(mut g, f, dt)
+    let asked = g.pause.asked(g.tracker, f)
+    if stop {
+        if !g.pause.on { set_paused(mut g, mut w, true) }
+    } else if asked is .Some(on) { set_paused(mut g, mut w, on) }
+    // The headset's own menu stops time without opening the game's pause panel.
+    if dt > 0.0 { if g.pause.step(dt) is .Some(n) { count_down(mut g, mut w, n) } }
+    let still = g.pause.still() || dt == 0.0
 
     guns(mut g, mut w, f, still)
     let act = g.menu.step(mut w, rays(g, f), f.head.pos, f.blend, !flat, dt)
@@ -203,11 +225,17 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let now = g.hits.step(mut w, dt, goal, still)
     g.arms.pace = if still { 0.0 } else { g.hits.pace.rate }
 
-    if g.stage == .Playing && !still { run(mut g, mut w, f, dt, now) } else if g.stage == .Menu { wander(mut g, dt) }
+    if g.stage == .Playing && !still { run(mut g, mut w, f, dt, now) } else if g.stage == .Menu && !still { wander(mut g, dt) }
     let eye = if g.stage == .Menu { home_at(g, v3(15.0, 1.6, -11.0)) } else { f.head.pos }
-    if g.stage == .Playing && now > 0.0 { approach(mut g.horde, f, g.home, now) }
-    g.horde.step(mut w, mut g.arms, eye, now)
-    let caught = g.bones.step(mut w, mut g.arms, mut g.horde, f, if g.night.gentle { 7.0 } else { 4.4 }, if g.night.gentle { 1.45 } else { 1.0 }, now)
+    // A zero step can still start a swing at a head that leaned in to read the menu.
+    // Keep the bodies too, so the first shot after the count sees the same targets.
+    // Restart clears the pause above and must redraw the empty yard this frame.
+    let caught = Caught {}
+    if !g.pause.still() && dt > 0.0 {
+        if g.stage == .Playing && now > 0.0 { approach(mut g.horde, f, g.home, now) }
+        g.horde.step(mut w, mut g.arms, eye, now)
+        caught = g.bones.step(mut w, mut g.arms, mut g.horde, f, if g.night.gentle { 7.0 } else { 4.4 }, if g.night.gentle { 1.45 } else { 1.0 }, now)
+    }
     if g.stage == .Menu { for i in 0..g.horde.dead.len() {
         // Out of sight in the mist by the vault.
         let d = g.horde.dead[i]
@@ -226,14 +254,15 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     dread(mut g, mut w, f, if still { 0.0 } else { dt })
 
-    g.place.hour += (g.night.passed() * (if g.stage == .Menu { 0.0f32 } else { 1.0 }) - g.place.hour) * (1.0 - std.f32.exp(-dt * 0.5))
+    let elapsed = if still { 0.0 } else { dt }
+    g.place.hour += (g.night.passed() * (if g.stage == .Menu { 0.0f32 } else { 1.0 }) - g.place.hour) * (1.0 - std.f32.exp(-elapsed * 0.5))
     let day: f32 = if g.stage != .Menu && g.night.phase == .Dawn { 1.0 } else { 0.0 }
-    g.place.dawn += std.f32.clamp(day - g.place.dawn, -dt * 0.8, dt * 0.24)
+    g.place.dawn += std.f32.clamp(day - g.place.dawn, -elapsed * 0.8, elapsed * 0.24)
     let lives = if g.stage == .Menu { LIVES } else { g.night.lives }
     let burning = g.stage == .Playing && g.night.blaze > 0.0 && !g.night.over()
     g.arms.bursts = if burning { 1.5 } else { 0.0 }
-    g.place.feel(if g.stage == .Menu { mood(1) } else { mood(g.night.hour) }, if burning { 1.0 } else { 0.0 }, dt)
-    g.arms.fx.lamp = g.place.step(mut w, f.head.pos, g.home, lives, dt)
+    g.place.feel(if g.stage == .Menu { mood(1) } else { mood(g.night.hour) }, if burning { 1.0 } else { 0.0 }, elapsed)
+    g.arms.fx.lamp = g.place.step(mut w, f.head.pos, g.home, lives, elapsed, g.horde.dead)
     for i in 0..3u64 {
         if !g.place.opened[i] { continue }
         let at = home_at(g, gun_place(i))
@@ -244,9 +273,10 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     g.arms.points.shown = !g.menu.up()
     g.arms.draw(mut w, f)
+    show_rounds(mut g, mut w, f.head.pos)
     draw_words(mut g, mut w, f, dt)
     feel(mut g, mut w, f, dt)
-    move_player(mut g, mut w, f)
+    if !still { move_player(mut g, mut w, f) }
 }
 
 priv fn home_at(g: Game, p: math.Vec3) -> math.Vec3 { g.home.point(p) }
@@ -256,9 +286,10 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let first = g.mode == 99
     g.mode = f.mode
     g.blend = f.blend
+    g.away = -1.0
+    g.missing = [false; 2]
     g.placed = false
     if first { recall(mut g, mut w) }
-    if g.stage == .Playing && g.night.score > 0 { let _ = keep_best(mut g, mut w) }
     to_menu(mut g, mut w)
 }
 
@@ -365,23 +396,32 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
 
 priv fn best_of(n: Night) -> u64 { (if n.endless { 2u64 } else { 0 }) + if n.gentle { 1 } else { 0 } }
 
-/// Keeps this night's score if it is the best. Says whether it was.
-priv fn keep_best(mut g: Game, mut w: bxr.World) -> bool {
+/// A pause, a change of display and the host's last frame can all precede the same result.
+priv fn save_run(mut g: Game, mut w: bxr.World) {
+    if g.stage != .Playing { return }
+    keep_orders(mut g, mut w)
+    if g.night.kills > g.counted {
+        g.buried = std.num.min(g.buried + (g.night.kills - g.counted), 99_999_999)
+        g.counted = g.night.kills
+        w.save("buried", "${g.buried}")
+    }
     let i = best_of(g.night)
-    if g.night.score <= g.best[i] { return false }
+    if g.night.score <= g.best[i] { return }
+    g.record = true
     g.best[i] = g.night.score
     w.save(KEYS[i], "${g.night.score}")
     g.menu.show_bests(mut w, g.best)
-    true
 }
 
 // ── A night ────────────────────────────────────────────────────────────────────────────────────
 
 fn to_menu(mut g: Game, mut w: bxr.World) {
+    save_run(mut g, mut w)
     g.stage = .Menu
     g.pause.clear()
     g.idle = 0.0
     g.hits.reset()
+    g.hits.pulses = bxr.play.Pulses.new()
     g.said = 0.0
     g.mercy = 0.0
     g.fresh = 0
@@ -400,7 +440,7 @@ fn to_menu(mut g: Game, mut w: bxr.World) {
 }
 
 fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, endless: bool) {
-    if g.stage == .Playing && g.night.score > 0 { let _ = keep_best(mut g, mut w) }
+    save_run(mut g, mut w)
     g.nights += 1
     // Different every time, also after the page is opened again.
     g.night = Night.new(endless, g.set.gentle, g.nights * 7919 + (g.time * 1000.0).to_u64())
@@ -422,6 +462,9 @@ fn start(mut g: Game, mut w: bxr.World) {
     g.stage = .Playing
     g.pause.clear()
     g.hits.reset()
+    g.hits.pulses = bxr.play.Pulses.new()
+    g.counted = 0
+    g.record = false
     g.ending = 0.0
     g.mercy = 0.0
     g.sore = 0.0
@@ -466,7 +509,8 @@ pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     if g.stage != .Playing || g.night.over() { return }
     if on {
         g.pause.stop()
-        keep_orders(mut g, mut w)
+        g.hits.pulses = bxr.play.Pulses.new()
+        save_run(mut g, mut w)
         g.big.show(mut w, false)
         g.line.show(mut w, false)
         g.menu.open(mut w, .Pause)
@@ -485,16 +529,15 @@ priv fn count_down(mut g: Game, mut w: bxr.World, n: u32) {
 }
 
 fn finish(mut g: Game, mut w: bxr.World) {
-    let better = keep_best(mut g, mut w)
+    save_run(mut g, mut w)
+    let better = g.record
     g.stage = .Over
     g.pause.clear()
+    g.hits.pulses = bxr.play.Pulses.new()
     g.said = 0.0
     g.big.show(mut w, false)
     g.line.show(mut w, false)
     let share = if g.arms.shots == 0 { 0 } else { std.num.min(g.arms.struck * 100 / g.arms.shots, 100) }
-    g.buried = std.num.min(g.buried + g.night.kills, 99_999_999)
-    w.save("buried", "${g.buried}")
-    keep_orders(mut g, mut w)
     g.bones.clear()
     g.menu.show_orders(mut w, g.orders, g.fresh, g.buried)
     g.menu.show_result(mut w, g.night, g.best[best_of(g.night)], better, share)
@@ -696,23 +739,21 @@ priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, caught: Caught
                 let gain = g.night.kill(n.kind, head, n.far)
                 count_kill(mut g, n)
                 if burst { along += 1 }
-                let big = 0.95 + 0.11 * gain.times.to_f32() + if head { 0.45 } else { 0.0 }
-                let tone = if n.kind == .Ringer { AMBER } else if head { RED } else if gain.times >= 3 { AMBER } else { BONE_WHITE }
-                g.arms.points.count(mut w, n.at.add(v3(0.0, 0.25, 0.0)), if head { "Headshot " } else if n.torn { "In pieces " } else { "" }, gain.points, if n.kind == .Ringer { 3.2 } else { big + if n.torn { 0.3 } else { 0.0 } }, tone)
+                show_kill(mut g, mut w, f, n, gain)
                 // Time catches on what mattered, and the hand feels it after the kick.
                 let mattered = head || n.torn
-                g.hits.volume = g.arms.volume
                 g.hits.hit(mut w, bxr.play.Hit {
                     at: n.at, hard: 1.0, heavy: .Some(0.2), hand: n.hand.to_u32(), wait: 0.085, times: if mattered { 2 } else { 1 }, hold: if mattered { 0.76 } else { 0.0 }
-                    sound: bxr.abi.SND_IMPACT, gain: if mattered { 0.75 } else { 0.45 }, pitch: if head { 0.38 } else { 0.30 }
                 })
+                // Let the finishing blow carry farther than a glancing hit.
+                w.sound(bxr.abi.SND_IMPACT, n.at, (if mattered { 0.72 } else { 0.45 }) * g.arms.volume, if head { 0.62 } else { 0.49 }, FAR)
                 if n.hand < 2 { felt[n.hand] = true }
                 if gain.blaze { kindle(mut g, mut w) }
                 g.swell = 1.0
                 // Every kill in a chain sounds a step higher.
                 let step = smaller(gain.chain.to_f32() - 1.0, 14.0)
                 // As loud from the far end of the yard as from near by, or the shots drown it.
-                w.sound(bxr.abi.SND_CHIME, n.at, (if head { 0.25 } else { 0.16 }) * g.arms.volume, 0.75 * std.f32.exp2(step / 12.0), 40.0)
+                w.sound(bxr.abi.SND_CHIME, n.at, (if head { 0.38 } else { 0.26 }) * g.arms.volume, 0.75 * std.f32.exp2(step / 12.0), 40.0)
                 if head { g.arms.fx.sparks(n.at, math.Vec3.Y, 10, 3.2, v3(1.0, 0.45, 0.18)) }
                 if !gain.blaze { cheer(mut g, mut w, gain.chain) }
                 if n.kind == .Ringer { fell(mut g, mut w, n.at) }
@@ -766,7 +807,9 @@ priv fn burn(mut g: Game, mut w: bxr.World) {
             h.loading = 0.0
             g.arms.held[i] = h
             // The barrels themselves burn.
-            if g.rng.unit() < 0.35 { g.arms.fx.glow(g.arms.muzzle(i), v3(g.rng.range(-0.1, 0.1), 0.8, 0.0), 0.026, 0.02, 0.24, v3(0.85, 0.26, 0.05)) }
+            if g.arms.grips[i].live && g.rng.unit() < 0.35 {
+                g.arms.fx.glow(g.arms.muzzle(i), v3(g.rng.range(-0.1, 0.1), 0.8, 0.0), 0.026, 0.02, 0.24, v3(0.85, 0.26, 0.05))
+            }
         }
     } else if g.was_blazing { w.sound(bxr.abi.SND_FAIL, home_at(g, v3(0.0, 1.4, -1.0)), 0.35 * g.arms.volume, 1.3) }
     g.was_blazing = on
@@ -802,24 +845,23 @@ priv fn keep_orders(mut g: Game, mut w: bxr.World) {
     if g.handy { w.save("loads by hand", "1") }
 }
 
-/// Orders are filled the moment they are.
+/// Pay every open order on the shot that fills it, even if the player leaves on that shot.
 priv fn fill_orders(mut g: Game, mut w: bxr.World) {
-    // One after the other, or nobody could read them.
-    if g.night.time < g.bonus.order_until { return }
-    for o in open_orders(g.orders | g.fresh) {
+    let points = 0u32
+    for o in open_orders(g.orders) {
         let i = o ?? continue
         if !g.night.filled(i) { continue }
         g.fresh |= 1u32 << i.to_u32()
         g.orders |= 1u32 << i.to_u32()
-        g.unsaved = true
-        g.night.score += FILLED
-        // An unhurt hour can complete an order. Let both amounts be read.
-        g.bonus.order_until = larger(g.night.time, g.bonus.until) + 1.6
-        w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.6 * g.arms.volume, 1.33)
-        w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.5 * g.arms.volume, 1.68)
-        if filled(g.orders).to_u64() == ORDERS { gild(g, mut w) }
-        return
+        points += FILLED
     }
+    if points == 0 { return }
+    g.unsaved = true
+    g.night.score += points
+    g.bonus.orders(points, g.night.time)
+    w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.6 * g.arms.volume, 1.33)
+    w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.5 * g.arms.volume, 1.68)
+    if filled(g.orders).to_u64() == ORDERS { gild(g, mut w) }
 }
 
 /// Whoever is near and out of sight reddens that edge of the view, and is heard walking.
@@ -841,15 +883,20 @@ priv fn dread(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
             if far < near { near = far; who = .Some(i) }
         }
     }
-    let beat = 0.80 + 0.20 * std.f32.sin(g.time * 9.0)
-    for s in 0..2u64 { g.dread[s] = bxr.anim.damp(g.dread[s], goal[s], if goal[s] > g.dread[s] { 8.0 } else { 4.0 }, dt) }
+    let beat = if g.pause.still() { 0.0 } else { 0.80 + 0.20 * std.f32.sin(g.time * 9.0) }
+    for s in 0..2u64 {
+        let was = g.dread[s]
+        g.dread[s] = bxr.anim.damp(was, goal[s], if goal[s] > was { 8.0 } else { 4.0 }, dt)
+        // One warning on that side as someone comes close, before the blow on both hands.
+        if was < 0.70 && g.dread[s] >= 0.70 && !g.missing[s] && g.tracker.hands[s].source == .Controller { w.haptic(s.to_u32(), 0.43, 55.0) }
+    }
     g.place.warn(mut w, f.head, [g.dread[0] * beat, g.dread[1] * beat])
     g.steps -= dt
     if who is .Some(i) { if g.steps <= 0.0 && dt > 0.0 {
         g.steps = if near < 3.0 { 0.34 } else { 0.52 }
         let d = g.horde.dead[i]
-        g.arms.say(mut w, bxr.arms.S_FALL, d.pos.add(v3(0.0, 0.2, 0.0)), 1.0, 1.7)
-        if g.rng.unit() < 0.35 { g.arms.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 1.0, 0.9) }
+        g.arms.say(mut w, bxr.arms.S_FALL, d.pos.add(v3(0.0, 0.2, 0.0)), 0.90, 1.7, FAR)
+        if g.rng.unit() < 0.35 { g.arms.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 0.85, 0.9, FAR) }
     } }
 }
 
@@ -1139,7 +1186,8 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         } else {
             // Beside the moon, like something carved into the sky. In a room it hangs nearer.
             let room = g.mode == bxr.abi.MODE_AR
-            let at = home_at(g, if room { v3(0.95, g.eye + 0.55, -2.6) } else { v3(4.3, 4.3, -8.4) })
+            // Leave a line above a six-digit score for the warning at the bell.
+            let at = home_at(g, if room { v3(1.05, g.eye + 0.95, -2.6) } else { v3(4.7, g.eye + 3.18, -8.4) })
             let rot = bxr.ui.facing(at, eye)
             let size: f32 = if room { 1.6 } else { 6.5 }
             score_line(mut g, mut w, bxr.input.Pose { pos: at, rot }, size, kick, left, extra, false)
@@ -1194,7 +1242,7 @@ priv fn feel(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     g.sore = larger(g.sore - dt * 1.5, 0.0)
     let narrow = if g.sore > 0.0 { smaller((1.0 - g.sore) * 12.0, 1.0) * g.sore * 0.85 } else { 0.0 }
     g.hurt.step(mut w, f.head, narrow, false, dt)
-    if g.stage != .Playing || g.night.lives != 1 || g.pause.on || g.night.over() { return }
+    if dt <= 0.0 || g.stage != .Playing || g.night.lives != 1 || g.pause.still() || g.night.over() { return }
     g.heart -= dt
     if g.heart <= 0.0 {
         g.heart = 0.85

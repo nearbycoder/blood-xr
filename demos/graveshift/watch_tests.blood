@@ -1,0 +1,428 @@
+namespace graveshift
+
+fn pulses(s: bxr.stage.Stage, hand: u32, ms: f32) -> u32 {
+    let n = 0u32
+    for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if s.events[at] == bxr.abi.EVENT_HAPTIC && s.events[at + 1] == hand && s.events[at + 3] == ms.to_bits() { n += 1 }
+    }
+    n
+}
+
+test "a lost gun stops immediately and waits for a fresh pull while the other fires" {
+    for i in 0..2u64 {
+        for disconnected in [true, false] {
+            let p = player(bxr.abi.MODE_VR, 1.6)
+            press(mut p, .PlayNight)
+            p.g.arms.give(i, .Machine)
+            trigger(mut p, i, true)
+            frame(mut p)
+            assert p.g.arms.shots == 1
+            let hand = p.f.hands[i]
+            if disconnected { p.f.hands[i].kind = bxr.abi.HAND_NONE }
+            p.f.hands[i].tracked = 0
+            for _ in 0..12u64 {
+                frame(mut p)
+                assert p.g.arms.shots == 1 && p.s.heard(bxr.abi.EVENT_HAPTIC, i.to_u32()) == 0
+            }
+            fire_at(mut p, 1 - i, v3(0.0, 4.0, -3.0))
+            assert !p.g.pause.still() && p.g.arms.shots == 2
+            p.f.hands[i] = hand
+            for _ in 0..24u64 { frame(mut p) }
+            assert p.g.arms.shots == 2 && p.g.arms.held[i].rounds == 31
+            trigger(mut p, i, false)
+            for _ in 0..8u64 { frame(mut p) }
+            fire_at(mut p, i, v3(0.0, 4.0, -3.0))
+            assert p.g.arms.shots == 3
+        }
+    }
+}
+
+test "hellfire has no floating embers where a gun disappeared" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    p.g.night.blaze = 3.0
+    for i in 0..2u64 { p.f.hands[i].tracked = 0 }
+    p.g.arms.fx.glows.clear()
+    for _ in 0..18u64 { frame(mut p) }
+    assert p.g.night.blaze > 0.0 && !p.g.pause.on
+    assert p.g.arms.fx.glows.live() == 0
+    p.f.hands[0].tracked = bxr.abi.TRACKED_AIM
+    for _ in 0..18u64 { frame(mut p) }
+    assert p.g.arms.fx.glows.live() > 0
+}
+
+test "a short gap in both hands is forgiven and a longer one pauses until resumed" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    for _ in 0..270u64 { frame(mut p) }
+    let hands = p.f.hands
+    for i in 0..2u64 { p.f.hands[i].kind = bxr.abi.HAND_NONE }
+    for _ in 0..15u64 { frame(mut p) }
+    assert !p.g.pause.on
+    p.f.hands = hands
+    frame(mut p)
+    for i in 0..2u64 { p.f.hands[i].tracked = 0 }
+    for _ in 0..40u64 { frame(mut p) }
+    assert p.g.pause.on && p.g.menu.screens.screen == .Pause
+    let time = p.g.night.time
+    p.f.hands = hands
+    point(mut p, 1, button(p, .Resume).add(v3(0.0, 0.07, 0.0)))
+    trigger(mut p, 1, true)
+    for _ in 0..60u64 { frame(mut p) }
+    assert p.g.pause.on && p.g.night.time == time
+    press(mut p, .Resume)
+    assert !p.g.pause.on && p.g.pause.still()
+    for _ in 0..210u64 { frame(mut p) }
+    assert !p.g.pause.still() && p.g.night.time > time
+}
+
+test "a paused yard keeps its coffin shut and leaves the count-in to the beat" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.orders = 7
+    press(mut p, .PlayNight)
+    assert !p.g.place.offers(1)
+    p.g.hits.pulses.add(1, 1.0, 35.0, 0.08)
+    set_paused(mut p.g, mut p.w, true)
+    let buzz = 0u32
+    for _ in 0..155u64 {
+        frame(mut p)
+        // The menu itself can give a 12 ms tick as the hand lands on a button.
+        buzz += p.s.heard(bxr.abi.EVENT_HAPTIC, 1) - pulses(p.s, 1, 12.0)
+    }
+    assert !p.g.place.offers(1) && buzz == 0
+    p.g.night.lives = 1
+    set_paused(mut p.g, mut p.w, false)
+    let beats = 0u32
+    for _ in 0..180u64 {
+        frame(mut p)
+        beats += p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_BEAT)
+    }
+    assert beats == 3 && !p.g.place.offers(1)
+    for _ in 0..150u64 { frame(mut p) }
+    assert p.g.place.offers(1)
+}
+
+test "leaning toward a paused walker cannot start its swing" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 2)
+    let i = p.g.horde.raise(.Walker, v3(0.0, 0.0, -3.0), p.f.head.pos) ?? { assert false; return }
+    for _ in 0..250u64 {
+        frame(mut p)
+        if p.g.horde.dead[i].state == .Coming { break }
+    }
+    assert p.g.horde.dead[i].state == .Coming
+    set_paused(mut p.g, mut p.w, true)
+    let pos = p.g.horde.dead[i].pos
+    bxr.stage.look(mut p.f, bxr.input.Pose { pos: pos.add(v3(0.0, 1.6, 1.3)), rot: math.Quat.IDENTITY })
+    for _ in 0..60u64 { frame(mut p) }
+    assert p.g.horde.dead[i].state == .Coming && p.g.horde.dead[i].pos == pos
+}
+
+test "a headset menu holds the next grave, strike and heartbeat until time resumes" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 2)
+    let i = p.g.horde.raise(.Walker, v3(0.0, 0.0, -3.0), p.f.head.pos) ?? { assert false; return }
+    for _ in 0..250u64 {
+        frame(mut p)
+        if p.g.horde.dead[i].state == .Coming { break }
+    }
+    assert p.g.horde.dead[i].state == .Coming
+    let pos = p.g.horde.dead[i].pos
+    bxr.stage.look(mut p.f, bxr.input.Pose { pos: pos.add(v3(0.0, 1.6, 1.3)), rot: math.Quat.IDENTITY })
+    p.g.night.lives = 1
+    p.g.night.call(1)
+    p.f.dt = 0.0
+    for _ in 0..6u64 {
+        frame(mut p)
+        assert p.g.horde.dead[i].state == .Coming
+        assert p.g.night.owed == 1
+        assert p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_BEAT) == 0
+        assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.arms.sounds[bxr.arms.S_EARTH]) == 0
+    }
+    p.f.dt = DT
+    frame(mut p)
+    assert p.g.horde.dead[i].state == .Striking && p.g.night.owed == 0
+    assert p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_BEAT) == 1
+    assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.arms.sounds[bxr.arms.S_EARTH]) == 1
+}
+
+priv fn eyes_drawn(p: Player) -> bool {
+    let eyes = p.w.find_material("dead eyes") ?? { assert false; return false }
+    for i in 0..p.s.out[bxr.abi.OUT_DRAWS].to_u64() {
+        let k = i * bxr.abi.DRAW_STRIDE
+        if p.s.draws[k + bxr.abi.DRAW_MATERIAL] == eyes.raw && p.s.draws[k + bxr.abi.DRAW_COUNT] > 0 { return true }
+    }
+    false
+}
+
+test "the first frame of a restart has nobody from the old night" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    quiet(mut p, 5)
+    let _ = p.g.horde.raise(.Walker, v3(0.0, 0.0, -4.0), p.f.head.pos)
+    for _ in 0..180u64 { frame(mut p) }
+    set_paused(mut p.g, mut p.w, true)
+    for _ in 0..45u64 { frame(mut p) }
+    assert eyes_drawn(p)
+    point(mut p, 1, button(p, .Restart))
+    for _ in 0..10u64 { frame(mut p) }
+    for i in 0..12u64 {
+        trigger(mut p, 1, i < 6)
+        frame(mut p)
+        if !p.g.pause.on { break }
+    }
+    assert !p.g.pause.on && p.g.night.hour == 1
+    assert !eyes_drawn(p)
+}
+
+test "pause, restart and the result save each kill once" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    press(mut p, .PlayNight)
+    let _ = p.g.night.kill(.Walker, true, 4.0)
+    set_paused(mut p.g, mut p.w, true)
+    assert p.w.saved("night") == .Some("250") && p.w.saved("buried") == .Some("1")
+    press(mut p, .Resume)
+    for _ in 0..200u64 { frame(mut p) }
+    let _ = p.g.night.kill(.Runner, false, 4.0)
+    set_paused(mut p.g, mut p.w, true)
+    press(mut p, .Restart)
+    assert p.g.night.score == 0 && p.g.best[0] == 430 && p.g.buried == 2
+    let _ = p.g.night.kill(.Walker, false, 4.0)
+    finish(mut p.g, mut p.w)
+    assert p.g.best[0] == 430 && p.w.saved("buried") == .Some("3")
+}
+
+test "leaving as Hellfire starts banks both orders even while the first is still on screen" {
+    for miss in [0u64, 2] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 2)
+        p.g.night.owed = 1
+        p.g.night.wait = 5.0
+        // Ten headshots and the first Hellfire can come two shots apart, or together.
+        let score = 0u32
+        for i in 0..12u64 {
+            score += p.g.night.kill(.Walker, i >= miss, 4.0).points
+            frame(mut p)
+        }
+        assert p.g.night.tally.blazes == 1 && p.g.night.heads >= 10
+        set_paused(mut p.g, mut p.w, true)
+        let _ = dbg((p.g.orders, p.g.fresh, p.g.night.score - score))
+        assert p.g.fresh == 3 && p.w.saved("orders") == .Some("3")
+        assert p.g.bonus.shown == (.Order, 2 * FILLED)
+        finish(mut p.g, mut p.w)
+        assert p.g.best[0] == score + 2 * FILLED && p.g.buried == 12
+    }
+}
+
+test "leaving for the host saves the right best and keeps the active score intact" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.w.restore("night", "800")
+    p.w.restore("buried", "100")
+    recall(mut p.g, mut p.w)
+    p.g.set.gentle = true
+    play(mut p.g, mut p.w, p.f, true)
+    let _ = p.g.night.kill(.Walker, true, 4.0)
+    p.g.set.gentle = false
+    p.f.dt = 0.0
+    for _ in 0..2u64 {
+        p.w.restore("@keep", "now")
+        frame(mut p)
+        assert p.w.saved("gentle endless") == .Some("250") && p.w.saved("buried") == .Some("101")
+        assert p.g.best == [800u32, 0, 0, 250] && p.g.night.score == 250 && p.g.stage == .Playing
+    }
+    let _ = p.g.night.kill(.Runner, false, 4.0)
+    p.f.mode = bxr.abi.MODE_FLAT
+    frame(mut p)
+    assert p.g.stage == .Menu && p.g.best[3] == 430 && p.w.saved("buried") == .Some("102")
+}
+
+@derive(Copy)
+priv struct Letter { at: math.Vec3, dark: bool }
+
+/// In draw order, after the frustum test.
+priv fn letters(p: Player) -> Vec<Letter> {
+    let out: Vec<Letter> = []
+    for d in 0..p.s.out[bxr.abi.OUT_DRAWS].to_u64() {
+        let k = d * bxr.abi.DRAW_STRIDE
+        let mat = bxr.MaterialId { raw: p.s.draws[k + bxr.abi.DRAW_MATERIAL] }
+        if p.w.material_at(mat).shade != bxr.abi.SHADE_TEXT { continue }
+        let start = p.s.draws[k + bxr.abi.DRAW_FIRST].to_u64()
+        for j in start..start + p.s.draws[k + bxr.abi.DRAW_COUNT].to_u64() {
+            let a = j * bxr.abi.INSTANCE_STRIDE
+            let at = v3(p.s.inst[a], p.s.inst[a + 1], p.s.inst[a + 2])
+            let red = p.s.inst[a + bxr.abi.INST_COLOR].to_bits() & 255
+            out.push(Letter { at, dark: red < 8 })
+        }
+    }
+    out
+}
+
+test "a burst on the page leaves just the latest hit below the Hellfire instructions" {
+    for aspect in [1.78f32, 0.50] {
+        let p = player(bxr.abi.MODE_FLAT, 1.6)
+        quiet(mut p, 2)
+        p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, aspect, 0.05, 300.0)
+        let ids = [0u64; 3]
+        for i in 0..3u64 {
+            let at = v3(i.to_f32() - 1.0, 0.0, -6.0)
+            ids[i] = p.g.horde.raise(.Walker, at, math.Vec3.ZERO) ?? { assert false; return }
+        }
+        for _ in 0..140u64 { frame(mut p) }
+        for _ in 0..9u64 { let _ = p.g.night.kill(.Walker, true, 5.0) }
+        for i in ids { fire_at(mut p, 1, p.g.horde.dead[i].joints[bxr.arms.HEAD]) }
+        assert p.g.night.kills == 12 && p.g.night.blaze > 0.0
+        assert p.g.arms.points.pops.live() == 1
+        // Between the barrels, clear of both the line of heads and the reload button.
+        let (_, tall) = p.f.half_view()
+        let low = if aspect < 1.0 { 0.56f32 } else { 0.78 }
+        let count = 0u32
+        for letter in letters(p) {
+            let at = p.w.rig.point_to_room(letter.at).sub(p.f.head.pos)
+            if letter.dark || at.z > -0.2 || at.z < -0.45 { continue }
+            let under = at.y / (at.z * tall)
+            if under > 0.35 && under < low { count += 1 }
+        }
+        assert count >= 8
+    }
+}
+
+test "the red moon warning clears a six digit score at the bell" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 5)
+    p.g.orders = 127
+    p.g.night.score = 264500
+    p.g.night.chain = 24
+    for _ in 0..225u64 { frame(mut p) }
+    assert p.g.night.hour == 6 && p.g.score.ink.letters(p.w) == 6
+    // Compare the right end of the warning with the left end of the more distant score.
+    let top: f32 = 0.0
+    let bottom: f32 = 1.0
+    for letter in letters(p) {
+        let to = letter.at.sub(p.f.head.pos)
+        if to.z > -3.0 || to.x < -0.32 * to.z || to.x > -0.52 * to.z { continue }
+        let y = to.y / -to.z
+        if to.z < -6.0 { top = larger(top, y) } else { bottom = smaller(bottom, y) }
+    }
+    let _ = dbg((bottom, top, bottom - top))
+    assert top > 0.0 && bottom < 1.0 && bottom - top > 0.09
+}
+
+test "both digits clear the slide when either machine pistol turns out" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.f.views[0].proj = math.Mat4.perspective_rh_no(1.57, 1.7778, 0.05, 300.0)
+    press(mut p, .PlayNight)
+    for i in 0..2u64 {
+        p.g.arms.give(i, .Machine)
+        point(mut p, i, v3(bxr.input.side(i) * 3.0, 1.4, -2.0))
+    }
+    for _ in 0..10u64 { frame(mut p) }
+    // Measure the actual lettering along the inside of each grip as seen from the eye.
+    let drawn = letters(p)
+    for i in 0..2u64 {
+        let grip = p.g.arms.grips[i].at
+        let inside = bxr.ui.facing(grip, p.f.head.pos).mul_vec3(math.Vec3.X).scale(-bxr.input.side(i))
+        let nearest: f32 = 1.0
+        let digits = 0u32
+        for j in 0..drawn.len() {
+            let letter = drawn[j]
+            let offset = letter.at.sub(grip)
+            if letter.dark || offset.length() > 0.14 { continue }
+            nearest = smaller(nearest, offset.dot(inside))
+            // Its shadow must be drawn first, including on the right.
+            for k in 0..j {
+                if drawn[k].dark && drawn[k].at.distance(letter.at) < 0.005 { digits += 1; break }
+            }
+        }
+        let _ = dbg((i, nearest, digits))
+        assert nearest > 0.052 && nearest < 0.10
+        assert digits == 2
+    }
+}
+
+test "each eye can read both rounds when the guns aim across the body" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.f.views[0].proj = math.Mat4.perspective_rh_no(1.57, 1.7778, 0.05, 300.0)
+    press(mut p, .PlayNight)
+    for i in 0..2u64 { p.g.arms.give(i, .Machine) }
+    for across in [0.65f32, 0.25, 1.0, 1.5] {
+        for i in 0..2u64 {
+            let side = bxr.input.side(i)
+            bxr.stage.point(mut p.f, i, v3(0.226 * side, 1.36, -0.34), v3(-side * across * 4.0, 1.45, -4.0))
+        }
+        for _ in 0..5u64 { frame(mut p) }
+        let drawn = letters(p)
+        for i in 0..2u64 {
+            let grip = p.g.arms.grips[i]
+            let back = grip.rot.conjugate()
+            let digits = 0u32
+            for letter in drawn {
+                if letter.dark || letter.at.distance(grip.at) > 0.16 { continue }
+                digits += 1
+                // Trace each eye to the digit through the machine pistol's steel box.
+                let end = back.mul_vec3(letter.at.sub(grip.at))
+                for offset in [-0.032f32, 0.032] {
+                    let eye = p.f.head.pos.add(v3(offset, 0.0, 0.0))
+                    let from = back.mul_vec3(eye.sub(grip.at))
+                    for a in 0..80u64 {
+                        let point = end.lerp(from, a.to_f32() / 80.0)
+                        assert point.x.abs() > 0.017 || (point.y - 0.078).abs() > 0.022 || (point.z + 0.045).abs() > 0.100
+                    }
+                }
+            }
+            assert digits == 2
+        }
+    }
+}
+
+test "a hidden attacker warns the threatened side once and its steps carry" {
+    for side in 0..2u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 3)
+        let at = v3(bxr.input.side(side) * 4.8, 0.0, 1.3)
+        let _ = p.g.horde.raise(.Runner, at, math.Vec3.ZERO)
+        p.g.mercy = 8.0
+        let ticks = 0u32
+        let steps = 0u32
+        for _ in 0..300u64 {
+            frame(mut p)
+            ticks += pulses(p.s, side.to_u32(), 55.0)
+            assert pulses(p.s, (1 - side).to_u32(), 55.0) == 0
+            for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+                let k = i * bxr.abi.EVENT_STRIDE
+                if p.s.events[k] != bxr.abi.EVENT_SOUND || p.s.events[k + 1] != p.g.arms.sounds[bxr.arms.S_FALL] { continue }
+                steps += 1
+                assert p.s.events[k + 7] == FAR.to_bits()
+            }
+        }
+        assert ticks == 1 && steps > 0
+    }
+}
+
+test "the warm target follows a lantern until the shot that breaks it" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 5)
+    let id = p.g.horde.raise(.Lantern, v3(0.0, 0.0, -5.0), math.Vec3.ZERO) ?? { assert false; return }
+    for _ in 0..170u64 { frame(mut p) }
+    let glow = p.w.batch_entity(p.g.place.glows, CANDLES + 3) ?? { assert false; return }
+    assert p.w.shown(glow)
+    let d = p.g.horde.dead[id]
+    let bulb = d.joints[bxr.arms.WRIST].sub(v3(0.0, d.tall * 0.19, 0.0))
+    assert p.w.pos(glow).distance(bulb) < 0.11
+    fire_at(mut p, 1, bulb)
+    assert !p.g.horde.dead[id].has(bxr.arms.AT_LANTERN) && !p.w.shown(glow)
+}
+
+test "the best and already counted kills follow a paused rebuild" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    let _ = p.g.night.kill(.Walker, true, 4.0)
+    set_paused(mut p.g, mut p.w, true)
+    let packed = keep(p.g)
+    let q = player(bxr.abi.MODE_VR, 1.6)
+    q.w.restore("night", "250")
+    q.w.restore("buried", "1")
+    assert tool(mut q.g, mut q.w, "@load", packed) == "loaded"
+    assert q.g.pause.on && q.g.record && q.g.buried == 1
+    finish(mut q.g, mut q.w)
+    assert q.g.best[0] == 250 && q.g.record && q.w.saved("buried") == .Some("1")
+}

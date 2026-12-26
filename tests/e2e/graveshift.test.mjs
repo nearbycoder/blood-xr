@@ -6,7 +6,7 @@ import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { wait } from './browser.mjs';
-import { aim, enter, fingers, frames, visit as play } from './play-kit.mjs';
+import { aim, ask, button, enter, fingers, frames, press, saved, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -175,6 +175,64 @@ test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
     await tap(next.x * 390, next.y * 780);
   });
   await shot(page, 'phone');
+  assert.deepEqual(errors, []);
+});
+
+test('leaving mid-hour saves a new best and the lifetime total once', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { night: '5', 'gentle night': '800', buried: '20' } });
+  await press(page, { x: 640, y: 292 });
+  await until(page, 'Playing');
+  await shootUntil(page, 2, (head) => press(page, { x: head.x * 1280, y: head.y * 720 }), async () => {});
+  const score = (await said(page)).match(/score (\d+)/)[1];
+  // Exercise the host's last frame without pausing or asking the game to end.
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 12);
+  assert.equal(await saved(page, 'night'), score);
+  assert.equal(await saved(page, 'buried'), '22');
+  assert.ok((await ask(page, 'night', { action: 'score' })).includes(`Best scores: night ${score}, gentle 800,`));
+  assert.deepEqual(errors, []);
+});
+
+test('a lost controller cannot keep firing and losing both pauses the crowd', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await aim(page, 'controllers.right', HANDS.right, [0, 4, -3]);
+  await aim(page, 'controllers.left', HANDS.left, [-1, 1, -5]);
+  await enter(page, 'vr');
+  await page.evaluate((abi) => {
+    window.ask('night', { action: 'start', hour: 6 });
+    window.ask('guns', { gun: 'machine pistol', hand: 'both' });
+    for (const kind of ['walker', 'limper', 'runner', 'lantern bearer']) window.ask('raise', { kind, count: 3 });
+    const { x } = window.app;
+    const frame = x.frame.bind(x);
+    window.shots = 0;
+    window.strays = 0;
+    x.frame = (...args) => {
+      const back = frame(...args);
+      for (let i = 0; i < x.out[abi.OUT_EVENTS]; i++) {
+        const at = i * abi.EVENT_STRIDE;
+        if (x.events[at] !== abi.EVENT_SOUND || x.events[at + 1] !== abi.SND_SHOOT) continue;
+        window.shots++;
+        if (!x.input[abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_TRACKED]) window.strays++;
+      }
+      return back;
+    };
+  }, { ...abi });
+  await frames(page, 90);
+  await button(page, 'controllers.right', 1);
+  await page.waitForFunction(() => window.shots >= 2);
+  await page.evaluate(() => { window.headset.controllers.right.connected = false; });
+  await frames(page, 36);
+  assert.equal(await page.evaluate(() => window.strays), 0);
+  assert.match(await said(page), /^Playing/);
+  await page.evaluate(() => { window.headset.controllers.left.connected = false; });
+  await until(page, 'Paused');
+  const still = await page.evaluate(() => window.heads());
+  await page.evaluate(() => { window.headset.controllers.right.connected = true; });
+  await frames(page, 30);
+  assert.deepEqual(await page.evaluate(() => window.heads()), still);
+  await button(page, 'controllers.right', 1, 'b-button');
+  await until(page, 'Playing');
+  await button(page, 'controllers.right', 0, 'b-button');
   assert.deepEqual(errors, []);
 });
 

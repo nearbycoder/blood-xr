@@ -13,6 +13,37 @@ priv fn cancel_pull(mut h: bxr.arms.Held) {
     h = ready
 }
 
+/// A controller can still report its trigger with no aim pose. A hand can also stay
+/// live for a few frames with its last pose and trigger frozen.
+fn lost_both(mut g: Game, f: bxr.input.Frame, dt: f32) -> bool {
+    if f.mode == bxr.abi.MODE_FLAT {
+        g.missing = [false; 2]
+        g.away = -1.0
+        return false
+    }
+    let hands = bxr.interact.actors(g.tracker, f)
+    let seen = false
+    for i in 0..2u64 {
+        let s = g.tracker.hands[i]
+        // A gaze pointer exists only for the duration of its press.
+        if s.source == .Pointer {
+            g.missing[i] = false
+            g.away = -1.0
+            continue
+        }
+        if hands[i].active && (f.hands[i].tracked & (bxr.abi.TRACKED_AIM | bxr.abi.TRACKED_JOINTS)) != 0 {
+            seen = true
+            if !s.select.held { g.missing[i] = false }
+        } else if !g.missing[i] {
+            cancel_pull(mut g.arms.held[i])
+            g.missing[i] = true
+        }
+    }
+    if seen { g.away = 0.0 }
+    else if g.away >= 0.0 { g.away += dt }
+    g.away > bxr.input.GRACE
+}
+
 /// Let a hand take over a slow automatic load without losing the work already done.
 priv fn silver(mut h: bxr.arms.Held) -> bool {
     let left = h.loading
@@ -40,16 +71,44 @@ fn guns(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, still: bool) {
     let has = g.arms.has
     for i in 0..2u64 {
         if safe && !g.arms.safe { cancel_pull(mut g.arms.held[i]) }
-        if stopped || g.release[i] { g.arms.has[i] = false }
+        if stopped || g.release[i] || g.missing[i] { g.arms.has[i] = false }
     }
     g.arms.safe = safe
     g.arms.step(mut w, g.tracker, f)
     g.arms.has = has
     for i in 0..2u64 {
+        if g.missing[i] {
+            g.arms.grips[i].live = false
+            continue
+        }
         let grip = g.arms.grips[i]
         let held = if flat { pressed || (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 } else { grip.held }
         g.release[i] = (safe || g.release[i]) && held
         if stopped || !grip.live || (!tap && !grip.loads) { continue }
         if silver(mut g.arms.held[i]) { g.arms.say(mut w, bxr.arms.S_OPEN, grip.at, 0.6) }
+    }
+}
+
+/// Offset toward the inside of the wrist as seen by the player. An offset along
+/// the gun itself puts the digits behind its slide when it turns out to the side.
+fn show_rounds(mut g: Game, mut w: bxr.World, eye: math.Vec3) {
+    for i in 0..2u64 {
+        let grip = g.arms.grips[i]
+        let show = g.arms.shown && g.arms.has[i] && grip.live && !g.menu.up()
+        g.rounds[i].show(mut w, show)
+        if !show { continue }
+        let h = g.arms.held[i]
+        if g.told_rounds[i] != h.rounds {
+            g.told_rounds[i] = h.rounds
+            g.rounds[i].set_int(mut w, "", h.rounds.to_i64())
+        }
+        let color = if h.rounds * 4 <= h.gun.kind().holds { RED } else if h.silver > 0 { 0xbfe0ff } else { 0xffc46a }
+        g.rounds[i].ink.set_color(mut w, color)
+        let rot = bxr.ui.facing(grip.at, eye)
+        let at = grip.at.add(rot.mul_vec3(v3(-0.078 * bxr.input.side(i), 0.050, 0.0)))
+        // When aiming across the body the slide can pass in front of the digits.
+        // Bring them toward the eye without changing their apparent size.
+        let scale: f32 = if grip.page { 1.0 } else { 0.82 }
+        g.rounds[i].place_at(mut w, bxr.input.Pose { pos: eye.lerp(at, scale), rot }, scale)
     }
 }
