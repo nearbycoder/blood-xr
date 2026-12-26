@@ -53,8 +53,9 @@ pub struct Thrown {
 /// What changed this frame, by hand.
 @derive(Copy)
 pub struct Grabs {
+    /// Only for a new grip that still owns the item at the end of the frame.
     pub grabbed: [Option<bxr.Entity>; 2]
-    /// Set by the last hand to let go.
+    /// Set by the last hand to let go, unless the other hand catches it in this frame.
     pub released: [Option<Thrown>; 2]
 }
 
@@ -189,19 +190,32 @@ pub fn Grabber.update(mut g: Grabber, mut w: bxr.World, actors: [Actor; 2], eye:
         let e = g.items[n].what.entity
         if !w.alive(e) { g.remove(e) }
     }
+    let before = [g.holds[0].item, g.holds[1].item]
     for h in 0..2u64 { g.follow(h, actors[h], dt) }
     for h in 0..2u64 {
         if g.holds[h].item != NONE && lets_go(actors[h], g.holds[h]) {
-            out.released[h] = g.release(mut w, h)
+            out.released[h] = g.release(h)
         }
     }
     for h in 0..2u64 {
-        g.seek(mut w, h, actors[h])
+        g.seek(mut w, h, actors[h], before[h])
         let i = g.hover[h]
-        if i != NONE && actors[h].grab.down {
-            out.grabbed[h] = .Some(g.items[i.to_u64()].what.entity)
-            g.take(mut w, h, actors[h], i)
+        if i != NONE && actors[h].grab.down { g.take(w, h, actors[h], i) }
+    }
+    // Wait for both hands. A handoff shouldn't throw the item, or a single bell ring twice.
+    for h in 0..2u64 {
+        if out.released[h].is_some() {
+            if g.holds[1 - h].item == before[h] {
+                out.released[h] = .None
+            } else {
+                g.cues.play(mut w, .Release, h.to_u32(), g.items[before[h].to_u64()].pose.pos)
+            }
         }
+        let i = g.holds[h].item
+        if i == NONE || i == before[h] { continue }
+        let it = g.items[i.to_u64()]
+        out.grabbed[h] = .Some(it.what.entity)
+        g.cues.play(mut w, .Grab, actors[h].hand, it.pose.pos)
     }
     g.carry(mut w, actors, dt)
     if g.hover[1] != NONE && g.hover_at[1] > 0.0 { w.point_at(g.hover_at[1]) }
@@ -241,7 +255,7 @@ priv fn Grabber.follow(mut g: Grabber, h: u64, a: Actor, dt: f32) {
 // ── Choosing ───────────────────────────────────────────────────────────────────────────────────
 
 /// Finds what the hand would take, preferring what it can touch over what it points at.
-priv fn Grabber.seek(mut g: Grabber, mut w: bxr.World, h: u64, a: Actor) {
+priv fn Grabber.seek(mut g: Grabber, mut w: bxr.World, h: u64, a: Actor, was_holding: u32) {
     let before = g.hover[h]
     g.hover[h] = NONE
     if g.holds[h].item != NONE || g.mute[h] || !a.active { return }
@@ -259,7 +273,7 @@ priv fn Grabber.seek(mut g: Grabber, mut w: bxr.World, h: u64, a: Actor) {
     }
     if g.hover[h] == NONE && g.far > 0.0 { g.seek_far(w, h, a) }
     let i = g.hover[h]
-    if i != NONE && i != before && !a.grab.down {
+    if i != NONE && i != before && i != was_holding && !a.grab.down {
         let p = w.pos(g.items[i.to_u64()].what.entity)
         g.cues.play(mut w, .Hover, a.hand, p)
     }
@@ -295,7 +309,7 @@ priv fn Grabber.seek_far(mut g: Grabber, w: bxr.World, h: u64, a: Actor) {
 
 // ── Taking and letting go ──────────────────────────────────────────────────────────────────────
 
-priv fn Grabber.take(mut g: Grabber, mut w: bxr.World, h: u64, a: Actor, i: u32) {
+priv fn Grabber.take(mut g: Grabber, w: bxr.World, h: u64, a: Actor, i: u32) {
     let k = i.to_u64()
     let it = g.items[k]
     let other = 1 - h
@@ -323,7 +337,6 @@ priv fn Grabber.take(mut g: Grabber, mut w: bxr.World, h: u64, a: Actor, i: u32)
     g.holds[h] = hold
     g.hover[h] = NONE
     if shared && it.what.two_handed { g.pair_up(k) } else if shared { g.holds[other] = Hold {} }
-    g.cues.play(mut w, .Grab, a.hand, it.pose.pos)
 }
 
 /// Remembers how the object sits between the hands as the second one joins.
@@ -336,7 +349,7 @@ priv fn Grabber.pair_up(mut g: Grabber, k: u64) {
     g.pair_local = it.pose.rot.conjugate().mul_vec3(it.pose.pos.sub(a.lerp(b, 0.5))).scale(1.0 / it.grown)
 }
 
-priv fn Grabber.release(mut g: Grabber, mut w: bxr.World, h: u64) -> Option<Thrown> {
+priv fn Grabber.release(mut g: Grabber, h: u64) -> Option<Thrown> {
     let hold = g.holds[h]
     let it = g.items[hold.item.to_u64()]
     g.holds[h] = Hold {}
@@ -351,7 +364,6 @@ priv fn Grabber.release(mut g: Grabber, mut w: bxr.World, h: u64) -> Option<Thro
         g.holds[1 - h] = rest
         return .None
     }
-    g.cues.play(mut w, .Release, h.to_u32(), it.pose.pos)
     let linear = math.Vec3.ZERO
     let angular = math.Vec3.ZERO
     let n = std.num.min(hold.samples, SAMPLES)
