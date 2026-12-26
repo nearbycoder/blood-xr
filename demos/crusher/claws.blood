@@ -75,44 +75,146 @@ priv fn Game.intercept(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 }
 
-/// On a page a pull can stop halfway. Aim at the visible sheet, even at its outer edge.
-priv fn swung(mut b: bxr.workshop.Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3) {
+/// An entity at the actual centre of the piece, including any lean on a missing wheel.
+fn metal(b: bxr.workshop.Game, k: u64) -> bxr.Entity {
+    if k < bxr.workshop.FLAPS { b.wreck[0].flaps[k].entity } else { b.wreck[0].solid[k - bxr.workshop.FLAPS].parts[0] }
+}
+
+/// The page can't reach round to the far side of a car. Put a small grip on a requested
+/// part. Prefer the nearest, but let the player point right at any of the others.
+priv fn Game.mark(mut g: Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3) -> bool {
+    if g.shift.stage == .Over || g.shift.state != .Open { return false }
+    let order = g.shift.job.order
+    let kind = match order {
+        .Doors => bxr.workshop.DOOR
+        .Wheel | .Wheels => bxr.workshop.WHEEL
+        .Bumpers => bxr.workshop.BUMPER
+        .Lids => bxr.workshop.BOOT
+        .Gas => bxr.workshop.GAS
+        .Engine | .Bare => if g.bay.has(bxr.workshop.GAS) { bxr.workshop.GAS }
+            else if g.bay.has(bxr.workshop.BONNET) { bxr.workshop.BONNET } else { bxr.workshop.ENGINE }
+        .Glass => bxr.workshop.PIECES
+        _ => return false
+    }
+    let hit = bxr.workshop.Grip.Nothing
+    let spot = math.Vec3.ZERO
+    let best: f32 = 100.0
+    let glass = order == .Glass
+    for k in 0..(if glass { 4u64 } else { bxr.workshop.PIECES }) {
+        let part = bxr.workshop.Grip.Body
+        let point = if glass {
+            if !g.bay.wreck[0].whole[k] { continue }
+            let e = g.bay.wreck[0].panes[k]
+            w.pos(e).add(w.rot(e).mul_vec3(bxr.workshop.PANES[k].mul(w.scale(e))))
+        } else {
+            let p = g.bay.wreck[0].pieces[k]
+            if p.kind != kind && !(order == .Lids && p.kind == bxr.workshop.BONNET) { continue }
+            if p.at == .Loose && (order == .Bumpers || order == .Wheel) { part = .Prize(k) }
+            else if g.bay.wreck[0].reachable(k) { part = .Fixed(k) }
+            else { continue }
+            w.pos(metal(g.bay, k))
+        }
+        let to = point.sub(eye)
+        let far = to.length()
+        if far < 0.1 { continue }
+        let dot = to.dot(way) / far
+        // Within a tap (about two degrees), the better aim wins over distance.
+        let cost = if dot > 0.99945 { -dot } else { far }
+        if cost < best { best = cost; spot = point; hit = part }
+    }
+    if hit == .Nothing { return false }
+    let on = best < 0.0
+    let d = spot.sub(eye).normalize_or_zero()
+    let e = g.boards.target
+    w.set_shown(e, !g.bay.mouse.down)
+    w.set_pos(e, eye.add(d.scale(1.6)))
+    w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.Y, d.neg()))
+    w.set_scale(e, math.Vec3.splat(if on { 1.1 } else { 1.6 }))
+    if on { aim(mut g.bay, mut w, hit, spot) }
+    on
+}
+
+/// A sheet may have swung away from its mount. With the bonnet gone the coarse body
+/// box still covers the engine bay, so let a ray from above reach the motor underneath.
+priv fn exposed(mut b: bxr.workshop.Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3) {
     let far = if b.mouse.on == .Nothing { 99.0f32 } else { eye.distance(b.mouse.at) }
     let hit = b.mouse.on
-    for k in 0..4u64 {
+    for k in [0u64, 1, 2, 3, bxr.workshop.MOTOR] {
         let p = b.wreck[0].pieces[k]
-        if p.at != .On || p.angle < 0.15 { continue }
-        let e = b.wreck[0].flaps[k].entity
+        let motor = k == bxr.workshop.MOTOR
+        if motor {
+            if hit != .Body || !b.wreck[0].reachable(k) { continue }
+        } else if p.at != .On || p.angle < 0.15 { continue }
+        let e = metal(b, k)
         let back = w.rot(e).conjugate()
+        if motor && back.mul_vec3(way).y > -0.18 { continue }
         let half = p.half.mul(w.scale(e)).add(math.Vec3.splat(0.02))
         if bxr.workshop.ray_box(back.mul_vec3(eye.sub(w.pos(e))), back.mul_vec3(way), math.Vec3.ZERO, half) is .Some(t) {
-            if t < far { far = t; hit = .Fixed(k) }
+            if t < far + (if motor { 0.70 } else { 0.0 }) { far = t; hit = .Fixed(k) }
         }
     }
     if hit == b.mouse.on { return }
-    match b.mouse.on {
-        .Fixed(k) | .Prize(k) => { b.wreck[0].tint(mut w, k, false); b.wreck[0].pieces[k].lit = false }
-        _ => {}
+    aim(mut b, mut w, hit, eye.add(way.scale(far)))
+}
+
+priv fn aim(mut b: bxr.workshop.Game, mut w: bxr.World, hit: bxr.workshop.Grip, point: math.Vec3) {
+    if hit != b.mouse.on {
+        match b.mouse.on {
+            .Fixed(k) | .Prize(k) => { b.wreck[0].tint(mut w, k, false); b.wreck[0].pieces[k].lit = false }
+            _ => {}
+        }
+        match hit {
+            .Fixed(k) | .Prize(k) => { b.wreck[0].tint(mut w, k, true); b.wreck[0].pieces[k].lit = true }
+            _ => {}
+        }
     }
-    if hit is .Fixed(k) { b.wreck[0].tint(mut w, k, true); b.wreck[0].pieces[k].lit = true }
     let (at, q) = b.stand()
     b.mouse.on = hit
-    b.mouse.at = eye.add(way.scale(far))
+    b.mouse.at = point
     b.mouse.local = q.conjugate().mul_vec3(b.mouse.at.sub(at))
 }
 
 fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.tracker.update(f)
+    w.set_shown(g.boards.target, false)
     let page = f.mode == bxr.abi.MODE_FLAT
+    // The first car comes down while the results are still up. Let the arms move,
+    // but a squeeze made before the restart cue has to be released first.
+    let reading = g.shift.stage == .Over && (g.shift.clock < RESULTS || !g.bay.standing())
+    if reading || (g.bay.milling() && g.bay.stalled() > f.dt) {
+        // Blows would still drive the wreck in even while the rollers are stopped.
+        g.bay.mouse.lunge = -1.0
+        if reading || g.bay.mouse.on == .Body || g.bay.mouse.on is .Fixed(_) {
+            g.bay.mouse.down = true
+            g.bay.mouse.took = true
+            g.bay.mouse.on = .Nothing
+        }
+        for a in mut g.bay.arms { a.ready = false; if reading { a.fist = true } }
+    }
     let down = g.bay.mouse.down
     let striking = g.bay.mouse.lunge >= 0.0
+    // Between pointer down and the end of a hold the rollers can already have taken it.
+    if page && down && !g.bay.mouse.took {
+        let lost = match g.bay.mouse.on {
+            .Prize(k) => g.bay.wreck[0].pieces[k].at != .Loose
+            .Fixed(k) => !g.bay.wreck[0].reachable(k)
+            _ => false
+        }
+        if lost { g.bay.mouse.on = .Nothing }
+    }
     let free = [false; 2]
     if !page && g.bay.standing() && !g.bay.reset {
         for i in 0..2u64 { free[i] = g.bay.arms[i].grip == .Nothing && !g.bay.arms[i].fist }
         g.intercept(mut w, f)
     }
     g.choice = [bxr.workshop.Grip.Nothing; 2]
+    // The body is parked offstage once the rollers take over. Keep a burning
+    // bottle on the visible car, even when the fuse ends just as it goes in.
+    let fuse = g.bay.wreck[0].fuse
+    let lit = fuse >= 0.0 && !g.bay.reset && g.bay.has(bxr.workshop.GAS) && (g.bay.milling() || fuse <= f.dt)
+    if lit { g.bay.wreck[0].fuse = -1.0 }
     bxr.workshop.update(mut g.bay, mut w, f)
+    if lit { g.bottle(mut w, fuse, f.dt) }
     if !g.bay.standing() { return }
     if page {
         // A second press can arrive while the first punch is still travelling. Keep its ray
@@ -121,7 +223,7 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if g.bay.mouse.lunge >= 0.0 || (down && !striking) { return }
         let way = if g.bay.mouse.down { g.press } else { f.through(f.desktop.cursor) }
         if striking { g.bay.look(f.head.pos, way) }
-        swung(mut g.bay, mut w, f.head.pos, way)
+        if !g.mark(mut w, f.head.pos, way) { exposed(mut g.bay, mut w, f.head.pos, way) }
         if g.bay.mouse.down { g.bay.mouse.arm = if g.bay.mouse.at.x < g.bay.car_at().x * 0.5 { 0 } else { 1 } }
         return
     }
@@ -131,4 +233,23 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if free[i] && g.bay.arms[i].ready && g.bay.arms[i].grip == .Nothing { g.bay.arms[i].fist = false }
     }
     g.highlight(mut w)
+}
+
+priv fn Game.bottle(mut g: Game, mut w: bxr.World, fuse: f32, dt: f32) {
+    let k = bxr.workshop.BOTTLE
+    if g.bay.wreck[0].pieces[k].at == .Gone { return }
+    if !g.bay.milling() || !g.bay.has(bxr.workshop.GAS) {
+        g.bay.wreck[0].fuse = fuse
+        g.bay.sizzle(mut w, dt)
+        return
+    }
+    let at = w.pos(metal(g.bay, k))
+    if fuse > dt {
+        g.bay.wreck[0].fuse = fuse - dt
+        g.bay.wreck[0].sparks.burst(at, math.Vec3.Y, 2, 4.0, bxr.workshop.FIRE, 0.35)
+        return
+    }
+    g.bay.wreck[0].pieces[k].at = .Gone
+    g.bay.wreck[0].show_piece(mut w, k, false)
+    g.bay.explode(mut w, at, true)
 }

@@ -17,9 +17,11 @@ pub struct Boards {
     order: bxr.ui.Text
     state: bxr.ui.Text
     chain: bxr.ui.Text
+    chain_bar: bxr.Entity
     head: bxr.ui.Text
     lines: [bxr.ui.Text; 3]
     plate: bxr.Entity
+    target: bxr.Entity
     /// How high the middle of the plate is.
     pub high: f32 = HIGH
     pull: Pull
@@ -27,12 +29,9 @@ pub struct Boards {
     bales: Vec<Bale>
     kind: u32 = 9
     second: u32 = 9999
-    shown: Outcome = .Open
-    left: u32 = 999
     chained: u32 = 1
-    job: Order = .Door
-    /// Seconds since the state of the order changed.
-    news: f32 = 9.0
+    /// The last payout stays up until the next car comes down.
+    bonus: u32 = 0
 }
 
 /// Letters in the longest line, so that nothing is allocated during a shift.
@@ -58,6 +57,11 @@ pub fn Boards.new(mut w: bxr.World) -> Boards {
     let quad = w.mesh(bxr.geo.quad(1.29, 0.56))
     let dark = w.material(bxr.Material { shade: 0, color: math.Vec3.new(0.004, 0.005, 0.007), opacity: 0.9 }.see_through())
     let plate = w.spawn(quad, dark, math.Vec3.new(0.0, HIGH, PLATE))
+    let bar = w.mesh(bxr.geo.quad(1.0, 1.0))
+    let amber = w.material(bxr.Material { shade: 0, color: bxr.ui.light(GOLD_INK, w.env.exposure) })
+    let pops = bxr.ui.Pops.new(mut w, pen, 6, "+000000 000")
+    // In front of a panel coming straight towards us in a claw.
+    pops.reach = 1.55
     let pack = w.mesh(bxr.workshop.bale())
     let rust = w.material(bxr.Material { roughness: 0.62, metallic: 0.45 })
     let bales: Vec<Bale> = []
@@ -75,13 +79,15 @@ pub fn Boards.new(mut w: bxr.World) -> Boards {
         order: label(mut w, pen, "", board(0.0, 4.10), 0.168, INK, LONGEST)
         state: label(mut w, pen, "", board(0.0, 3.50), 0.13, GOLD_INK, LONGEST)
         chain: label(mut w, pen, "chain x0", board(1.826, 3.24), 0.15, HOT_INK)
+        chain_bar: w.spawn_hidden(bar, amber)
+        target: w.spawn_hidden(w.mesh(bxr.geo.ring(0.020, 0.026, 24)), amber, false)
         head: label(mut w, pen, "", words(HIGH, 0), 0.084, INK, LONGEST)
         lines: [
             label(mut w, pen, HOW_PAD, words(HIGH, 1), 0.046, GOLD_INK, LONGEST)
             label(mut w, pen, "", words(HIGH, 2), 0.046, GOLD_INK, LONGEST)
             label(mut w, pen, "", words(HIGH, 3), 0.046, GOLD_INK, LONGEST)
         ]
-        plate, pull: Pull.new(mut w, pen, dark), pops: bxr.ui.Pops.new(mut w, pen, 6, "+000000 000"), bales
+        plate, pull: Pull.new(mut w, pen, dark, bar, amber), pops, bales
     }
 }
 
@@ -99,7 +105,6 @@ pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: 
     let kind: u32 = if f.mode == bxr.abi.MODE_FLAT { 0 } else if t.hands[0].source == .Hand || t.hands[1].source == .Hand { 2 } else { 1 }
     if kind != b.kind {
         b.kind = kind
-        b.left = 999
         if s.stage == .Waiting { b.how(mut w, s.best) }
     }
     if got.began {
@@ -114,13 +119,17 @@ pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: 
         if got.order || got.car { w.sound_near(snd.done, 0.75, if got.car { 0.84 } else { 1.0 }) }
         else if got.part { w.sound_near(snd.point, 0.8, step) }
     }
-    if got.time > 0.0 { b.pop(mut w, math.Vec3.new(-1.0, 2.75, bxr.workshop.ROLL + 2.4), got.time.to_i64(), INK) }
+    if got.time > 0.0 {
+        b.pops.count(mut w, math.Vec3.new(-1.55, 2.13, bxr.workshop.ROLL + 2.4), "Time +", got.time.to_i64(), bxr.ui.Pop { degrees: 1.55, color: INK, life: 1.3 })
+    }
     if got.missed { w.sound_near(snd.miss, 0.6, 1.0) }
     if got.ended {
+        b.pops.clear(mut w)
         w.sound_near(snd.horn, 0.9, if s.cleared { 1.26 } else { 0.8 })
         for i in 0..2u32 { w.haptic(i, 0.5, 160.0) }
         b.head.set(mut w, if s.cleared { "Line cleared!" } else { title(rank(s.points)) })
-        b.lines[0].set_int(mut w, if s.record { "Your best shift yet: " } else { "Points: " }, s.points.to_i64())
+        b.lines[0].set_int(mut w, if s.record { "New best   " } else { "Points   " }, s.points.to_i64())
+        b.lines[0].set_color(mut w, if s.record { GOOD_INK } else { GOLD_INK })
         let short = short_of_next(s.points)
         if !s.record { b.lines[1].set_int(mut w, "Your best is ", s.best.to_i64()) }
         else { b.lines[1].set_int(mut w, "Wrecks eaten: ", s.cars.to_i64()) }
@@ -134,7 +143,9 @@ pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: 
     if shown { b.hang(mut w, if f.mode == bxr.abi.MODE_FLAT { HIGH } else { std.f32.clamp(f.head.pos.y + 0.015, 0.9, 2.2) }) }
     b.pull.step(mut w, bay, f)
     b.count(mut w, s, snd)
-    b.foreman(mut w, s, bay, f.dt)
+    if got.order { b.bonus = got.bonus }
+    else if !s.fresh && s.state != .Done { b.bonus = 0 }
+    b.foreman(mut w, s, bay)
     b.stack(mut w, s, got, bay, snd, f.dt)
     b.pops.step(mut w, f.head.pos, f.dt)
 }
@@ -165,46 +176,83 @@ priv fn Boards.count(mut b: Boards, mut w: bxr.World, s: Shift, snd: Sounds) {
     }
     b.clock.set_int(mut w, "", second.to_i64())
     b.points.set_int(mut w, "", s.points.to_i64())
-    b.chain.show(mut w, s.stage == .On && s.chain > 1)
+    let alive = s.stage == .On && s.chain > 1
+    b.chain.show(mut w, alive)
+    w.set_shown(b.chain_bar, alive)
+    if alive {
+        let width = 0.66 * s.hold / CHAIN
+        w.set_pos(b.chain_bar, board(1.496 + width * 0.5, 3.112).pos)
+        w.set_scale(b.chain_bar, math.Vec3.new(width, 0.038, 1.0))
+    }
     if s.chain != b.chained { b.chained = s.chain; b.chain.set_int(mut w, "chain x", s.chain.to_i64()) }
 }
 
-/// The order, how it stands, and what is wrong with the mill when something is.
-priv fn Boards.foreman(mut b: Boards, mut w: bxr.World, s: Shift, bay: bxr.workshop.Game, dt: f32) {
-    b.news += dt
-    if s.state != b.shown { b.shown = s.state; b.news = 0.0; b.left = 999 }
-    if s.job.order != b.job { b.job = s.job.order; b.left = 999 }
-    // What the board says is one number, so that it is only written when it changes.
+/// The order and its payout stay on the mill, away from the blows in front of the car.
+priv fn Boards.foreman(mut b: Boards, mut w: bxr.World, s: Shift, bay: bxr.workshop.Game) {
     let stuck = bay.jammed()
-    let what: u32 = if bay.stalled() > 0.0 { 800 + std.f32.ceil(bay.stalled()).to_u32() } else if stuck > 0 { 700 + stuck }
-        else { (match s.state { .Open => 100u32, .Done => 200, .Missed => 300 }) + s.left() }
-    if what == b.left { return }
-    b.left = what
-    if what > 800 {
+    let stopped = bay.stalled() > 0.0 || stuck > 0
+    b.order.set_color(mut w, if stopped { HOT_INK } else { INK })
+    b.state.set_color(mut w, if stopped { GOLD_INK } else if b.bonus > 0 { GOOD_INK } else if s.state == .Missed { HOT_INK } else { GOLD_INK })
+    if s.stage == .Over {
+        if s.clock < RESULTS { b.order.set_int(mut w, "Next shift\nin ", std.f32.ceil(RESULTS - s.clock).to_i64()) }
+        else if !bay.standing() { b.order.set(mut w, "Next car\ncoming") }
+        else { b.order.set(mut w, if b.kind == 0 { "Tap the car\nto restart" } else { "Hit the car\nto restart" }) }
+        b.state.set_int(mut w, "Orders filled  ", s.orders.to_i64())
+    } else if bay.stalled() > 0.0 {
         b.order.set(mut w, "Gas in the mill!")
-        b.order.set_color(mut w, HOT_INK)
-        b.state.set_int(mut w, "Runs again in ", (what - 800).to_i64())
+        b.state.set_int(mut w, "Runs again in ", std.f32.ceil(bay.stalled()).to_i64())
+    } else if stuck > 0 {
+        b.order.set(mut w, "Jammed!\nHit the car")
+        b.state.set_int(mut w, "Blows needed  ", stuck.to_i64())
+    } else if s.fresh {
+        b.order.set(mut w, if b.bonus > 0 { "Order filled" } else { "Order missed" })
+        b.state.set_int(mut w, "Wrecks fed  ", s.cars.to_i64())
+    } else if bay.milling() {
+        b.order.set(mut w, "Hit the car\nto feed faster")
+        if s.clock == 0.0 { b.state.set(mut w, "Last car counts") }
+        else if b.bonus > 0 { b.state.set_int(mut w, "Order +", b.bonus.to_i64()) }
+        else { b.state.set_int(mut w, "Wreck  ", s.cars.to_i64() + 1) }
+    } else {
+        b.task(mut w, s, bay)
+    }
+}
+
+priv fn Boards.task(mut b: Boards, mut w: bxr.World, s: Shift, bay: bxr.workshop.Game) {
+    let o = s.job.order
+    for arm in bay.arms {
+        let .Prize(k) = arm.grip else { continue }
+        let kind = bay.wreck[0].pieces[k].kind
+        if kind == bxr.workshop.GAS {
+            b.order.set(mut w, "Drop gas\nbeside the car")
+            b.state.set(mut w, "Keep it out!")
+            return
+        }
+        if s.state == .Done {
+            b.order.set_int(mut w, "Feed the part\nfor +", (price(kind) * s.chain).to_i64())
+            b.state.set_int(mut w, "Order +", b.bonus.to_i64())
+            return
+        }
+    }
+    if s.state != .Open || (o == .Gas && !bay.has(bxr.workshop.GAS)) {
+        if s.job.make.jams && bay.has(bxr.workshop.ENGINE) {
+            b.order.set(mut w, "Engine out\nto avoid jam")
+        } else {
+            b.order.set(mut w, if b.kind == 0 { "Drag the roof\nto the rollers" } else { "Lift the roof\nwith both arms" })
+        }
+        if s.state == .Done { b.state.set_int(mut w, "Order +", b.bonus.to_i64()) }
+        else { b.state.set(mut w, if s.state == .Missed { "Order missed" } else { "Gas is clear" }) }
         return
     }
-    if what > 700 {
-        b.order.set(mut w, "Jammed!\nHit it")
-        b.order.set_color(mut w, HOT_INK)
-        b.state.set_int(mut w, "Blows needed: ", stuck.to_i64())
-        return
-    }
-    if s.state == .Done {
-        b.order.set(mut w, if b.kind == 0 { "Drag the roof\nto the rollers" } else { "Lift the roof\nwith both arms" })
-        b.order.set_color(mut w, INK)
-        b.state.set(mut w, "Order filled")
-        b.state.set_color(mut w, GOOD_INK)
-        return
-    }
-    b.state.set_color(mut w, GOLD_INK)
-    b.order.set(mut w, s.job.order.words())
-    b.order.set_color(mut w, match s.state { .Open => INK, .Done => GOOD_INK, .Missed => 0x8d8a84 })
-    if s.state == .Missed { b.state.set(mut w, "Missed") }
-    else if s.job.order.need() > 1 { b.state.set_int(mut w, "Still to go: ", s.left().to_i64()) }
-    else { b.state.set_int(mut w, "10 seconds, +", AN_ORDER.to_i64()) }
+    let words = if o == .Bare && bay.has(bxr.workshop.GAS) { if bay.has(bxr.workshop.ENGINE) { "Gas first,\nthen engine" } else { Order.Gas.words() } }
+        else if (o == .Engine || o == .Bare) && bay.has(bxr.workshop.BONNET) { "Bonnet off,\nthen engine" }
+        else if o == .Bare { Order.Engine.words() }
+        else if o == .Lids && s.left() == 1 { if bay.has(bxr.workshop.BONNET) { "Pull bonnet off" } else { "Pull boot off" } }
+        else if o == .Doors && s.left() == 1 { "Rip the other\ndoor off" }
+        else if o == .Bumpers && s.left() == 1 { "Feed the last\nbumper" }
+        else { o.words() }
+    b.order.set(mut w, words)
+    if o.need() > 1 { b.state.set_int(mut w, "Still to go  ", s.left().to_i64()) }
+    else { b.state.set(mut w, "Order +10 sec") }
 }
 
 /// Every car that went in comes back as a bale.
@@ -234,9 +282,7 @@ struct Pull {
     share: f32 = 0.0
 }
 
-priv fn Pull.new(mut w: bxr.World, pen: bxr.ui.Pen, dark: bxr.MaterialId) -> Pull {
-    let quad = w.mesh(bxr.geo.quad(1.0, 1.0))
-    let amber = w.material(bxr.Material { shade: 0, color: bxr.ui.light(GOLD_INK, w.env.exposure) })
+priv fn Pull.new(mut w: bxr.World, pen: bxr.ui.Pen, dark: bxr.MaterialId, quad: bxr.MeshId, amber: bxr.MaterialId) -> Pull {
     let prompt = label(mut w, pen, "", bxr.input.Pose.IDENTITY, 0.078, INK, 12)
     prompt.let_through(mut w)
     Pull { prompt, back: w.spawn_hidden(quad, dark), bar: w.spawn_hidden(quad, amber) }

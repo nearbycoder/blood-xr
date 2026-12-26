@@ -45,22 +45,65 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         }
     }
     // A page can ask for it too, as the picture on the site does.
-    if g.shift.stage != .On && w.saved("@do") == .Some("feed {}") { w.restore("@do", ""); let _ = g.bay.feed(mut w) }
+    if g.shift.stage != .On && w.saved("@do") == .Some("feed {}") && (g.shift.stage == .Waiting || g.shift.clock >= RESULTS) {
+        w.restore("@do", "")
+        let _ = g.bay.feed(mut w)
+    }
     g.bay.next = g.shift.job.make
+    let replace = g.bay.reset || (f.mode == bxr.abi.MODE_FLAT && (f.desktop.keys & bxr.abi.KEY_R) != 0 && !g.bay.was_reset)
+    if replace {
+        // R replaces the wreck, including any unfinished order and the gas in its rollers.
+        g.bay.reset = true
+        g.shift.begin_car()
+        g.bay.mill.stall = 0.0
+    }
     g.drive(mut w, f)
+    let taken = g.bay.tally.fed != g.shift.seen.fed || g.bay.tally.blasts != g.shift.seen.blasts
     let got = g.shift.step(g.bay.tally, g.bay.milling(), g.bay.standing(), f.dt)
+    if taken || replace || got.car || got.ended { g.retire(mut w, got.car || got.ended) }
     if got.ended {
         if g.shift.record { w.save("best", "${g.shift.best}") }
         // The next shift begins with its own first car.
         g.bay.next = g.shift.job.make
+        g.bay.mill.stall = 0.0
         g.bay.hoist(mut w)
     }
     g.boards.step(mut w, g.shift, got, g.bay, g.sounds, g.tracker, f)
 }
 
+/// A throw releases the physics grip. The mill, a burst bottle and a replacement can also
+/// take a part straight out of the fingers. Don't keep pulling its body into the next wreck.
+priv fn Game.retire(mut g: Game, mut w: bxr.World, leaving: bool) {
+    if leaving {
+        for i in 0..2u64 {
+            let .Prize(k) = g.bay.arms[i].grip else { continue }
+            g.bay.arms[i].grip = .Nothing
+            g.bay.arms[i].fist = true
+            g.bay.wreck[0].pieces[k].at = .Gone
+            g.bay.wreck[0].show_piece(mut w, k, false)
+        }
+    }
+    for p in g.bay.wreck[0].pieces {
+        if p.at == .Held || !g.bay.phys.held(p.body) { continue }
+        g.bay.phys.release(p.body, math.Vec3.ZERO, math.Vec3.ZERO)
+        g.bay.phys.lull(p.body)
+    }
+}
+
 pub fn keep(g: Game) -> str { "{\"phase\":${g.bay.phase},\"lift\":${g.lift},\"best\":${g.shift.best}}" }
 
 priv fn place(p: math.Vec3) -> str { "[${p.x},${p.y},${p.z}]" }
+
+/// The mill moves the visible sheets while the car's rigid body is parked out of reach.
+priv fn visible(b: bxr.workshop.Game, w: bxr.World, kind: u64) -> Option<math.Vec3> {
+    for k in 0..b.wreck[0].pieces.len() {
+        let p = b.wreck[0].pieces[k]
+        if p.kind != kind || (p.at != .Held && p.at != .Loose && !b.wreck[0].reachable(k)) { continue }
+        let e = metal(b, k)
+        if w.shown(e) { return .Some(w.pos(e)) }
+    }
+    .None
+}
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "@load" {
@@ -87,13 +130,19 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "shift" {
         let s = g.shift
         let t = g.bay.tally
-        let parts = "\"car\":${place(g.bay.car_at())},\"claws\":[${place(g.bay.claw(0))},${place(g.bay.claw(1))}]"
-        for (kind, k) in [("door", bxr.workshop.DOOR), ("bonnet", bxr.workshop.BONNET), ("bumper", bxr.workshop.BUMPER), ("wheel", bxr.workshop.WHEEL), ("engine", bxr.workshop.ENGINE), ("gas", bxr.workshop.GAS)] {
-            if g.bay.piece_at(k) is .Some(p) { parts = "$parts,\"$kind\":${place(p)}" }
+        let (car, _) = g.bay.stand()
+        let parts = "\"car\":${place(car)},\"claws\":[${place(g.bay.claw(0))},${place(g.bay.claw(1))}]"
+        for (kind, k) in [("door", bxr.workshop.DOOR), ("bonnet", bxr.workshop.BONNET), ("boot", bxr.workshop.BOOT), ("bumper", bxr.workshop.BUMPER), ("wheel", bxr.workshop.WHEEL), ("engine", bxr.workshop.ENGINE), ("gas", bxr.workshop.GAS)] {
+            if visible(g.bay, w, k) is .Some(p) { parts = "$parts,\"$kind\":${place(p)}" }
         }
         let stage = match s.stage { .Waiting => "waiting", .On => "on", .Over => "over" }
         let state = match s.state { .Open => "open", .Done => "done", .Missed => "missed" }
-        return "{\"stage\":\"$stage\",\"clock\":${s.clock},\"points\":${s.points},\"best\":${s.best},\"cars\":${s.cars},\"orders\":${s.orders},\"chain\":${s.chain},\"order\":\"$state\",\"left\":${s.left()},\"standing\":${g.bay.standing()},\"milling\":${g.bay.milling()},\"jammed\":${g.bay.jammed()},\"stalled\":${g.bay.stalled()},\"carries\":${g.bay.carries()},\"blows\":${t.blows},\"torn\":${t.torn},\"fed\":${t.fed},\"panes\":${t.panes},\"blasts\":${t.blasts},$parts}"
+        let request = match s.job.order {
+            .Door => "door", .Wheel => "wheel", .Engine => "engine", .Gas => "gas", .Glass => "glass", .Whole => "whole"
+            .Doors => "doors", .Lids => "lids", .Wheels => "wheels", .Bumpers => "bumpers", .Bare => "bare"
+        }
+        let clock = if s.stage == .Over { 0.0 } else { s.clock }
+        return "{\"stage\":\"$stage\",\"clock\":$clock,\"points\":${s.points},\"best\":${s.best},\"cars\":${s.cars},\"orders\":${s.orders},\"chain\":${s.chain},\"request\":\"$request\",\"order\":\"$state\",\"left\":${s.left()},\"standing\":${g.bay.standing()},\"milling\":${g.bay.milling()},\"jammed\":${g.bay.jammed()},\"stalled\":${g.bay.stalled()},\"carries\":${g.bay.carries()},\"blows\":${t.blows},\"torn\":${t.torn},\"fed\":${t.fed},\"panes\":${t.panes},\"blasts\":${t.blasts},$parts}"
     }
     if name != "finish" { return "" }
     g.bay.finish(mut w, bxr.live.number_arg(args, "wet"), bxr.live.number_arg(args, "chips"), bxr.live.number_arg(args, "rust"))

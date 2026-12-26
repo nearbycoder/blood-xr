@@ -13,6 +13,8 @@ const CLEARED: u32 = 2500
 /// Parts and orders this close together multiply each other, up to five times.
 pub const CHAIN: f32 = 5.0
 const MOST: u32 = 5
+/// Seconds to read the results and let go of the last wreck.
+const RESULTS: f32 = 2.5
 
 @derive(Copy, Eq)
 pub enum Stage { Waiting, On, Over }
@@ -54,6 +56,8 @@ pub struct Earned {
     pub part: bool = false
     pub car: bool = false
     pub order: bool = false
+    /// The order's share of the points, including the chain it was paid on.
+    pub bonus: u32 = 0
     pub missed: bool = false
     pub began: bool = false
     pub ended: bool = false
@@ -88,6 +92,7 @@ priv fn Shift.fulfil(mut s: Shift, mut got: Earned) {
     s.state = .Done
     s.orders += 1
     got.order = true
+    got.bonus = AN_ORDER * s.chain
     s.pay(mut got, AN_ORDER)
     s.gain(mut got, ORDER_TIME)
 }
@@ -101,15 +106,17 @@ pub fn Shift.step(mut s: Shift, now: bxr.workshop.Tally, milling: bool, standing
     let act = hit || milling || now.torn > s.seen.torn
     if s.fresh {
         s.then = now
-        if standing { s.fresh = false; s.then = s.seen }
+        if standing || milling { s.fresh = false; s.then = s.seen }
     }
     if s.stage != .On { s.seed = bxr.geo.hash2(s.seed, (s.clock * 977.0).to_i32(), 7) }
-    // Long enough to read the end, and to let go of what they were holding.
-    if act && !s.fresh && (s.stage == .Waiting || (s.stage == .Over && s.clock > 2.5)) {
-        s = Shift { stage: .On, best: s.best, seen: s.seen, then: s.then, seed: s.seed, fresh: false, job: job(0, s.seed) }
+    if act && !s.fresh && (s.stage == .Waiting || (s.stage == .Over && s.clock >= RESULTS)) {
+        s = Shift { stage: .On, best: s.best, seen: s.seen, then: s.then, seed: s.seed, fresh: false, job: s.job }
         got.began = true
     }
     if s.stage == .On {
+        // A car that made it in at zero gets all the time it buys. The last bonus uses
+        // the whole seconds left after this frame, just like the rest of the shift.
+        s.clock = std.f32.max(s.clock - dt, 0.0)
         // The rollers take their own time, so nobody's chain breaks over it.
         if !milling && standing { s.hold = std.f32.max(s.hold - dt, 0.0) }
         if s.hold <= 0.0 { s.chain = 1 }
@@ -141,7 +148,6 @@ pub fn Shift.step(mut s: Shift, now: bxr.workshop.Tally, milling: bool, standing
             else { s.job = job(s.cars, s.seed); s.state = .Open; s.fresh = true }
         }
         s.points += got.points
-        s.clock = std.f32.max(s.clock - dt, 0.0)
         if s.cleared || (s.clock <= 0.0 && !milling) {
             s.stage = .Over
             s.clock = 0.0
@@ -164,6 +170,7 @@ pub fn Shift.begin_car(mut s: Shift) { s.fresh = true }
 
 /// Still to do for the order on the board.
 pub fn Shift.left(s: Shift) -> u32 {
+    if s.state == .Done { return 0 }
     let need = s.job.order.need()
     let have = if s.fresh { 0 } else { s.job.order.have(s.seen, s.then) }
     if have >= need { 0 } else { need - have }
