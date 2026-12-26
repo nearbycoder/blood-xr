@@ -1,0 +1,248 @@
+namespace nine_pints
+
+/// Count what the mixer was asked to start, including any accidental repeats between two pictures.
+struct Heard {
+    phrases: [[u32; 2]; 4] = [[0; 2]; 4]
+    taps: u32 = 0
+    drives: u32 = 0
+    felt: u32 = 0
+    cups: u32 = 0
+    songs: u32 = 0
+    stops: u32 = 0
+    pipes: u32 = 0
+    from: f32 = -1.0
+    level: f32 = -1.0
+}
+
+fn Player.heard(mut p: Player, seconds: f32) -> Heard {
+    let h = Heard {}
+    for _ in 0..(seconds / TICK).to_u64() {
+        p.tick()
+        for j in 0..4u64 {
+            let (a, b) = p.g.caller.takes[j]
+            h.phrases[j][0] += p.s.heard(bxr.abi.EVENT_SOUND, a)
+            h.phrases[j][1] += p.s.heard(bxr.abi.EVENT_SOUND, b)
+        }
+        h.taps += p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_TAP])
+        h.drives += p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_DRIVE])
+        h.felt += p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_FELT])
+        h.cups += p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_CUP])
+        h.pipes += p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_PIPE])
+        h.stops += p.s.heard(bxr.abi.EVENT_MUSIC, 0)
+        for e in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = e * bxr.abi.EVENT_STRIDE
+            if p.s.events[k] == bxr.abi.EVENT_SONG {
+                h.songs += 1
+                h.level = f32.from_bits(p.s.events[k + 4])
+                h.from = f32.from_bits(p.s.events[k + 5])
+            }
+            if p.s.events[k] == bxr.abi.EVENT_VOLUME { h.level = f32.from_bits(p.s.events[k + 1]) }
+        }
+    }
+    h
+}
+
+test "the pub trio hands over to the organ and resumes from the heard beat after a pause" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let opening = p.heard(0.6)
+    assert opening.songs == 0 && opening.pipes > 0
+    p.g.wish = .Some(.Play)
+    let first = p.heard(0.12)
+    assert first.songs == 1 && first.from == 0.0 && first.pipes == 0
+    p.f.beat = 0.75
+    let talk = p.heard(0.8)
+    assert talk.level > 0.0 && talk.level < first.level && talk.phrases[FIRST_TEE] == [1, 0]
+    assert p.w.shown(p.g.caller.back)
+    let later = p.heard(2.8)
+    assert later.phrases[FIRST_TEE] == [0, 1] && later.level == first.level && later.songs == 0 && later.pipes == 0
+    // A little reading time beyond the last word.
+    assert p.w.shown(p.g.caller.back)
+    p.wait(0.2)
+    assert !p.w.shown(p.g.caller.back)
+    p.f.beat = 11.25
+    p.g.wish = .Some(.Pause)
+    let pause = p.heard(0.3)
+    assert pause.stops == 1 && pause.songs == 0 && pause.pipes == 0
+    p.f.beat = bxr.abi.NO_BEAT
+    p.g.wish = .Some(.Close)
+    let resume = p.heard(0.2)
+    assert resume.songs == 1 && resume.from == 11.25
+    p.f.beat = 95.9
+    p.tick()
+    p.f.beat = bxr.abi.NO_BEAT
+    let organ = p.heard(0.8)
+    assert organ.songs == 0 && organ.pipes > 0 && p.g.band.part == .Waltz
+    p.g.tune = 191.99
+    let fresh = p.heard(0.1)
+    assert fresh.songs == 1 && fresh.from == 0.0
+}
+
+test "an unavailable recording gives way to the organ once, and music off silences both" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, HEART)
+    let h = p.heard(5.7)
+    assert h.songs == 1 && h.stops == 1 && h.pipes > 0
+    go_to(mut p.g, mut p.w, GUT)
+    let over = p.heard(0.55)
+    assert over.songs == 0 && over.pipes > 0
+    p.g.wish = .Some(.Music)
+    let rest = p.heard(0.9)
+    assert rest.pipes == 0 && rest.songs == 0
+}
+
+test "the commentator remarks on teeth once and never finishes a line after a retry, handoff or menu" {
+    let p = player(bxr.abi.MODE_AR)
+    set_players(mut p.g, mut p.w, 2)
+    go_to(mut p.g, mut p.w, TEETH)
+    let h = p.heard(0.75)
+    assert h.phrases[CHATTERER] == [1, 0] && p.w.shown(p.g.caller.back)
+    p.g.wish = .Some(.Restart)
+    let again = p.heard(2.5)
+    assert again.phrases[CHATTERER] == [0, 0] && again.songs == 0 && !p.w.shown(p.g.caller.back)
+    p.g.seat(1)
+    go_to(mut p.g, mut p.w, TEETH)
+    assert p.heard(2.5).phrases[CHATTERER] == [0, 0]
+    go_to(mut p.g, mut p.w, GUT)
+    assert p.heard(0.75).phrases[FIRST_TEE] == [1, 0]
+    p.g.wish = .Some(.Pause)
+    p.tick()
+    p.g.wish = .Some(.Close)
+    assert p.heard(2.0).phrases[FIRST_TEE] == [0, 0]
+    assert !p.w.shown(p.g.caller.back)
+}
+
+test "voice inherits a quiet old save and has its own switch, with the same caption when muted" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.w.restore("sounds", "0")
+    p.w.restore("best round", "20")
+    recall(mut p.g, mut p.w)
+    assert !p.g.set.commentary && !p.g.set.sounds && p.g.set.music
+    p.press(.Settings)
+    p.press(.Commentary)
+    assert p.g.set.commentary && !p.g.set.sounds && (p.w.saved("commentary") ?? "") == "1"
+    p.press(.Music)
+    p.press(.Back)
+    p.press(.Midnight)
+    assert p.g.night
+    let start = p.heard(2.65)
+    assert start.songs == 0 && start.pipes == 0 && start.phrases[COFFEE] == [1, 1]
+    go_to(mut p.g, mut p.w, TEETH)
+    let _ = tool(mut p.g, mut p.w, "setting", "{\"name\":\"commentary\",\"to\":\"off\"}")
+    let quiet = p.heard(0.75)
+    assert p.w.shown(p.g.caller.back) && quiet.phrases[CHATTERER] == [0, 0]
+    assert (p.w.saved("commentary") ?? "") == "0"
+    p.g.set.commentary = true
+    assert p.heard(2.3).phrases[CHATTERER] == [0, 0]
+    // Unmuting halfway through must not start the second half alone.
+    p.f.choices.volume = 0.0
+    p.g.wish = .Some(.Midnight)
+    assert p.heard(0.8).phrases[FIRST_TEE] == [0, 0]
+    assert p.w.shown(p.g.caller.back)
+    p.f.choices.volume = 1.0
+    assert p.heard(2.6).phrases[FIRST_TEE] == [0, 0]
+}
+
+test "a felt putt, a scoring cup and their replay have the same contact but only one call" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, HEART)
+    p.wait(0.6)
+    let cup = p.g.table.hole.cups[0].at
+    p.g.table.put(cup.x, cup.z + 0.30)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.9)), math.Vec3.ZERO)
+    let h = p.heard(3.5)
+    assert p.g.table.state == .In && h.cups == 1
+    assert h.taps == 1 && h.drives == 0 && h.felt > 0 && h.phrases[ACE] == [1, 1]
+    p.g.wish = .Some(.Replay)
+    let replay = p.heard(3.5)
+    assert replay.taps == 1 && replay.drives == 0 && replay.felt > 0 && replay.cups == 1
+    assert replay.phrases[ACE] == [0, 0] && p.g.card.aces == 1
+    p.g.wish = .Some(.Restart)
+    p.tick()
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -3.4)), math.Vec3.ZERO)
+    let hit = p.heard(0.45)
+    assert hit.drives == 1 && hit.taps == 0 && hit.felt > 0 && hit.felt <= 4
+    p.g.wish = .Some(.Pause)
+    assert p.heard(0.5).felt == 0
+}
+
+test "the call belongs to an ace, never practice or a second stroke" {
+    let p = player(bxr.abi.MODE_FLAT)
+    for id in [PALM, RIBS] {
+        go_to(mut p.g, mut p.w, id)
+        if id != PALM { p.g.strokes = 1 }
+        let cup = p.g.table.hole.cups[0].at
+        p.g.table.put(cup.x, cup.z + 0.22)
+        p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.7)), math.Vec3.ZERO)
+        let h = p.heard(3.4)
+        assert h.cups == 1 && h.phrases[ACE] == [0, 0]
+    }
+    p.g.set.sounds = false
+    go_to(mut p.g, mut p.w, TEETH)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -3.2)), math.Vec3.ZERO)
+    let h = p.heard(2.8)
+    assert h.drives == 0 && h.felt == 0 && h.cups == 0 && h.phrases[CHATTERER] == [1, 1]
+}
+
+test "a quick restart or advance leaves the fireworks and the giant's reply at the cup" {
+    for retry in [true, false] {
+        let p = player(bxr.abi.MODE_FLAT)
+        go_to(mut p.g, mut p.w, HEART)
+        let cup = p.g.table.hole.cups[0].at
+        p.g.table.put(cup.x, cup.z + 0.30)
+        p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.9)), math.Vec3.ZERO)
+        for _ in 0..90u64 {
+            p.tick()
+            if p.g.made { break }
+        }
+        assert p.g.made && p.g.joy > 0.0
+        p.wait(if retry { 0.9 } else { 2.45 })
+        assert p.g.caller.speaking
+        if retry { assert p.g.has > 0 } else { assert p.g.mumbles > 0 }
+        p.g.wish = .Some(if retry { .Restart } else { .Next })
+        for _ in 0..240u64 {
+            p.tick()
+            assert p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_BURST) == 0
+            assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_SPLAT]) == 0
+            assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.sounds[N_HA]) == 0
+            assert p.s.heard(bxr.abi.EVENT_SOUND, p.g.caller.takes[ACE].1) == 0
+        }
+        assert !p.g.made && p.g.strokes == 0 && (p.g.at == HEART) == retry
+    }
+}
+
+test "commentary can appear, move and clear in a warm headset frame without allocating" {
+    let p = player(bxr.abi.MODE_VR)
+    for id in [GUT, TEETH] {
+        go_to(mut p.g, mut p.w, id)
+        p.wait(0.25)
+        let seen = false
+        for _ in 0..270u64 {
+            let n = std.perf.heap_allocs()
+            p.tick()
+            assert std.perf.heap_allocs() == n
+            if p.w.shown(p.g.caller.back) { seen = true }
+        }
+        assert seen && !p.w.shown(p.g.caller.back)
+    }
+}
+
+test "muted menus still buzz the controller and turn off the teleport sound" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.set.sounds = false
+    p.wait(0.5)
+    let .Some(at) = p.g.menu.find(.Play) else { assert false; return }
+    let head = p.w.rig.to_world(p.f.head).pos
+    let hand = head.add(v3(0.0, -0.4, 0.0)).add(at.sub(head).scale(0.25))
+    let dir = at.sub(hand).normalize_or_zero()
+    let buzzes: u32 = 0
+    for i in 0..30u64 {
+        p.put_hand(1, hand, dir, dir.cross(math.Vec3.Y).normalize_or_zero())
+        p.trigger(1, i >= 20 && i < 26)
+        p.tick()
+        assert p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_CLICK) == 0
+        assert p.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_HOVER) == 0
+        buzzes += p.s.heard(bxr.abi.EVENT_HAPTIC, 1)
+    }
+    assert p.g.at == GUT && buzzes > 0
+    assert !p.g.loco.teleport.cues.sound && p.g.loco.teleport.cues.haptic
+}

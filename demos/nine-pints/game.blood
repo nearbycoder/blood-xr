@@ -15,6 +15,7 @@ pub struct Settings {
     pub calm: bool = false
     pub sounds: bool = true
     pub music: bool = true
+    pub commentary: bool = true
 }
 
 /// The last putt, as it went.
@@ -26,6 +27,7 @@ pub struct Tape {
     ticks: u32 = 0
     facing: math.Vec3 = math.Vec3.NEG_Z
     start_turn: math.Quat = math.Quat.IDENTITY
+    speed: f32 = 0.0
     cup_at: u64 = SAMPLES
     /// What it met, and at which sample.
     met: Vec<(u64, Bump)>
@@ -65,6 +67,8 @@ pub struct Game {
     pub strokes: u32
     pub set: Settings
     pub paused: bool
+    /// A desktop window can lose focus while still drawing frames.
+    away: bool = false
     /// Seconds since this hole was over, or below 0 while it isn't.
     pub over: f32
     /// It went in, and not only over the limit.
@@ -162,7 +166,9 @@ pub struct Game {
     blend: u32
     pub time: f32
 
-    sounds: [u32; 18]
+    sounds: [u32; 22]
+    caller: Commentator
+    band: Band = Band {}
     turn: u64
     hush: f32
     snore: f32
@@ -197,6 +203,10 @@ const N_SNORE: u64 = 14
 const N_PIPE: u64 = 15
 const N_ROLL: u64 = 16
 const N_BUTTON: u64 = 17
+const N_TAP: u64 = 18
+const N_DRIVE: u64 = 19
+const N_FELT: u64 = 20
+const N_CUP: u64 = 21
 
 /// Low in the west behind the giant's left shoulder.
 pub const SUN: math.Vec3 = math.Vec3 { x: 0.52, y: -0.62, z: -0.59 }
@@ -232,10 +242,12 @@ pub fn setup(mut w: bxr.World) -> Game {
     pops.reach = 2.2
     let hint = Balloon.new(mut w, kit, "Pinch, point your hand down, and swing")
     let voice = Balloon.new(mut w, kit, "Is somebody playing golf in here?")
+    let caller = Commentator.new(mut w, kit)
     let sounds = [
         w.load_sound(TOCK), w.load_sound(KNOCK), w.load_sound(RATTLE), w.load_sound(BONE_NOTE), w.load_sound(BOUNCE), w.load_sound(CLACK), w.load_sound(ZAP)
         w.load_sound(SIZZLE), w.load_sound(GUSH), w.load_sound(SPLAT), w.load_sound(GULP), w.load_sound(LUB), w.load_sound(DUB), w.load_sound(HA), w.load_sound(SNORE)
         w.load_sound(PIPE), w.load_sound(ROLL), w.load_sound(BUTTON)
+        w.load_sound("audio/tap.mp3"), w.load_sound("audio/drive.mp3"), w.load_sound("audio/felt.mp3"), w.load_sound("audio/cup.mp3")
     ]
     let look = bxr.interact.Look.new(mut w)
     let loco = bxr.interact.Locomotion.new(mut w, look)
@@ -251,7 +263,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         swung: 9.0, swing_way: math.Vec3.NEG_Z, swing_from: math.Vec3.ZERO, tape: Tape { at: Vec.filled(SAMPLES, math.Vec3.ZERO), met }
         menu, gore, things, organs, park, giant, paints: p, lights: l, tray: board, pops, hint, hinting: 0, jumps: 0, putts: 0
         holder, spot: home(PALM), eye: 1.6, placed: false, cam: math.Vec3.ZERO, cam_yaw: 0.0, cam_set: false, view: 0
-        keys: 0, buttons: [0; 2], mode: 99, blend: 0, time: 0.0, sounds, turn: 0, hush: 0.0, snore: 3.0, tune: 0.0, noted: 999
+        keys: 0, buttons: [0; 2], mode: 99, blend: 0, time: 0.0, sounds, caller, turn: 0, hush: 0.0, snore: 3.0, tune: 0.0, noted: 999
     }
 }
 
@@ -287,7 +299,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     let rays = point(g, f, actors)
     hang(mut g, mut w, f)
-    let act = g.menu.step(mut w, rays, f.head.pos, f.blend, !flat, g.off(), dt)
+    let act = g.menu.step(mut w, rays, f.head.pos, f.blend, !flat, g.off(), dt, g.volume() > 0.0)
     if g.wish_hole is .Some(id) { act = .Hole { id }; g.wish_hole = .None }
     if g.wish is .Some(a) { act = a; g.wish = .None }
     let space = (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 && (g.keys & bxr.abi.KEY_SPACE) == 0
@@ -308,6 +320,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode == bxr.abi.MODE_VR { swing_club(mut g, mut w, f, actors, dt) } else {
         pull_back(mut g, mut w, f, actors, dt, space && act == .Nothing)
     }
+    g.caller.step(mut w, f, !g.menu.up() && !g.paused && !g.away && g.tape.now < 0.0 && g.finale == 0.0, g.set.commentary)
     g.seen = f.head.pos
     if g.tape.now < 0.0 { g.celebrate(mut w, now) }
 
@@ -330,6 +343,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.draw(mut w, f, dt)
     g.listen(mut w, f, now)
     if flat { g.follow(mut w, f, dt) } else if !table {
+        g.loco.teleport.cues.sound = g.set.sounds
         for i in 0..2u64 { g.loco.mute[i] = g.menu.over[i] || (i == g.hand && g.holding && g.tracker.hands[i].source == .Hand) }
         let m = g.loco.step(mut w, g.tracker, f)
         // Neither a leap nor a walk with the club in hand is a swing.
@@ -345,10 +359,12 @@ priv fn Game.off(g: Game) -> u64 { if g.mode == bxr.abi.MODE_FLAT { 9 } else { 1
 priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let first = g.mode == 99
     g.mode = f.mode
+    if g.mode != bxr.abi.MODE_FLAT { g.away = false }
     g.blend = f.blend
     g.placed = false
     g.pull = Pull {}
     g.club.drop()
+    if !first { g.caller.cut(mut w) }
     if first { recall(mut g, mut w) }
     g.dress(mut w)
 }
@@ -468,7 +484,7 @@ priv fn Game.to_ball(mut g: Game) {
 
 /// Begins a hole, or begins it again.
 pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
-    if g.all_in() && id < HOLES { g.clear_cards(); g.giant.laugh = 0.0 }
+    if g.all_in() && id < HOLES { g.clear_cards() }
     let other = id != g.at
     if other {
         if g.mode == bxr.abi.MODE_AR { g.organs[g.at].put(mut w, home(g.at), false) }
@@ -482,6 +498,13 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     g.things.wipe()
     g.things.throw_flag(false)
     g.pops.clear(mut w)
+    // A quick retry can beat the last rocket, the giant's reply and even the first
+    // drop from the cup. Leave the marks on the green, but no more sounds to come.
+    g.gore.clear()
+    g.joy = 0.0
+    g.has = 0
+    g.giant.laugh = 0.0
+    g.mumbles = 0
     g.speaks = 0.0
     g.strokes = 0
     g.over = -1.0
@@ -496,6 +519,7 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     if g.owing > 0.0 { g.owing = 0.0; g.pints = g.filled() }
     g.paused = false
     g.menu.open(mut w, .None)
+    g.caller.tee(mut w, id, g.night)
     g.to_ball()
     if other && g.mode == bxr.abi.MODE_FLAT { g.cam_set = false }
     g.tell(mut w)
@@ -524,9 +548,11 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.table.rate = if g.night { HURRY } else { 1.0 }
     if g.unlocked() { g.dark.prepare(mut w) }
     g.fall(mut w, 0.0, true)
+    let sounds = w.saved_number("sounds", 1, 99_999)
     g.set = Settings {
         left: w.saved_number("left-handed", 0, 99_999) == 1, little: w.saved_number("little blood", 0, 99_999) == 1, calm: w.saved_number("calm light", 0, 99_999) == 1
-        sounds: w.saved_number("sounds", 1, 99_999) == 1, music: w.saved_number("music", 1, 99_999) == 1
+        sounds: sounds == 1, music: w.saved_number("music", 1, 99_999) == 1
+        commentary: w.saved_number("commentary", sounds, 99_999) == 1
     }
     g.pints = g.card.played().to_f32()
     g.hand = if g.set.left { 0 } else { 1 }
@@ -547,7 +573,7 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
     if g.party.on() { g.party.left[i] = s.left }
     // Only the first player's hand is the one to remember.
     let left = if g.party.on() { g.party.left[0] } else { s.left }
-    for x in [("left-handed", left), ("little blood", s.little), ("calm light", s.calm), ("sounds", s.sounds), ("music", s.music)] { w.save(x.0, if x.1 { "1" } else { "0" }) }
+    for x in [("left-handed", left), ("little blood", s.little), ("calm light", s.calm), ("sounds", s.sounds), ("music", s.music), ("commentary", s.commentary)] { w.save(x.0, if x.1 { "1" } else { "0" }) }
     g.menu.write_settings(s)
 }
 
@@ -629,6 +655,7 @@ fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .CalmLight => { g.set.calm = !g.set.calm; keep_settings(mut g, mut w) }
         .Sounds => { g.set.sounds = !g.set.sounds; keep_settings(mut g, mut w) }
         .Music => { g.set.music = !g.set.music; keep_settings(mut g, mut w) }
+        .Commentary => { g.set.commentary = !g.set.commentary; keep_settings(mut g, mut w) }
     }
 }
 
@@ -804,6 +831,18 @@ pub fn cancel_pull(h: u64) {
     std.hot.box_restore<State>(move lease, move s)
 }
 
+/// A visible page behind another window still gets frames. The headset has its own visibility.
+@export("bxr_nine_pints_focus")
+pub fn page_focus(h: u64, focused: u32) {
+    let .Claimed(ticket) = std.hot.try_box_ticket<State>(h, KEY) else { return }
+    let (lease, s) = std.hot.box_open<State>(move ticket)
+    if s.game.mode == bxr.abi.MODE_FLAT {
+        s.game.away = focused == 0
+        if s.game.away { s.game.caller.cut(mut s.world) }
+    }
+    std.hot.box_restore<State>(move lease, move s)
+}
+
 /// On a page and on a table: press, pull back, let go.
 priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32, space: bool) {
     let flat = f.mode == bxr.abi.MODE_FLAT
@@ -897,6 +936,7 @@ pub fn Game.strike(mut g: Game, mut w: bxr.World, vel: math.Vec3, spin: math.Vec
     g.tape.used = 1
     g.tape.hole = g.at
     g.tape.clock = g.table.clock
+    g.tape.speed = hard
     g.tape.ticks = 0
     g.tape.cup_at = SAMPLES
     g.tape.facing = g.dir
@@ -908,6 +948,7 @@ pub fn Game.strike(mut g: Game, mut w: bxr.World, vel: math.Vec3, spin: math.Vec
     let cup = g.table.hole.nearest_cup(ball.pos).at
     g.tally = Tally { from: std.f32.hypot(cup.x - ball.pos.x, cup.z - ball.pos.z) }
     g.grain = 0.0
+    g.spin_was = ball.pos
     g.table.strike(ball)
     g.things.lift(v3(ball.pos.x, ball.pos.y - BALL, ball.pos.z))
     g.was = .Rolling
@@ -917,7 +958,7 @@ pub fn Game.strike(mut g: Game, mut w: bxr.World, vel: math.Vec3, spin: math.Vec
     if g.menu.screen == .Main { g.menu.open(mut w, .None) }
     g.tell(mut w)
     let h = unit(hard / 3.5)
-    g.say(mut w, N_TOCK, at, 0.35 + 0.6 * h, 0.92 + 0.22 * h)
+    g.tick_club(mut w, at, hard)
     // Glass full of blood doesn't keep all of it in.
     let way = vel.normalize_or_zero()
     g.gore.burst(at, way.scale(0.8).add(v3(0.0, 0.7, 0.0)), 0.8 + 1.5 * h, 0.45, (4.0 + 16.0 * h).to_u64(), 0.0045 + 0.002 * h)
@@ -956,6 +997,8 @@ fn Game.can_replay(g: Game) -> bool {
 priv fn Game.play_tape(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !g.can_replay() { return }
     g.tape.now = 0.0
+    g.grain = 0.0
+    g.spin_was = g.tape.at[0]
     g.tape.rest = g.table.ball
     g.tape.rest_clock = g.table.clock
     g.tape.rest_turn = g.things.turn
@@ -1003,7 +1046,7 @@ priv fn Game.stop_tape(mut g: Game, mut w: bxr.World) {
 /// The ball runs the way it did, with everything on the hole where it was.
 priv fn Game.replay(mut g: Game, mut w: bxr.World, dt: f32) {
     if dt == 0.0 || g.mode == bxr.abi.MODE_VR && g.loco.going() { return }
-    if g.tape.now == 0.0 { g.say(mut w, N_TOCK, g.spot.point(g.tape.at[0]), 0.5, 1.0) }
+    if g.tape.now == 0.0 { g.tick_club(mut w, g.spot.point(g.tape.at[0]), g.tape.speed) }
     let before = (g.tape.now / SAMPLE).to_u64()
     g.tape.now += dt
     let i = (g.tape.now / SAMPLE).to_u64()
@@ -1020,10 +1063,12 @@ priv fn Game.replay(mut g: Game, mut w: bxr.World, dt: f32) {
     }
     let p = g.table.ball.pos
     if p.y > -0.05 { g.things.roll(v3(p.x, p.y - BALL, p.z)) }
+    if i < g.tape.cup_at { g.rumble(mut w) }
+    g.spin_was = p
     // Let the flag fly again without scoring the shot or adding another pint.
     if before <= g.tape.cup_at && i > g.tape.cup_at {
         g.things.throw_flag(true)
-        g.say(mut w, N_RATTLE, g.spot.point(p), 0.95, 1.0)
+        g.in_cup(mut w, g.spot.point(p))
     }
     for k in 0..g.tape.met.len() {
         let (when, b) = g.tape.met[k]
@@ -1055,16 +1100,34 @@ priv fn Game.meet(mut g: Game, mut w: bxr.World) {
     g.spin_was = p
 }
 
-/// A ball is heard as it rolls: a soft grain every so many centimetres, that hurries and rises with it.
+/// Keep some of the ring of the glass under the dry contact. The glass is in the module
+/// itself, so even before the recordings arrive every stroke and cup can be heard.
+priv fn Game.tick_club(mut g: Game, mut w: bxr.World, at: math.Vec3, hard: f32) {
+    let h = unit(hard / 3.5)
+    g.say(mut w, if hard < 1.9 { N_TAP } else { N_DRIVE }, at, 0.44 + 0.50 * h, 0.93 + 0.14 * h)
+    g.say(mut w, N_TOCK, at, 0.12 + 0.15 * h, 0.92 + 0.22 * h)
+}
+
+priv fn Game.in_cup(mut g: Game, mut w: bxr.World, at: math.Vec3) {
+    g.say(mut w, N_CUP, at, 0.93, 1.0)
+    g.say(mut w, N_RATTLE, at, 0.16, 1.0)
+}
+
+/// Follow the ball in short grains so that turns, a drop and a pause are heard where they happen.
 priv fn Game.rumble(mut g: Game, mut w: bxr.World) {
     let fast = g.table.ball.vel.length()
     let p = g.table.ball.pos
     g.grain += smaller(p.distance(g.spin_was), 0.2)
-    // Never more than some fourteen a second, which is where they run into each other.
-    if g.grain < larger(0.055, fast * 0.072) || fast < 0.05 { return }
+    if g.grain < larger(0.055, fast * 0.13) || fast < 0.05 { return }
     g.grain = 0.0
-    let (loud, pitch) = match g.table.on { 1 => (0.50f32, 0.62f32), 2 => (0.45f32, 1.35f32), _ => (0.34f32, 0.95f32) }
-    g.say(mut w, N_ROLL, g.spot.point(p), loud * unit(0.25 + fast * 0.42), pitch * (0.80 + 0.17 * fast))
+    let hint = if g.tape.now < 0.0 { g.table.hint } else { NOWHERE }
+    let floor = g.table.hole.floor(p.x, p.z, g.table.clock, mut hint)
+    if floor.on == ON_GROUND || floor.on == ON_ACID || p.y > floor.y + BALL + 0.01 { return }
+    let (loud, pitch) = match floor.on { ON_TRACK => (0.31f32, 0.62f32), ON_RAFT => (0.38f32, 1.35f32), _ => (0.22f32, 0.95f32) }
+    let at = g.spot.point(p)
+    let level = unit(0.18 + fast * 0.42)
+    if floor.on == ON_GREEN { g.say(mut w, N_FELT, at, 0.28 * level, 0.86 + 0.11 * fast) }
+    g.say(mut w, N_ROLL, at, loud * level, pitch * (0.80 + 0.17 * fast))
 }
 
 /// So close, and past it. Said once, as the ball leaves.
@@ -1235,8 +1298,8 @@ priv fn Game.holed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let at = g.spot.point(cup.at)
     let k = g.spot.k
     let up = v3(0.0, 1.0, 0.0)
-    g.say(mut w, N_RATTLE, at, 0.95, 1.0)
-    g.say(mut w, N_GUSH, at, 0.8, 1.0)
+    g.in_cup(mut w, at)
+    g.say(mut w, N_GUSH, at, 0.44, 1.0)
     g.things.throw_flag(true)
     if g.mode == bxr.abi.MODE_VR { w.haptic(g.hand.to_u32(), 0.6, 120.0) }
     if g.at == PALM {
@@ -1268,6 +1331,7 @@ priv fn Game.holed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.tally.praise() is .Some(s) { g.pop(mut w, over, s, if ace { 2.0 } else { 1.4 }, long) }
     w.sound(bxr.abi.SND_CHIME, at, 0.55 * g.volume(), if ace { 1.5 } else if good { 1.2 } else { 0.9 }, BELL)
     if ace {
+        g.caller.offer(mut w, ACE)
         g.joy = 6.0
         g.next_rocket = 0.0
         g.has = 7
@@ -1311,8 +1375,9 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
             let had = g.pints
             g.pints = g.filled()
             if !table {
-                g.say(mut w, N_GULP, spout(), 1.0, 0.9)
-                w.sound_near(g.sounds[N_GULP], 0.25 * g.volume(), 0.85)
+                let swallow: f32 = if g.caller.speaking { 0.27 } else { 1.0 }
+                g.say(mut w, N_GULP, spout(), swallow, 0.9)
+                w.sound_near(g.sounds[N_GULP], 0.25 * swallow * g.volume(), 0.85)
                 g.giant.swallowed = 0.0
                 g.gore.burst(spout(), v3(0.0, 1.0, 0.3), 2.2, 0.6, 24, 0.022)
                 // He says something in his sleep. The ninth he keeps for when he is awake.
@@ -1334,14 +1399,14 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
             let tints = [v3(1.0, 0.10, 0.05), v3(1.0, 0.55, 0.08), v3(0.06, 0.85, 0.75), v3(1.0, 0.16, 0.45)]
             let far: f32 = if g.finale > 0.0 { 3.6 } else { 2.9 }
             g.gore.firework(cup, far * if table { 0.3 } else { 1.0 }, tints[g.gore.rng.below(4).to_u64()])
-            w.sound(bxr.abi.SND_BURST, cup, 0.7 * g.volume(), g.gore.rng.range(0.8, 1.3), BANG)
+            w.sound(bxr.abi.SND_BURST, cup, (if g.caller.speaking { 0.20 } else { 0.7 }) * g.volume(), g.gore.rng.range(0.8, 1.3), BANG)
             // Paper comes down round whoever did it, wherever they stand.
             if g.papered % 4 != 3 { g.gore.paper(g.seen.add(v3(g.gore.rng.range(-1.6, 1.6), 1.9, g.gore.rng.range(-1.6, 1.6)).scale(larger(k, 0.3))), v3(0.0, 0.4, 0.0), 1.6, 1.4, 22) }
             g.papered += 1
         }
         if g.finale > 0.0 && g.gore.rng.unit() < dt * 2.5 { g.gore.jet(v3(g.gore.rng.range(-4.0, 4.0), 0.0, g.gore.rng.range(-4.6, -1.0)), v3(0.0, 1.0, 0.0), 6.5, 0.020, 1.2) }
     }
-    if g.mumbles > 0 {
+    if g.mumbles > 0 && !g.caller.speaking {
         g.next_mumble -= dt
         if g.next_mumble <= 0.0 {
             g.mumbles -= 1
@@ -1357,7 +1422,11 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
             g.has -= 1
             g.next_ha = 0.31
             let bend = 0.86 + 0.02 * (g.has % 4).to_f32()
-            if table { w.sound(g.sounds[N_HA], g.spot.pos, 0.5 * g.volume(), bend * 1.3) } else { w.sound(g.sounds[N_HA], mouth_at(), 1.0 * g.volume(), bend, carry(N_HA)); w.sound_near(g.sounds[N_HA], 0.22 * g.volume(), bend) }
+            // Don't save up a chorus of laughs for the moment the commentator finishes.
+            if !g.caller.speaking {
+                if table { w.sound(g.sounds[N_HA], g.spot.pos, 0.5 * g.volume(), bend * 1.3) }
+                else { w.sound(g.sounds[N_HA], mouth_at(), g.volume(), bend, carry(N_HA)); w.sound_near(g.sounds[N_HA], 0.22 * g.volume(), bend) }
+            }
         }
     }
     if g.finale > 0.0 {
@@ -1586,7 +1655,7 @@ priv fn Game.follow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
 
 // ── Sounds ─────────────────────────────────────────────────────────────────────────────────────
 
-fn Game.volume(g: Game) -> f32 { if g.set.sounds { 1.0 } else { 0.0 } }
+fn Game.volume(g: Game) -> f32 { if g.set.sounds && !g.away { 1.0 } else { 0.0 } }
 
 /// A sound that never comes twice the same.
 priv fn Game.say(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3, gain: f32, pitch: f32) {
@@ -1602,7 +1671,10 @@ priv fn carry(which: u64) -> f32 {
     match which {
         N_TOCK => 1.0,
         N_HA | N_SNORE | N_GULP => 4.0,
-        N_ROLL | N_SPLAT => 3.5,
+        N_TAP | N_DRIVE => 2.2,
+        N_CUP => 6.0,
+        N_KNOCK | N_CLACK | N_BONE | N_BOUNCE => 3.5,
+        N_ROLL | N_SPLAT | N_FELT => 3.5,
         N_BUTTON | N_LUB | N_DUB | N_GUSH => 2.5,
         _ => 2.0,
     }
@@ -1628,30 +1700,38 @@ const PACE: f32 = 2.75
 
 /// All that sounds by itself: the organ, the heart, the sleeper, and drops that land.
 priv fn Game.listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
-    if dt == 0.0 { return }
+    let swing = g.trio(mut w, f, dt)
+    if dt == 0.0 || g.away { return }
     g.hush -= dt
-    if g.gore.heard > 0.02 && g.hush <= 0.0 { g.hush = 0.09; let at = g.gore.heard_at; let loud = smaller(g.gore.heard, 0.5); g.say(mut w, N_SPLAT, at, loud, 1.1) }
+    if g.gore.heard > 0.02 && g.hush <= 0.0 {
+        g.hush = 0.09
+        let loud = smaller(g.gore.heard, 0.5) * if g.caller.speaking { 0.26 } else { 1.0 }
+        g.say(mut w, N_SPLAT, g.gore.heard_at, loud, 1.1)
+    }
     if g.at == HEART && g.table.clock < 1.9 {
         let u = g.table.clock
         let at = g.spot.point(v3(0.0, 0.3, -3.2))
         if u >= 0.02 && u - dt * g.table.rate < 0.02 { g.say(mut w, N_LUB, at, 1.0, 1.0) }
         if u >= 1.22 && u - dt * g.table.rate < 1.22 { g.say(mut w, N_DUB, at, 0.9, 1.0) }
     }
-    if g.mode != bxr.abi.MODE_AR && g.giant.awake < 0.3 && g.giant.laugh == 0.0 && g.speaks <= 0.0 && g.giant.level < 5.5 {
+    if g.mode != bxr.abi.MODE_AR && !g.caller.speaking && g.giant.awake < 0.3 && g.giant.laugh == 0.0 && g.speaks <= 0.0 && g.giant.level < 5.5 {
         g.snore -= dt
         if g.snore <= 0.0 { g.snore = 5.7; g.say(mut w, N_SNORE, mouth_at(), 0.8, 0.9) }
     }
-    if !g.set.music { return }
+    if !g.set.music || swing { return }
     // Awake, he claps along, and the band hurries.
     g.tune += dt * PACE * if g.joy > 0.0 || g.night { 1.25 } else { 1.0 }
-    if g.tune >= 192.0 { g.tune -= 192.0 }
+    if g.tune >= 192.0 {
+        g.tune -= 192.0
+        if g.band.part == .Waltz { g.band.part = .Ready; return }
+    }
     let beat = g.tune.to_u32()
     if beat == g.noted { return }
     g.noted = beat
     let i = (beat % 48).to_u64()
     // The tune comes twice, and then the chords have it to themselves for a while.
     let quiet = beat >= 96 && beat < 144
-    let loud: f32 = if g.table.state == .Still { 0.10 } else { 0.13 }
+    let loud: f32 = if g.caller.speaking { 0.04 } else if g.table.state == .Still { 0.10 } else { 0.13 }
     let (root, a, b) = CHORDS[i / 3]
     if i % 3 == 0 { w.sound_near(g.sounds[N_PIPE], loud * 1.5, halves(root + 12)) } else {
         w.sound_near(g.sounds[N_PIPE], loud * 0.45, halves(a))
@@ -1660,7 +1740,6 @@ priv fn Game.listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     if !quiet && WALTZ[i] != HUSHED {
         w.sound_near(g.sounds[N_PIPE], loud, halves(WALTZ[i]))
         // With most of his blood back he hums along in his sleep.
-        if g.mode != bxr.abi.MODE_AR && g.giant.level > 5.5 && g.speaks <= 0.0 && g.giant.laugh == 0.0 { w.sound(g.sounds[N_HA], mouth_at(), 0.45 * g.volume(), 1.12 * halves(WALTZ[i] - 7), carry(N_HA)) }
+        if g.mode != bxr.abi.MODE_AR && !g.caller.speaking && g.giant.level > 5.5 && g.speaks <= 0.0 && g.giant.laugh == 0.0 { w.sound(g.sounds[N_HA], mouth_at(), 0.45 * g.volume(), 1.12 * halves(WALTZ[i] - 7), carry(N_HA)) }
     }
-    let _ = f
 }
