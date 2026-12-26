@@ -34,9 +34,10 @@ pub struct Rings {
     /// How long ago each was caught, or below 0.
     since: [f32; 13]
     order: [u32; 13]
-    /// Where it was when it was caught, in the carriage's space, and where it was a frame ago.
+    /// Where it was when it was caught, in the carriage's space.
     had: [math.Vec3; 13]
-    last: [math.Vec3; 13]
+    /// Its depth one frame ago. Unseen rings have no crossing to count.
+    last: [Option<f32>; 13]
     pub count: u32
     /// The one a mouse is on, which shines, or HELD_OUT.
     pub eyed: u64
@@ -50,7 +51,7 @@ pub fn Rings.new(mut w: bxr.World, paints: Paints, bones: Bones, t: Track) -> Ri
     let r = Rings {
         rings: w.spawn_batch(w.mesh(ring), paints.all[BRASS], HELD_OUT), arms: w.spawn_batch(bones.sleeve, bones.cloth, HELD_OUT)
         left: w.spawn_batch(bones.hand[0], bones.bone, 6), right: w.spawn_batch(bones.hand[1], bones.bone, 7)
-        at: [bxr.input.Pose.IDENTITY; 13], from: [o; 13], since: [-1.0; 13], order: [0; 13], had: [o; 13], last: [v3(0.0, 0.0, -99.0); 13], count: 0, eyed: HELD_OUT, shown: true
+        at: [bxr.input.Pose.IDENTITY; 13], from: [o; 13], since: [-1.0; 13], order: [0; 13], had: [o; 13], last: [.None; 13], count: 0, eyed: HELD_OUT, shown: true
     }
     let c = w.colors(r.arms)
     for i in 0..HELD_OUT {
@@ -66,7 +67,8 @@ pub fn Rings.new(mut w: bxr.World, paints: Paints, bones: Bones, t: Track) -> Ri
 
 pub fn Rings.again(mut r: Rings) {
     r.count = 0
-    for i in 0..HELD_OUT { r.since[i] = -1.0; r.last[i] = v3(0.0, 0.0, -99.0) }
+    r.eyed = HELD_OUT
+    for i in 0..HELD_OUT { r.since[i] = -1.0; r.last[i] = .None }
 }
 pub fn Rings.recall(mut r: Rings, mask: u32) {
     r.again()
@@ -105,6 +107,7 @@ pub fn Rings.swept(mut r: Rings, mut w: bxr.World, n: Now, from: math.Vec3, way:
 /// Has one, from wherever it is now.
 pub fn Rings.take(mut r: Rings, mut w: bxr.World, n: Now, i: u64, snd: Sounds) {
     if r.since[i] >= 0.0 { return }
+    if r.eyed == i { r.eyed = HELD_OUT }
     r.since[i] = 0.0
     r.had[i] = to_local(n.car, r.at[i].pos)
     r.order[i] = r.count
@@ -119,22 +122,21 @@ pub fn Rings.take(mut r: Rings, mut w: bxr.World, n: Now, i: u64, snd: Sounds) {
     }
 }
 
-/// Holds them out and lets hands take them. Says which hand caught one just now.
-pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) -> Option<u64> {
+/// Holds them out. On a pair both hands can feel the catch in the same frame.
+pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) {
     let on = n.at > DROP - 1.0 && n.at < NAVE + 1.6
-    if !on && r.count == 0 { r.hide(mut w); return .None }
+    if !on && r.count == 0 { r.hide(mut w); return }
     r.shown = true
-    let out: Option<u64> = .None
     let k: u64 = 0
     let (lefts, rights) = (0u64, 0u64)
     let arms: u64 = 0
     for i in 0..HELD_OUT {
         let ahead = DROP + PLACES[i].0 - n.at
         let caught = r.since[i] >= 0.0
-        if on && !caught && ahead < 6.0 {
+        if on && !caught && ahead < 6.0 && ahead > -2.0 && n.dt > 0.0 {
             let now = to_local(n.car, r.at[i].pos)
-            let was = r.last[i].z
-            r.last[i] = now
+            let was = r.last[i] ?? now.z
+            r.last[i] = .Some(now.z)
             for h in 0..2u64 {
                 if r.since[i] >= 0.0 { continue }
                 // A frame of this is a hand's breadth, so what counts is whether it went by in between.
@@ -144,7 +146,7 @@ pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) -> Option
                     if math.Vec2.new(hand.x - now.x, hand.y - now.y).length() > CATCH { continue }
                     r.take(mut w, n, i, snd)
                     r.had[i] = v3(now.x, now.y, hand.z)
-                    out = .Some(h)
+                    w.haptic(h.to_u32(), 0.85, 45.0)
                     break
                 }
             }
@@ -183,8 +185,8 @@ pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) -> Option
             let landed = r.since[i] - 0.62
             if landed >= 0.0 && landed - n.dt < 0.0 && n.dt > 0.0 { w.sound(snd.tick, there, 0.6, 1.8 + 0.05 * r.order[i].to_f32()) }
         } else if !on || reach <= 0.01 { continue }
-        w.put(r.rings, k, there, rot, math.Vec3.splat(size))
         if i == r.eyed && r.since[i] < 0.0 { size *= 1.18 }
+        w.put(r.rings, k, there, rot, math.Vec3.splat(size))
         w.put_color(r.rings, k, if i == r.eyed { bxr.rgba(1.0, 1.0, 0.86, 1.0) } else if i == GOLDEN { bxr.rgba(1.0, 0.92, 0.45, 1.0) } else { bxr.rgba(1.0, 0.88, 0.64, 1.0) })
         k += 1
     }
@@ -192,5 +194,4 @@ pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) -> Option
     w.show_first(r.arms, arms)
     w.show_first(r.left, lefts)
     w.show_first(r.right, rights)
-    out
 }
