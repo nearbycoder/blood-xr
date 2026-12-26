@@ -1,0 +1,272 @@
+/// Check what a frame asks the host to play. The browser tests listen at the other end.
+namespace playground
+
+priv fn listening(which: u64) -> Sim {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.choices.volume = 1.0
+    s.f.beat = bxr.abi.NO_BEAT
+    s.tick()
+    let _ = s.g.play(mut s.w, which)
+    s.run(2.0)
+    assert s.g.ride.thing == .Some(s.g.trial.mount)
+    s
+}
+
+priv fn Sim.sent(s: Sim, kind: u32, id: u32 = 0) -> u32 {
+    let count: u32 = 0
+    for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if s.events[k] == kind && (id == 0 || s.events[k + 1] == id) { count += 1 }
+    }
+    count
+}
+
+priv fn Sim.heard(s: Sim, id: u32) -> u32 { s.sent(bxr.abi.EVENT_SOUND, id) }
+
+priv fn Sim.listen_now(mut s: Sim) {
+    s.w.finish(s.f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+
+priv fn Sim.choose_channel(mut s: Sim, id: bxr.ui.Id) {
+    let page = s.g.menu.page
+    let r = s.g.menu.pages[page].rect(id)
+    let at = s.g.menu.pages[page].point(math.Vec3.new(r.x, r.y, 0.0))
+    let hear = effects(s.w)
+    let felt: u32 = 0
+    for held in [false, true, false] {
+        s.point(math.Vec3.new(0.25, 1.15, -0.35), at, held)
+        for _ in 0..10u64 {
+            s.tick()
+            if !hear { assert s.sent(bxr.abi.EVENT_SOUND) == 0 }
+            felt += s.sent(bxr.abi.EVENT_HAPTIC)
+        }
+    }
+    assert felt > 0
+}
+
+test "sound on the page and the World menu uses the same switches and leaves the saved plain alone" {
+    let s = start(bxr.abi.MODE_VR)
+    let kept = s.w.saved(SHELF) ?? ""
+    s.w.restore(MUTED, "5")
+    s.tick()
+    let ids = s.g.menu.channels
+    for k in 0..3u64 { assert (s.g.menu.pages[PAGE_WORLD].value(ids[k]) > 0.5) == (k == 1) }
+    assert !effects(s.w)
+    s.w.restore("@mix", "2")
+    s.tick()
+    assert s.w.saved(MUTED) == .Some("2") && effects(s.w)
+    for k in 0..3u64 { assert (s.g.menu.pages[PAGE_WORLD].value(ids[k]) > 0.5) == (k != 1) }
+    s.f.hands[0].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[0].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    for down in [true, false] { s.f.hands[0].buttons = if down { bxr.abi.BTN_SECONDARY } else { 0 }; s.run(0.25) }
+    s.choose_channel(s.g.menu.tabs[PAGE_WORLD])
+    assert s.g.menu.page == PAGE_WORLD && s.g.menu.open
+    s.choose_channel(ids[0])
+    s.choose_channel(ids[1])
+    assert s.w.saved(MUTED) == .Some("1") && s.w.saved(SHELF) == .Some(kept)
+    s.choose_channel(ids[2])
+    assert !effects(s.w) && s.w.saved(MUTED) == .Some("5")
+    s.choose_channel(ids[1])
+    assert s.w.saved(MUTED) == .Some("7")
+}
+
+test "sound on green is once for the driver and the final lap cannot repeat over the line" {
+    let s = listening(RACE)
+    assert s.g.contest.stage == .Count && !s.g.official.started
+    s.g.contest.clock = -0.001
+    s.tick()
+    assert s.g.contest.shown == "Go!" && s.heard(s.g.official.go) == 1 && s.sent(bxr.abi.EVENT_SONG) == 1
+    assert s.heard(s.g.official.airborne) == 0 && s.heard(s.g.noise.compress) == 0
+    let low = s.g.official.level
+    s.f.beat = 0.25
+    s.run(0.8)
+    assert s.g.official.level > low && s.g.official.playing
+    let .Some(k) = s.g.contest.racer(s.g.trial.mount) else { assert false; return }
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    let road = s.g.track.road.length
+    for attempt in 0..2u64 {
+        s.g.contest.racers[k].along = road - 0.25
+        s.g.contest.racers[k].gone = road * 2.0 - 0.25
+        s.g.yard.set_on_road(i, 0.8)
+        s.tick()
+        assert (s.heard(s.g.official.lap) == 1) == (attempt == 0)
+        assert s.heard(s.g.official.go) == 0 && s.sent(bxr.abi.EVENT_SONG) == 0
+        s.run(1.3)
+    }
+    s.f.beat = bxr.abi.NO_BEAT
+    s.tick()
+    assert !s.g.official.playing && s.sent(bxr.abi.EVENT_MUSIC) == 1
+    s.tick()
+    assert s.sent(bxr.abi.EVENT_SONG) == 0
+}
+
+test "sound for a spectator, a muted driver and a paused headset never queues a start call" {
+    for mode in 0..3u64 {
+        let s = listening(RACE)
+        if mode == 0 { s.g.ride.leave(mut s.w, mut s.g.yard, s.f.head) }
+        if mode == 1 { s.f.choices.volume = 0.0 }
+        if mode == 2 { s.f.dt = 0.0; s.f.menu_open = true }
+        s.g.contest.clock = -0.001
+        s.tick()
+        assert s.heard(s.g.official.go) == 0 && s.sent(bxr.abi.EVENT_SONG) == 0
+        if mode == 2 { assert s.sent(bxr.abi.EVENT_SOUND) == 0 && s.g.contest.stage == .Count }
+    }
+}
+
+test "sound on the Comet run follows a working spring, the flight and one landing" {
+    let s = listening(JUMP)
+    s.f.desktop.move_z = -1.0
+    let cues = [s.g.noise.compress, s.g.noise.release, s.g.official.airborne, s.g.noise.touchdown, s.g.official.finish, s.g.official.medals[0]]
+    let next: u64 = 0
+    let starts: u32 = 0
+    let stops: u32 = 0
+    let tread: u32 = 0
+    let air: u32 = 0
+    for _ in 0..900u64 {
+        s.tick()
+        if s.sent(bxr.abi.EVENT_SONG) > 0 { starts += 1; s.f.beat = 0.1 }
+        stops += s.sent(bxr.abi.EVENT_MUSIC)
+        tread += s.heard(s.g.noise.tread)
+        air += s.heard(s.g.noise.slipstream)
+        if s.heard(s.g.official.airborne) != 0 {
+            assert std.text.contains(s.g.trial.words(), "Comet's airborne!") && s.heard(s.g.noise.release) == 0
+        }
+        if s.heard(s.g.noise.touchdown) != 0 { assert s.heard(bxr.abi.SND_IMPACT) == 0 }
+        assert s.heard(s.g.official.go) == 0 && s.heard(s.g.official.lap) == 0
+        for k in 0..cues.len() {
+            if s.heard(cues[k]) == 0 { continue }
+            assert k == next && s.heard(cues[k]) == 1
+            next += 1
+        }
+    }
+    dbg("Comet cues $next, starts $starts, stops $stops, wheels $tread, wind $air")
+    assert next == cues.len() && starts == 1 && stops == 1 && tread > 5 && air > 5
+}
+
+test "sound on each timed lap names its own medal even after gold, and a retry drops the call" {
+    let s = listening(LAP)
+    for i in 0..4u64 {
+        let time = [25.0f32, 28.0, 34.0, 40.0][i]
+        s.w.begin()
+        s.g.track.race.last = time
+        s.g.lap_done(mut s.w)
+        s.listen_now()
+        assert s.heard(s.g.official.finish) == 1 && s.g.trial.medals[LAP] == 3
+        let said = [0u32; 3]
+        for _ in 0..120u64 {
+            s.tick()
+            for k in 0..3u64 { said[k] += s.heard(s.g.official.medals[k]) }
+        }
+        for k in 0..3u64 { assert said[k] == (if k + i == 2 { 1 } else { 0 }) }
+    }
+    s.g.track.race.last = 27.0
+    s.g.lap_done(mut s.w)
+    assert s.g.official.pending != 0
+    let _ = s.g.play(mut s.w, JUMP)
+    for _ in 0..100u64 { s.tick(); assert s.heard(s.g.official.medals[1]) == 0 }
+    assert !s.g.official.started && s.g.official.pending == 0
+}
+
+test "sound for the first clean ring skips a miss and never repeats down the course" {
+    for which in [RINGS, AIR] {
+        let s = listening(which)
+        let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+        s.g.trial.phase = .Go
+        for k in 0..3u64 {
+            let h = if k == 0 { 2.0 * HOOP_WIDE[which - RINGS] } else { 0.0 }
+            let at = s.g.trial.spots[k].add(math.Vec3.Y.scale(h))
+            let way = s.g.trial.ways[k]
+            s.g.trial.from = at.sub(way)
+            s.g.yard.put(i, at.add(way).sub(s.g.yard.things[i].middle), 0.0)
+            s.w.begin()
+            s.g.run_trial(mut s.w, s.f, 0.04)
+            s.listen_now()
+            assert s.g.trial.ring == k + 1 && s.g.trial.missed == 1
+            assert s.heard(s.g.official.ring) == (if k == 1 { 1 } else { 0 })
+            s.g.official.speaking = 0.0
+        }
+    }
+}
+
+test "sound at speed needs the rider, tyre contact and an unpaused frame, without warm allocations" {
+    let s = listening(JUMP)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    s.g.yard.things[i].speed = 22.0
+    s.g.yard.things[i].slip = 0.0
+    s.g.yard.things[i].surface = bxr.phys.ON_TARMAC
+    s.w.restore(MUTED, "0")
+    for pass in 0..5u64 {
+        s.g.yard.things[i].grounded = pass != 1
+        s.g.yard.things[i].ridden = pass != 2
+        if pass == 4 { s.w.restore(MUTED, "4") }
+        s.g.noise.who = [0u32; 4]
+        s.w.begin()
+        s.g.noise.step(mut s.w, s.g.yard, s.f.head.pos, if pass == 3 { 0.0 } else { s.f.dt }, 1.0)
+        s.listen_now()
+        assert s.heard(s.g.noise.tread) == (if pass == 0 { 1 } else { 0 })
+        assert s.heard(s.g.noise.slipstream) == (if pass < 2 { 1 } else { 0 })
+        if pass >= 3 { assert s.sent(bxr.abi.EVENT_SOUND) == 0 }
+    }
+    s.w.restore(MUTED, "0")
+    let before = std.perf.heap_allocs()
+    for _ in 0..144u64 {
+        s.w.begin()
+        s.g.noise.step(mut s.w, s.g.yard, s.f.head.pos, s.f.dt, 1.0)
+        s.listen_now()
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "sound from a stalled download is cancelled before another course, and can start on retry" {
+    let s = listening(RACE)
+    s.g.contest.clock = -0.001
+    s.tick()
+    assert s.sent(bxr.abi.EVENT_SONG) == 1
+    s.run(2.7)
+    assert !s.g.official.playing
+    s.f.beat = 0.0
+    s.tick()
+    assert s.sent(bxr.abi.EVENT_SONG) == 0
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(2.0)
+    s.f.desktop.move_z = -1.0
+    s.run(2.0)
+    assert s.g.official.playing
+    s.f.desktop.keys = bxr.abi.KEY_E
+    s.tick()
+    assert s.sent(bxr.abi.EVENT_MUSIC) == 1 && !s.g.official.playing
+    s.tick()
+    assert s.sent(bxr.abi.EVENT_MUSIC) == 0
+}
+
+test "sound on a missed last ring gives one penalty and no award" {
+    let s = listening(AIR)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    let last = s.g.trial.spots.len() - 1
+    let way = s.g.trial.ways[last]
+    let at = s.g.trial.spots[last].add(math.Vec3.Y.scale(2.0 * HOOP_WIDE[1]))
+    s.g.trial.ring = last
+    s.g.trial.phase = .Go
+    s.g.trial.clock = 100.0
+    s.g.trial.from = at.sub(way)
+    s.g.yard.put(i, at.add(way).sub(s.g.yard.things[i].middle), 0.0)
+    s.w.begin()
+    s.g.run_trial(mut s.w, s.f, 0.04)
+    s.listen_now()
+    assert s.g.trial.phase == .Done && s.g.trial.missed == 1 && s.g.trial.medal == 0
+    assert s.heard(bxr.abi.SND_FAIL) == 1 && s.g.official.pending == 0 && s.heard(s.g.official.ring) == 0
+}
+
+test "sound at the demolition deadline leaves the result clear of the warning chime" {
+    let s = listening(SMASH)
+    s.run(2.0)
+    assert !s.g.trial.homes.is_empty()
+    s.g.trial.phase = .Go
+    s.g.trial.clock = SMASH_TIME - 0.005
+    s.w.begin()
+    s.g.run_trial(mut s.w, s.f, 0.04)
+    s.listen_now()
+    assert s.g.trial.phase == .Done && !s.g.official.started
+    assert s.heard(bxr.abi.SND_CHIME) == 0
+    assert s.heard(bxr.abi.SND_FAIL) + s.heard(s.g.official.finish) == 1
+}

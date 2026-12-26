@@ -1,0 +1,133 @@
+/// The race official, the driving cue and the three switches shared by the page and the World menu.
+namespace playground
+
+const MUTED: str = "playground.muted"
+const MUSIC_OFF: u32 = 1
+const VOICE_OFF: u32 = 2
+const EFFECTS_OFF: u32 = 4
+
+fn effects(w: bxr.World) -> bool { (w.saved_number(MUTED, 0, 7) & EFFECTS_OFF) == 0 }
+
+@inline(never)
+fn effect(mut w: bxr.World, id: u32, at: math.Vec3, gain: f32, pitch: f32, carries: f32 = 1.0) {
+    if effects(w) { w.sound(id, at, gain, pitch, carries) }
+}
+
+@inline(never)
+fn nearby(mut w: bxr.World, id: u32, gain: f32, pitch: f32) {
+    if effects(w) { w.sound_near(id, gain, pitch) }
+}
+
+@inline(never)
+fn clip(mut w: bxr.World, path: str) -> u32 { w.load_sound(path) }
+
+struct Official {
+    go: u32
+    lap: u32
+    airborne: u32
+    ring: u32
+    medals: [u32; 3]
+    finish: u32
+    listening: bool = false
+    speaking: f32 = 0.0
+    pending: u32 = 0
+    after: f32 = 0.0
+    /// One play per run, including when it ends naturally or the driver gets out.
+    started: bool = false
+    playing: bool = false
+    waiting: f32 = 0.0
+    level: f32 = 0.0
+}
+
+fn Official.new(mut w: bxr.World) -> Official {
+    Official {
+        go: clip(mut w, "sounds/go.ogg")
+        lap: clip(mut w, "sounds/final-lap.ogg")
+        airborne: clip(mut w, "sounds/airborne.ogg")
+        ring: clip(mut w, "sounds/ring-clear.ogg")
+        medals: [clip(mut w, "sounds/bronze.ogg"), clip(mut w, "sounds/silver.ogg"), clip(mut w, "sounds/gold.ogg")]
+        finish: clip(mut w, "sounds/finish.ogg")
+    }
+}
+
+fn Official.stop(mut o: Official, mut w: bxr.World) {
+    if o.playing { w.stop_music() }
+    o.playing = false
+}
+
+fn Official.reset(mut o: Official, mut w: bxr.World) {
+    o.stop(mut w)
+    // A one-shot already in the speakers can still be finishing. Keep its short lock.
+    o.started = false
+    o.pending = 0
+    o.listening = false
+}
+
+@inline(never)
+fn Official.say(mut o: Official, mut w: bxr.World, id: u32, seconds: f32) {
+    if !o.listening || o.speaking > 0.0 { return }
+    w.sound_near(id, 0.88, 1.0)
+    o.speaking = seconds
+}
+
+/// A short space after a spring or a bell. At most one call can wait, and a result wins.
+fn Official.cue(mut o: Official, id: u32, delay: f32) {
+    if o.listening { o.pending = id; o.after = delay }
+}
+
+/// Never read the all-time best here.
+fn Official.result(mut o: Official, mut w: bxr.World, medal: u32) {
+    nearby(mut w, o.finish, 0.75, 1.0)
+    if medal > 0 { o.cue(o.medals[medal.to_u64() - 1], 0.42) }
+}
+
+fn Game.listen(mut g: Game, w: bxr.World, f: bxr.input.Frame) {
+    g.official.listening = f.dt > 0.0 && !f.menu_open && !g.menu.open && g.ride.riding() && g.trial.next.is_none()
+        && (!g.trial.on() || g.ride.thing == .Some(g.trial.mount))
+        && f.choices.volume > 0.0 && (w.saved_number(MUTED, 0, 7) & VOICE_OFF) == 0
+    if !g.official.listening { g.official.pending = 0 }
+    g.official.speaking = std.f32.max(0.0, g.official.speaking - f.dt)
+}
+
+/// Make room for a call and quiet the drive while somebody reads the menu.
+fn Game.lower_music(g: Game) -> bool { g.menu.open || g.official.speaking > 0.0 || g.official.pending > 0 }
+
+/// The host pauses its own song with the headset menu. A late download must not start in the next event.
+fn Game.mix(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if f.dt <= 0.0 || f.menu_open { return }
+    if g.official.pending > 0 {
+        g.official.after -= f.dt
+        if g.official.after <= 0.0 && g.official.speaking <= 0.0 {
+            let id = g.official.pending
+            g.official.say(mut w, id, if id == g.official.airborne { 1.30 } else { 1.12 })
+            g.official.pending = 0
+        }
+    }
+    let driving = g.trial.on() && g.trial.next.is_none() && g.ride.thing == .Some(g.trial.mount) &&
+        match g.trial.which {
+            RACE => g.contest.stage == .Race
+            LAP => g.track.race.on
+            JUMP => g.trial.phase == .Go
+            _ => false
+        }
+    if !driving { g.official.stop(mut w); return }
+    let off = (w.saved_number(MUTED, 0, 7) & MUSIC_OFF) != 0 || f.choices.volume <= 0.0
+    let level: f32 = if off { 0.0 } else if g.lower_music() { 0.14 } else { 0.45 }
+    if !g.official.started {
+        if off || g.menu.open { return }
+        g.official.started = true
+        g.official.playing = true
+        g.official.waiting = 2.5
+        g.official.level = level
+        w.song("sounds/mesa-claps.ogg", 128.0, 0.0, level)
+    } else if g.official.playing {
+        let began = f.beat != bxr.abi.NO_BEAT && g.official.waiting > 0.0
+        if f.beat != bxr.abi.NO_BEAT { g.official.waiting = 0.0 }
+        else {
+            g.official.waiting -= f.dt
+            if g.official.waiting <= 0.0 { g.official.stop(mut w); return }
+        }
+        // The switches can change before the host has even opened the music file.
+        if began || level != g.official.level { w.music_volume(level); g.official.level = level }
+    }
+}

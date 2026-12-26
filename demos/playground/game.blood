@@ -56,6 +56,7 @@ pub struct Game {
     menu: Menu
     hud: Hud
     noise: Noise
+    official: Official
     tracker: bxr.input.Tracker = bxr.input.Tracker.new()
     undo: Undo = Undo {}
     newest: u32 = 0
@@ -90,6 +91,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: math.Vec2.new(1200.0, 1200.0) })
     loco.settings.walk_speed = 3.2
     let noise = Noise.new(mut w)
+    let official = Official.new(mut w)
     let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let menu = Menu.new(mut w, kit)
     let hud = Hud.new(mut w, kit)
@@ -108,7 +110,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         //+agent
         guests
         //-agent
-        bow, trial, hello, results, contest, blaster, chute, figure, yard, land, loco, dust, track, hands, menu, hud, noise, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
+        bow, trial, hello, results, contest, blaster, chute, figure, yard, land, loco, dust, track, hands, menu, hud, noise, official, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
     }
 }
 
@@ -126,6 +128,7 @@ const SHELF: str = "@playground"
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     w.walks()
+    g.menu.sound(mut w, !g.restored)
     if !g.restored {
         g.restored = true
         g.trial.recall(w)
@@ -217,6 +220,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     //-agent
     g.use_blaster(mut w, actors, f, dt)
     g.chute.hang(mut w, g.ride, f.head.pos)
+    g.listen(w, f)
     g.run_race(mut w, f, dt)
     g.yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos, hands: [actors[0].tip, actors[1].tip] })
     for at in g.blasts { g.yard.burst(at, 8.0) }
@@ -227,7 +231,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.time_lap(mut w, dt)
 
     if !sliding || g.dims() { g.loco.shade.step(mut w, f.head, if flat { 0.0 } else { g.ride.narrow }, g.dims(), f.dt) }
-    if g.ride.sit(mut g.yard, f, g.loco.shade.dark()) { g.turtle = 0.0; w.sound(bxr.abi.SND_GRAB, f.head.pos, 0.5, 0.7); if g.menu.open { g.shut_menu(mut w) } }
+    if g.ride.sit(mut g.yard, f, g.loco.shade.dark()) { g.turtle = 0.0; effect(mut w, bxr.abi.SND_GRAB, f.head.pos, 0.5, 0.7); if g.menu.open { g.shut_menu(mut w) } }
     g.ride.carry(mut w, mut g.yard, f)
     g.figure.sit(mut w, g.ride, g.yard)
 
@@ -239,7 +243,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.bow.fly(mut w, mut g.dust, mut g.yard, f.head.pos, dt)
     let light = w.env.sun_color.scale(0.22).add(w.env.sky_horizon.scale(0.8)).add(math.Vec3.splat(0.06))
     g.dust.step(mut w, f.head.pos, light, g.yard.wind, dt)
-    g.noise.step(mut w, g.yard, f.head.pos, dt)
+    g.mix(mut w, f)
+    let motors: f32 = if g.lower_music() { 0.48 } else if g.official.playing && g.official.level > 0.0 { 0.74 } else { 1.0 }
+    g.noise.step(mut w, g.yard, f.head.pos, dt, motors)
     g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, g.trial, f, g.results.open)
 
     // Kept a little after the last change, once, or now if they are about to leave.
@@ -257,8 +263,8 @@ priv fn Game.time_lap(mut g: Game, mut w: bxr.World, dt: f32) {
     let .Some(i) = g.yard.find(id) else { return }
     let best = g.track.race.best
     if g.track.race.follow(g.track.road, g.yard.things[i].pos, g.yard.things[i].rot, g.yard.things[i].source, dt, g.trial.on()) {
-        w.sound_near(bxr.abi.SND_CHIME, 0.6, if g.track.race.best != best { 1.3 } else { 0.9 })
         if g.trial.on() && g.trial.which == LAP { g.lap_done(mut w) }
+        else if g.contest.stage != .Over { nearby(mut w, bxr.abi.SND_CHIME, 0.6, if g.track.race.best != best { 1.3 } else { 0.9 }) }
     }
     g.track.haunt(mut w, g.yard, i)
 }
@@ -415,7 +421,7 @@ fn Game.upright(mut g: Game, mut w: bxr.World) {
     let floor = floor_under(g.yard, p.add(math.Vec3.Y.scale(2.0)))
     g.yard.put(i, math.Vec3.new(p.x, std.f32.max(floor - g.yard.things[i].plan.low.y + 0.12, if up > 0.3 { p.y } else { 0.0 }), p.z), g.ride.yaw)
     g.turtle = 0.0
-    w.sound(bxr.abi.SND_WHOOSH, p, 0.4, 1.0)
+    effect(mut w, bxr.abi.SND_WHOOSH, p, 0.4, 1.0)
 }
 
 /// Whoever lies on their back for a while is set right without asking.
@@ -501,7 +507,7 @@ priv fn Game.keep_carrying(mut g: Game, mut w: bxr.World, h: u64, was: Carry, a:
     if g.trial.on() && (c.taken || a.aim.forward().distance(c.from) > 0.03 || c.age > 0.45) { g.drop_carry(h); return }
     c.age += f.dt
     c.moved = std.f32.max(c.moved, a.aim.forward().distance(c.from))
-    if !c.taken && (c.moved > 0.03 || (c.age > 0.45 && f.mode != bxr.abi.MODE_FLAT)) { c.taken = true; w.sound(bxr.abi.SND_GRAB, g.yard.things[i].pos, 0.35, 0.8) }
+    if !c.taken && (c.moved > 0.03 || (c.age > 0.45 && f.mode != bxr.abi.MODE_FLAT)) { c.taken = true; effect(mut w, bxr.abi.SND_GRAB, g.yard.things[i].pos, 0.35, 0.8) }
     let held = a.active && (a.select.held || a.grab.held)
     if !held {
         g.carries[h] = .None
@@ -544,29 +550,29 @@ priv fn Game.show_cues(mut g: Game, mut w: bxr.World, flat: bool, dt: f32) {
     for k in 0..g.yard.cues.len() {
         let c = g.yard.cues[k]
         match c.kind {
-            .Grew => w.sound(bxr.abi.SND_DROP, c.at, 0.5, std.f32.clamp(1.6 / (0.6 + c.strength * 0.4), 0.35, 1.4))
-            .Shot => { g.dust.shot(c.at, c.toward, c.strength); w.sound(bxr.abi.SND_SHOOT, c.at, std.f32.clamp(0.25 + c.strength * 9.0, 0.2, 1.0), std.f32.clamp(0.05 / (c.strength + 0.02), 0.28, 1.3), std.f32.clamp(c.strength * 100.0, 1.5, 9.0)) }
+            .Grew => if !g.trial.on() && g.trial.next.is_none() { effect(mut w, bxr.abi.SND_DROP, c.at, 0.5, std.f32.clamp(1.6 / (0.6 + c.strength * 0.4), 0.35, 1.4)) }
+            .Shot => { g.dust.shot(c.at, c.toward, c.strength); effect(mut w, bxr.abi.SND_SHOOT, c.at, std.f32.clamp(0.25 + c.strength * 9.0, 0.2, 1.0), std.f32.clamp(0.05 / (c.strength + 0.02), 0.28, 1.3), std.f32.clamp(c.strength * 100.0, 1.5, 9.0)) }
             // A blast fills the plain, and one among toys the room.
             .Blast => {
                 g.dust.blast(c.at, c.strength, boom != .Some(k))
                 if boom != .Some(k) { continue }
-                w.sound(g.noise.boom, c.at, 1.0, std.f32.clamp(1.25 - c.strength * 0.045, 0.6, 1.3), std.f32.clamp(c.strength * 2.2, 1.5, 16.0))
-                w.sound(bxr.abi.SND_BURST, c.at, 0.8, 0.45, std.f32.clamp(c.strength, 1.5, 8.0))
+                effect(mut w, g.noise.boom, c.at, 1.0, std.f32.clamp(1.25 - c.strength * 0.045, 0.6, 1.3), std.f32.clamp(c.strength * 2.2, 1.5, 16.0))
+                effect(mut w, bxr.abi.SND_BURST, c.at, 0.8, 0.45, std.f32.clamp(c.strength, 1.5, 8.0))
                 let felt = std.f32.min(1.25 - g.noise.distance / 6.0, 1.0)
                 if !flat && felt > 0.05 { for h in 0..2u32 { w.haptic(h, felt, 100.0) } }
             }
             .Thud => {
                 if c.strength > 5.0 { g.dust.spark(c.at, c.strength) }
                 // The mixer plays at most four copies together.
-                if thuds < 4 {
+                if thuds < 4 && !(g.suspension() && c.at.distance_sq(g.trial.from) < 16.0) {
                     thuds += 1
-                    w.sound(bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.085, 0.04, 1.0), std.f32.clamp(1.35 - c.strength * 0.06, 0.45, 1.35), std.f32.clamp(c.strength * 0.4, 1.0, 5.0))
+                    effect(mut w, bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.085, 0.04, 1.0), std.f32.clamp(1.35 - c.strength * 0.06, 0.45, 1.35), std.f32.clamp(c.strength * 0.4, 1.0, 5.0))
                 }
                 // What lands hard on the ground beats the dust out of it.
                 if c.strength > 3.0 && c.at.y < 0.5 { g.dust.kick(c.at, math.Vec3.ZERO, std.f32.min(0.14 + c.strength * 0.05, 0.7), EARTH) }
             }
-            .Snap => w.sound(bxr.abi.SND_SLICE, c.at, 0.8, 0.5, 2.0)
-            .Puff => { g.dust.kick(c.at, math.Vec3.ZERO, 0.12 + c.strength * 0.08, EARTH); w.sound(bxr.abi.SND_DROP, c.at, 0.12, 0.6) }
+            .Snap => effect(mut w, bxr.abi.SND_SLICE, c.at, 0.8, 0.5, 2.0)
+            .Puff => { g.dust.kick(c.at, math.Vec3.ZERO, 0.12 + c.strength * 0.08, EARTH); effect(mut w, bxr.abi.SND_DROP, c.at, 0.12, 0.6) }
         }
     }
     g.noise.trail += dt

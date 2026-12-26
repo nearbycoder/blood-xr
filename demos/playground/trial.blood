@@ -53,6 +53,7 @@ pub struct Trial {
     ring: u64 = 0
     missed: u64 = 0
     push: f32 = 0.0
+    compressed: bool = false
     flying: bool = false
     told: i64 = -1
     from: math.Vec3 = math.Vec3.ZERO
@@ -222,6 +223,18 @@ pub fn Trial.on(t: Trial) -> bool { t.phase != .Off }
 
 fn Trial.on_road(t: Trial) -> bool { t.on() && t.phase != .Done && (t.which == RACE || t.which == LAP) }
 
+/// Front wheels reach the foot before the chassis does.
+priv fn on_ramp(p: math.Vec3) -> bool { p.z >= LIP_Z && p.z < LIP_Z + 14.5 && p.x.abs() < 6.5 }
+
+/// The suspension has its own sound. Still throw up dust and let both hands feel the contact.
+fn Game.suspension(g: Game) -> bool {
+    if !g.trial.on() || g.trial.which != JUMP || g.ride.thing != .Some(g.trial.mount) { return false }
+    if g.trial.phase == .Done { return g.trial.flying && g.result_in > 2.4 }
+    // A physics contact can precede the wheel flag by one frame.
+    let p = g.trial.from
+    on_ramp(p) || (g.trial.flying && p.z < LIP_Z - 3.0 && p.y < 1.0)
+}
+
 /// Whether it asks for the view to go dark.
 fn Trial.wants_dark(t: Trial) -> bool { t.next.is_some() || t.recover }
 
@@ -277,6 +290,8 @@ priv fn Game.clear_ground(mut g: Game, mut w: bxr.World) {
     g.fuses.clear()
     g.blasts.clear()
     g.noise.echo = 0.0
+    g.noise.who = [0u32; 4]
+    g.official.reset(mut w)
     g.blaster.shots.clear()
     g.blaster.hits = 0
     g.blaster.wait = 0.0
@@ -359,6 +374,7 @@ fn Game.set_out(mut g: Game, mut w: bxr.World, which: u64) {
     g.trial.ring = 0
     g.trial.missed = 0
     g.trial.push = 0.0
+    g.trial.compressed = false
     g.trial.flying = false
     g.trial.told = -1
     g.trial.met = [false; 12]
@@ -509,7 +525,7 @@ priv fn Game.off_course(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, lost:
         let how = if f.mode == bxr.abi.MODE_FLAT { if road { "Reset to return to the track" } else { "Reset to try again" } }
             else if road { "Ride menu: Back to track" } else { "Ride menu: Start this again" }
         g.contest.say(mut w, "Off course", how, 4.0)
-        w.sound_near(bxr.abi.SND_FAIL, 0.5, 0.8)
+        nearby(mut w, bxr.abi.SND_FAIL, 0.5, 0.8)
     }
 }
 
@@ -519,6 +535,7 @@ fn Game.lap_done(mut g: Game, mut w: bxr.World) {
     let medal = g.trial.award(mut w, LAP, time)
     let goal = next_goal(LAP, g.trial.medals[LAP])
     g.contest.say(mut w, lap_time(time), "${if medal > 0 { MEDALS[medal.to_u64()] } else { "Again!" }}${if g.trial.record { ", your best lap" } else { "" }}${if goal == "" { "" } else { "\n$goal" }}", 5.0)
+    g.official.result(mut w, medal)
     if medal > 0 && g.trial.record { g.trial.party = 1.6 }
 }
 
@@ -533,7 +550,7 @@ priv fn Game.run_jump(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
         g.trial.met[k] = true
         g.trial.push = 0.5
         w.set_color(g.trial.strips[k], bxr.rgba(1.0, 0.95, 0.80, 1.0))
-        w.sound_near(bxr.abi.SND_WHOOSH, 0.9, 0.8 + 0.18 * g.trial.ring.to_f32())
+        nearby(mut w, bxr.abi.SND_WHOOSH, 0.9, 0.8 + 0.18 * g.trial.ring.to_f32())
         g.trial.ring += 1
         let cue = if k == 0 { "Next strip to the left" } else if k == 1 { "Next strip in the middle" } else if k == 2 { "Next strip to the right" } else { "Aim for the ramp" }
         g.contest.say(mut w, "", "Boost ${g.trial.ring}/$STRIPS   $cue", 0.9)
@@ -546,7 +563,16 @@ priv fn Game.run_jump(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     }
     let gone = LIP_Z - p.z
     if !g.trial.flying {
-        if gone > -1.0 && gone < 9.0 && p.x.abs() < 6.5 && p.z < g.trial.from.z && p.y > 1.4 && !g.yard.things[i].grounded { g.trial.flying = true; w.sound_near(bxr.abi.SND_WHOOSH, 0.8, 0.55) }
+        let straight = p.x.abs() < 6.5 && p.z < g.trial.from.z
+        if !g.trial.compressed && straight && on_ramp(p) && g.yard.things[i].grounded {
+            g.trial.compressed = true
+            nearby(mut w, g.noise.compress, 0.85, 1.0)
+        }
+        if gone > -1.0 && gone < 9.0 && straight && p.y > 1.4 && !g.yard.things[i].grounded {
+            g.trial.flying = true
+            nearby(mut w, g.noise.release, 0.86, 1.0)
+            g.official.cue(g.official.airborne, 0.28)
+        }
         else if gone > 14.0 { g.finish_trial(mut w, 0.0) }
         return
     }
@@ -556,6 +582,7 @@ priv fn Game.run_jump(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     // It is down when a wheel is, or its belly.
     if gone > 3.0 && (g.yard.things[i].grounded || p.y < 0.12) {
         g.trial.told = -1
+        nearby(mut w, g.noise.touchdown, 0.72, 1.0)
         g.finish_trial(mut w, std.f32.round(g.trial.score * 10.0) / 10.0)
     }
 }
@@ -573,14 +600,14 @@ priv fn Game.run_smash(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     }
     if g.trial.phase == .Ready {
         let c = g.yard.things[i].controls
-        if c.left.length() + c.triggers.length() > 0.3 && g.ride.since > 0.4 { g.trial.phase = .Go; w.sound_near(bxr.abi.SND_CHIME, 0.7, 1.5) }
+        if c.left.length() + c.triggers.length() > 0.3 && g.ride.since > 0.4 { g.trial.phase = .Go; nearby(mut w, bxr.abi.SND_CHIME, 0.7, 1.5) }
         return
     }
     let was = g.trial.clock
     g.trial.clock += dt
     let left = SMASH_TIME - g.trial.clock
     // The last five seconds are counted aloud.
-    if left < 5.0 && std.f32.floor(left) != std.f32.floor(SMASH_TIME - was) { w.sound_near(bxr.abi.SND_CHIME, 0.5, 0.75) }
+    if left > 0.0 && left < 5.0 && std.f32.floor(left) != std.f32.floor(SMASH_TIME - was) { nearby(mut w, bxr.abi.SND_CHIME, 0.5, 0.75) }
     g.trial.count -= dt
     if g.trial.count > 0.0 && left > 0.0 { return }
     g.trial.count = 0.12
@@ -596,7 +623,7 @@ priv fn Game.run_smash(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     else if medal_for(SMASH, g.trial.score) > medal_for(SMASH, was_down) {
         let medal = medal_for(SMASH, g.trial.score)
         g.contest.say(mut w, "", "${MEDALS[medal.to_u64()]}    ${next_goal(SMASH, medal)}", 2.0)
-        w.sound_near(bxr.abi.SND_CHIME, 0.7, 1.2)
+        nearby(mut w, bxr.abi.SND_CHIME, 0.7, 1.2)
     }
 }
 
@@ -617,13 +644,18 @@ priv fn Game.cross_ring(mut g: Game, mut w: bxr.World, now: math.Vec3, wide: f32
     if missed {
         g.trial.clock += MISSED
         g.trial.missed += 1
-        w.sound_near(bxr.abi.SND_FAIL, 0.6, 1.0)
+        // The last ring already has the sound of its result.
+        if g.trial.ring < n { nearby(mut w, bxr.abi.SND_FAIL, 0.6, 1.0) }
         for h in 0..2u32 { w.haptic(h, 0.4, 120.0) }
         g.contest.say(mut w, "Missed", "+${MISSED.to_u32()} seconds", 1.4)
     } else {
-        w.sound_near(bxr.abi.SND_CHIME, 0.8, 0.8 + 0.09 * next.to_f32())
         for h in 0..2u32 { w.haptic(h, 0.6, 60.0) }
-        if g.trial.ring < n { g.contest.say(mut w, "", "Ring ${g.trial.ring}/$n    ${lap_time(g.trial.clock)}", 1.0) }
+        if g.trial.ring < n {
+            let first = next == g.trial.missed
+            nearby(mut w, bxr.abi.SND_CHIME, if first { 0.42 } else { 0.8 }, 0.8 + 0.09 * next.to_f32())
+            if first { g.official.say(mut w, g.official.ring, 1.15) }
+            g.contest.say(mut w, "", "${if first { "Ring clear!" } else { "Ring" }} ${g.trial.ring}/$n    ${lap_time(g.trial.clock)}", 1.25)
+        }
         let side = way.cross(math.Vec3.Y)
         for k in 0..10u64 {
             let turn = k.to_f32() * 0.628
@@ -674,6 +706,7 @@ priv fn Game.run_rings(mut g: Game, mut w: bxr.World, i: u64, now: math.Vec3, f:
 /// It is over. The medal comes with its noise, and the panel a moment later.
 priv fn Game.finish_trial(mut g: Game, mut w: bxr.World, score: f32) {
     let which = g.trial.which
+    g.official.pending = 0
     g.trial.phase = .Done
     g.result_in = 2.6
     g.trial.score = score
@@ -686,16 +719,16 @@ priv fn Game.finish_trial(mut g: Game, mut w: bxr.World, score: f32) {
 }
 
 fn Game.cheer(mut g: Game, mut w: bxr.World, medal: u32) {
-    if medal == 0 { w.sound_near(bxr.abi.SND_FAIL, 0.6, 0.9); return }
+    if medal == 0 { nearby(mut w, bxr.abi.SND_FAIL, 0.6, 0.9); return }
     g.trial.party = 1.2 + 1.3 * medal.to_f32()
     g.trial.spark = 0.0
-    for k in 0..medal.to_u64() + 1 { w.sound_near(bxr.abi.SND_CHIME, 0.7, [1.0f32, 1.26, 1.5, 2.0][k]) }
+    g.official.result(mut w, medal)
     for h in 0..2u32 { w.haptic(h, 0.9, 220.0) }
 }
 
 /// Fireworks ahead of whoever won.
 priv fn Game.celebrate(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
-    if g.trial.party <= 0.0 { return }
+    if g.trial.party <= 0.0 || dt <= 0.0 { return }
     g.trial.party -= dt
     g.trial.spark -= dt
     if g.trial.spark > 0.0 { return }
@@ -706,7 +739,7 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f3
     let at = f.head.pos.add(math.Quat.from_rotation_y(yaw).mul_vec3(math.Vec3.new(0.0, 0.0, -34.0 - 10.0 * b))).add(math.Vec3.Y.scale(10.0 + 9.0 * b))
     let hue = [math.Vec3.new(1.0, 0.62, 0.12), math.Vec3.new(1.0, 0.10, 0.08), math.Vec3.new(1.0, 0.92, 0.75), math.Vec3.new(0.25, 0.65, 1.0)][(a * 3.99).to_u64()]
     g.dust.star(at, hue, 9.0, 22)
-    w.sound(bxr.abi.SND_BURST, f.head.pos.lerp(at, 0.2), 0.8, 0.7 + 0.4 * b)
+    effect(mut w, bxr.abi.SND_BURST, f.head.pos.lerp(at, 0.2), 0.8, 0.7 + 0.4 * b)
 }
 
 /// What the driver reads beside the speed.
@@ -714,7 +747,7 @@ fn Trial.words(t: Trial) -> str {
     if t.phase == .Off || t.which == LAP || t.which == RACE { return "" }
     match t.which {
         SMASH => if t.homes.is_empty() { "Setting up" } else if t.phase == .Ready { "75 seconds\nDrive or fire" } else { "${std.f32.floor(std.f32.min(t.score, 100.0)).to_u32()}% down\n${std.f32.max(std.f32.ceil(SMASH_TIME - t.clock), 0.0).to_u32()} s left" }
-        JUMP => "strips ${t.ring}/$STRIPS${if t.best[JUMP] > 0.0 { "\nbest ${score_words(JUMP, t.best[JUMP])}" } else { "" }}"
+        JUMP => if t.flying && t.phase == .Go { "Comet's airborne!\nstrips ${t.ring}/$STRIPS" } else { "strips ${t.ring}/$STRIPS${if t.best[JUMP] > 0.0 { "\nbest ${score_words(JUMP, t.best[JUMP])}" } else { "" }}" }
         _ => "ring ${std.num.min(t.ring + 1, t.spots.len())}/${t.spots.len()}\n${lap_time(std.f32.floor(t.clock * 10.0) / 10.0)}"
     }
 }

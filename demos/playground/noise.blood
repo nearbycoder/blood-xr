@@ -13,6 +13,11 @@ pub struct Noise {
     chop: u32 = 0
     wind: u32 = 0
     jet: u32 = 0
+    tread: u32
+    slipstream: u32
+    compress: u32
+    release: u32
+    touchdown: u32
     pub boom: u32 = 0
     echo: f32 = 0.0
     distance: f32 = 0.0
@@ -23,7 +28,12 @@ pub struct Noise {
 }
 
 pub fn Noise.new(mut w: bxr.World) -> Noise {
-    Noise { motor: w.load_sound(MOTOR), heavy: w.load_sound(HEAVY), squeal: w.load_sound(SQUEAL), chop: w.load_sound(CHOP), wind: w.load_sound(WIND), jet: w.load_sound(JET), boom: w.load_sound(BOOM) }
+    Noise {
+        motor: clip(mut w, MOTOR), heavy: clip(mut w, HEAVY), squeal: clip(mut w, SQUEAL), chop: clip(mut w, CHOP)
+        wind: clip(mut w, WIND), jet: clip(mut w, JET), boom: clip(mut w, BOOM)
+        tread: clip(mut w, "sounds/tread.ogg"), slipstream: clip(mut w, "sounds/slipstream.ogg")
+        compress: clip(mut w, "sounds/compress.ogg"), release: clip(mut w, "sounds/release.ogg"), touchdown: clip(mut w, "sounds/touchdown.ogg")
+    }
 }
 
 /// A chain can set off dozens of barrels before one pulse finishes. Keep the strongest
@@ -47,7 +57,8 @@ priv fn grain(mut w: bxr.World, id: u32, t: bxr.craft.Thing, v: math.Vec3, gain:
     if t.ridden { w.sound_near(id, gain, pitch) } else { w.sound(id, t.pos.add(v.scale(half)), gain * 1.3, pitch, 5.0) }
 }
 
-fn Noise.step(mut n: Noise, mut w: bxr.World, y: bxr.craft.Yard, eye: math.Vec3, dt: f32) {
+fn Noise.step(mut n: Noise, mut w: bxr.World, y: bxr.craft.Yard, eye: math.Vec3, dt: f32, level: f32) {
+    if dt <= 0.0 || !effects(w) { return }
     // The one they sit in first, then the nearest that run.
     n.picked.clear()
     for _ in 0..HEARD {
@@ -84,30 +95,35 @@ fn Noise.step(mut n: Noise, mut w: bxr.World, y: bxr.craft.Yard, eye: math.Vec3,
                 .Helicopter => (n.jet, 0.8 + t.engine * 0.5, 0.20 + 0.12 * work, 0.6f32)
                 _ => (n.jet, 0.6 + work * 0.6, 0.15 + 0.5 * work, 0.6f32)
             }
-            grain(mut w, id, t, v, gain * std.f32.min(t.engine * 1.5, 1.0), pitch, long * 0.5 / pitch)
+            grain(mut w, id, t, v, level * gain * std.f32.min(t.engine * 1.5, 1.0), pitch, long * 0.5 / pitch)
             wait.x = long * 0.5 / pitch
         }
         if wait.y <= 0.0 && t.plan.drive == .Helicopter && t.engine > 0.15 {
-            grain(mut w, n.chop, t, v, (0.35 + 0.35 * work) * t.engine, 0.8 + 0.25 * t.engine + work * 0.12, 0.05)
+            grain(mut w, n.chop, t, v, level * (0.35 + 0.35 * work) * t.engine, 0.8 + 0.25 * t.engine + work * 0.12, 0.05)
             wait.y = 0.085 / std.f32.max(t.engine, 0.25)
         }
         let rolls = t.plan.drive == .Car || t.plan.drive == .Bike
         if wait.z <= 0.0 && rolls && t.grounded {
             if t.surface >= bxr.phys.ON_GRASS && t.speed > 2.0 {
-                grain(mut w, n.wind, t, v, std.f32.min(0.15 + t.speed * 0.02, 0.6), 0.7 + t.speed * 0.02, 0.2)
+                grain(mut w, n.wind, t, v, level * std.f32.min(0.15 + t.speed * 0.02, 0.6), 0.7 + t.speed * 0.02, 0.2)
                 wait.z = 0.28
             } else if t.slip > 1.8 {
-                grain(mut w, n.squeal, t, v, std.f32.min((t.slip - 1.4) * 0.09, 0.42), 0.86 + std.f32.min(t.slip * 0.03, 0.3), 0.16)
+                grain(mut w, n.squeal, t, v, level * std.f32.min((t.slip - 1.4) * 0.09, 0.42), 0.86 + std.f32.min(t.slip * 0.03, 0.3), 0.16)
                 wait.z = 0.17
             } else if t.surface == bxr.phys.ON_KERB && t.speed > 4.0 {
                 grain(mut w, bxr.abi.SND_DROP, t, v, 0.3, 0.45, 0.02)
                 wait.z = std.f32.max(2.4 / t.speed, 0.05)
+            } else if t.ridden && t.speed > 2.0 {
+                let speed = std.f32.min(t.speed / 30.0, 1.0)
+                let pitch = 0.68 + speed * 0.65
+                w.sound_near(n.tread, 0.12 + speed * 0.28, pitch)
+                wait.z = 0.30 / pitch
             }
         }
         // Air going by, for whoever sits in it.
         if wait.w <= 0.0 && t.ridden && t.speed > 6.0 {
             let k = std.f32.min(t.speed / 50.0, 1.0)
-            w.sound_near(n.wind, k * k * 0.7, 0.7 + k * 0.8)
+            w.sound_near(if rolls { n.slipstream } else { n.wind }, k * k * 0.7, 0.7 + k * 0.8)
             wait.w = 0.35 / (0.7 + k * 0.8)
         }
         n.next[k] = math.Vec4.new(std.f32.max(wait.x, 0.0), std.f32.max(wait.y, 0.0), std.f32.max(wait.z, 0.0), std.f32.max(wait.w, 0.0))

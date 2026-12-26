@@ -19,6 +19,23 @@ const make = (tag, props = {}, ...children) => {
 
 const world = document.querySelector('blood-xr');
 
+// The host listens to its canvas. These controls also count as a first press.
+function wake() {
+  const app = world.app;
+  if (!app || document.hidden) return;
+  if (app.enableAudio) app.enableAudio();
+  else app.audio.resume();
+}
+function listen() {
+  const app = world.app;
+  if (!app?.audio.context || app.xr || app.error) return;
+  if (document.hidden || !document.hasFocus()) app.audio.suspend();
+  else wake();
+}
+addEventListener('blur', listen);
+addEventListener('focus', listen);
+document.addEventListener('visibilitychange', listen);
+
 /** Tells the running world something. The buttons wait until there is one. */
 function ask(tool, args) {
   // Shift fires in a race and lowers a helicopter. Never show both labels for it.
@@ -48,7 +65,29 @@ const button = (label, onclick, className = '', short) => {
 };
 
 const shelf = make('div', { id: 'shelf', hidden: true });
-const open = (on) => { shelf.hidden = !on; more.setAttribute('aria-expanded', String(on)); };
+// The World page in the headset saves the same three switches, in this order.
+let muted = 0;
+const channels = ['Music', 'Voice', 'Effects'].map((name, i) => {
+  const b = button(name, () => {
+    setMix(muted ^ (1 << i));
+    world.app?.x.restore('@mix', String(muted));
+  });
+  b.ariaLabel = name;
+  return b;
+});
+function setMix(bits) {
+  muted = bits;
+  channels.forEach((b, i) => {
+    const on = !(bits & (1 << i));
+    b.setAttribute('aria-pressed', String(on));
+    b.textContent = `${b.ariaLabel} ${on ? 'on' : 'off'}`;
+  });
+}
+const open = (on) => {
+  if (on) setMix(Number(world.app?.saves()['playground.muted'] ?? muted));
+  shelf.hidden = !on;
+  more.setAttribute('aria-expanded', String(on));
+};
 const more = button('Take something', () => open(shelf.hidden), '', 'Take');
 more.setAttribute('aria-controls', 'shelf');
 open(false);
@@ -56,6 +95,8 @@ const shut = (f) => () => { open(false); f(); };
 shelf.append(
   make('h2', { textContent: 'For a medal' }),
   make('div', { className: 'grid' }, ...PLAYS.map((name) => button(name, shut(() => ask('play', { name })))), button('Stop playing', shut(() => ask('play', { stop: true })))),
+  make('h2', { textContent: 'Sound' }),
+  make('div', { className: 'grid', id: 'mix' }, ...channels),
   make('h2', { textContent: 'Tracks, with a car on the line' }),
   make('div', { className: 'grid' }, ...TRACKS.map(([label, shape]) => button(label, shut(() => ask('track', { shape, car: 'comet hopper', ride: true }))))),
   make('h2', { textContent: 'Things' }),
@@ -69,6 +110,7 @@ const bar = make('nav', { id: 'bar', ariaLabel: 'Playground' },
   button('View', shut(() => ask('world', { view: 'toggle' }))),
   button('Reset', shut(() => tap('KeyR'))));
 document.body.append(shelf, bar);
+for (const controls of [bar, shelf]) controls.addEventListener('click', wake);
 addEventListener('keydown', (e) => { if (e.key === 'Escape') open(false); });
 world.addEventListener('pointerdown', () => open(false));
 
@@ -83,10 +125,13 @@ if (matchMedia('(pointer: coarse)').matches) {
     b.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       b.setPointerCapture(e.pointerId);
+      wake();
       focus();
       if (!held.size) key(code, true);
       held.add(e.pointerId);
     });
+    // A touch can unlock audio only on release in some browsers.
+    b.addEventListener('pointerup', wake);
     const release = (e) => { if (held.delete(e.pointerId) && !held.size) key(code, false); };
     for (const up of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(up, release);
     addEventListener('blur', () => { if (held.size) { held.clear(); key(code, false); } });
