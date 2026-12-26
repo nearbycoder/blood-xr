@@ -1,4 +1,4 @@
-// Makes every sound of the mill from arithmetic and writes them beside it: node demos/crusher/sounds.mjs (needs ffmpeg)
+// Bakes the synthesized mill sounds alongside the recorded cues: node demos/crusher/sounds.mjs (needs ffmpeg)
 import { modes, noise, thump } from '../../host/audio/dsp.js';
 import { bakeFiles, hall as room, swell, tone } from '../../tools/sounds.mjs';
 

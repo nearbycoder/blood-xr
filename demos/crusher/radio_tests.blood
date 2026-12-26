@@ -1,0 +1,315 @@
+namespace crusher
+
+/// Listen at the host boundary. The workshop reserves sound zero for silence.
+priv fn Player.events(p: Player, kind: u32, id: u32 = 0) -> u32 {
+    let count: u32 = 0
+    for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if p.s.events[k] != kind { continue }
+        if kind == bxr.abi.EVENT_SOUND {
+            if p.s.events[k+1] == 0 || f32.from_bits(p.s.events[k+2]) <= 0.0 { continue }
+            if id != 0 && p.s.events[k+1] != id { continue }
+        }
+        count += 1
+    }
+    count
+}
+
+priv fn Player.heard(p: Player, id: u32) -> u32 { p.events(bxr.abi.EVENT_SOUND, id) }
+
+priv fn Player.listen(mut p: Player, id: u32, frames: u64) -> u32 {
+    let times: u32 = 0
+    for _ in 0..frames { p.run(1); times += p.heard(id) }
+    times
+}
+
+priv fn Player.start_motor(mut p: Player) {
+    p.g.bay.tally.blows += 1
+    p.run(1)
+    assert p.g.shift.stage == .On
+}
+
+test "the shift starts once at the first contact and ducks the song under dispatch" {
+    let p = driver()
+    p.run(1)
+    assert p.events(bxr.abi.EVENT_LOAD) >= 32
+    for _ in 0..90u64 { p.run(1); assert p.events(bxr.abi.EVENT_SONG) == 0 && p.events(bxr.abi.EVENT_SOUND) == 0 }
+    p.start_motor()
+    assert p.events(bxr.abi.EVENT_SONG) == 1 && p.heard(p.g.radio.calls[0]) == 1
+    assert p.g.boards.caption.text.letters(p.w) > 20
+    assert p.g.radio.level < 0.2
+    p.f.beat = 0.1
+    let volumes: u32 = 0
+    for _ in 0..185u64 {
+        p.run(1)
+        volumes += p.events(bxr.abi.EVENT_VOLUME)
+        assert p.events(bxr.abi.EVENT_SONG) == 0 && p.heard(p.g.radio.calls[0]) == 0
+    }
+    assert volumes == 1 && p.g.radio.level > 0.4 && p.g.boards.caption.text.letters(p.w) == 0
+    p.g.shift.clock = 0.001
+    p.run(1)
+    assert p.events(bxr.abi.EVENT_MUSIC) == 1 && !p.g.radio.heard
+    p.run(270)
+    p.start_motor()
+    assert p.events(bxr.abi.EVENT_SONG) == 1 && p.heard(p.g.radio.calls[0]) == 1
+}
+
+test "each teaching order has a matching call and an already torn door needs no reminder" {
+    for i in 0..4u64 {
+        let p = driver()
+        p.wreck(i.to_u32()+1)
+        p.start_motor()
+        assert p.g.radio.call == i && p.heard(p.g.radio.calls[i]) == 1
+        assert p.g.boards.caption.text.letters(p.w) > 0
+    }
+    let p = driver()
+    p.run(10)
+    p.g.bay.tally.torn_of[bxr.workshop.DOOR] += 1
+    p.g.bay.tally.torn += 1
+    p.run(1)
+    assert p.g.shift.orders == 1 && p.heard(p.g.radio.calls[0]) == 0
+}
+
+test "a fourth link takes precedence over clean crush and has its own space in the mix" {
+    let p = driver()
+    p.run(10)
+    p.start_motor()
+    p.f.beat = 0.0
+    p.run(300)
+    p.g.shift.chain = 3
+    p.g.shift.hold = 4.0
+    p.g.shift.state = .Done
+    p.g.bay.tally.crushed += 1
+    p.run(1)
+    assert p.g.shift.chain == 4 && p.heard(p.g.radio.calls[FOUR]) == 1 && p.heard(p.g.radio.calls[CLEAN]) == 0
+    assert p.events(bxr.abi.EVENT_VOLUME) == 1 && p.g.radio.level < 0.2
+    p.run(1)
+    assert p.g.bay.voice.hum == 0 && p.g.bay.voice.roll == 0
+    let rn = p.g.radio.calls[FOUR]
+    assert p.listen(rn, 120) == 0
+    p.f.menu_open = true
+    let left = p.g.radio.busy
+    p.run(45)
+    assert p.g.radio.busy == left && p.events(bxr.abi.EVENT_SOUND) == 0
+    p.f.menu_open = false
+    assert p.listen(rn, 250) == 0
+    assert p.g.radio.level > 0.4 && p.g.bay.voice.hum == p.g.sounds.hum
+}
+
+test "a quick chain waits for the end of a call but never reports an obsolete multiplier" {
+    for keep in [true, false] {
+        let p = driver()
+        p.run(5)
+        p.start_motor()
+        p.run(125)
+        p.g.shift.chain = 3
+        p.g.shift.hold = 4.0
+        p.g.bay.tally.fed_of[bxr.workshop.WHEEL] += 1
+        p.run(1)
+        let id = p.g.radio.calls[FOUR]
+        assert p.g.shift.chain == 4 && p.heard(id) == 0 && p.g.radio.call == 0
+        if !keep { p.g.bay.tally.fed_of[bxr.workshop.WHEEL] += 1 }
+        assert p.listen(id, 90) == (if keep { 1 } else { 0 })
+    }
+}
+
+test "a clean crush needs the order and no jam or explosion even if the machine runs again" {
+    for fault in 0..4u64 {
+        let p = driver()
+        p.run(10)
+        p.start_motor()
+        p.run(260)
+        if fault == 1 { p.g.bay.tally.blasts += 1 }
+        if fault == 2 { p.g.bay.tally.jams += 1 }
+        p.run(1)
+        assert p.heard(p.g.radio.calls[JAM]) == (if fault == 2 { 1 } else { 0 })
+        p.run(300)
+        if fault != 3 { p.g.shift.state = .Done }
+        p.g.bay.tally.crushed += 1
+        p.run(1)
+        assert p.heard(p.g.radio.calls[CLEAN]) == (if fault == 0 { 1 } else { 0 })
+    }
+}
+
+test "the last bale gets its own sign off ahead of a fourth link" {
+    let p = driver()
+    p.run(10)
+    p.start_motor()
+    p.run(270)
+    p.g.shift.cars = LINE - 1
+    p.g.shift.chain = 3
+    p.g.shift.hold = 4.0
+    p.g.shift.state = .Done
+    p.g.bay.tally.crushed += 1
+    p.run(1)
+    assert p.g.shift.cleared && p.heard(p.g.radio.calls[CLEAR]) == 1
+    assert p.heard(p.g.radio.calls[CLEAN]) == 0 && p.heard(p.g.radio.calls[FOUR]) == 0
+    assert p.events(bxr.abi.EVENT_MUSIC) == 1 && p.g.boards.caption.text.letters(p.w) > 0
+    p.run(220)
+    assert p.g.boards.caption.text.letters(p.w) == 0
+}
+
+priv fn Player.origin(p: Player, id: u32) -> math.Vec3 {
+    for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if p.s.events[k] != bxr.abi.EVENT_SOUND || p.s.events[k+1] != id { continue }
+        return at(f32.from_bits(p.s.events[k+4]), f32.from_bits(p.s.events[k+5]), f32.from_bits(p.s.events[k+6]))
+    }
+    assert false
+    math.Vec3.ZERO
+}
+
+test "the two claws close together, one piston lifts and the first bite comes from the teeth" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.run(45)
+    p.point(p.g.bay.car_at().add(at(0.0, 0.5, 0.0)), true)
+    let locks: u32 = 0
+    let lifts: u32 = 0
+    let folds: u32 = 0
+    for i in 0..220u64 {
+        if i == 66 { p.point(at(0.0, 1.3, -7.6), true) }
+        p.run(1)
+        let r = p.g.radio
+        if p.heard(r.latch) > 0 {
+            assert p.g.bay.arms[0].on_car() && p.g.bay.arms[1].on_car()
+            assert p.heard(p.g.sounds.grab) == 0
+            assert p.origin(r.latch) == p.g.bay.claw(1)
+            locks += p.heard(r.latch)
+        }
+        if p.heard(r.ram) > 0 {
+            let pos = p.origin(r.ram)
+            assert locks == 1 && (pos == p.g.bay.arms[0].machine.base || pos == p.g.bay.arms[1].machine.base)
+            lifts += p.heard(r.ram)
+        }
+        if p.heard(r.fold) > 0 {
+            let pos = p.origin(r.fold)
+            assert lifts == 1 && p.g.bay.milling() && p.heard(p.g.sounds.bite) == 0
+            assert pos.z == bxr.workshop.ROLL + 1.0 && pos.y == bxr.workshop.NIP
+            folds += p.heard(r.fold)
+        }
+    }
+    assert locks == 1 && lifts == 1 && folds == 1
+}
+
+test "one blast at the bottle replaces the shower of impacts, with a rumble only inside the mill" {
+    for inside in [true, false] {
+        let p = driver(bxr.abi.MODE_FLAT)
+        p.wreck(if inside { 3 } else { 9 })
+        if inside { assert p.g.bay.feed(mut p.w) }
+        else { p.click(p.g.bay.still_at(bxr.workshop.GAS) ?? { assert false; return }) }
+        let bursts: u32 = 0
+        let last: f32 = -1.0
+        for _ in 0..380u64 {
+            p.run(1)
+            let snd = p.g.sounds
+            assert p.heard(snd.glass) <= 1 && p.heard(snd.drop) <= 1
+            if p.heard(snd.drop) == 1 {
+                assert p.f.time - last > 0.18
+                last = p.f.time
+            }
+            if p.heard(p.g.radio.pressure) == 0 { continue }
+            bursts += p.heard(p.g.radio.pressure)
+            assert p.origin(p.g.radio.pressure) == p.g.bay.boom
+            assert p.heard(snd.boom) == (if inside { 1 } else { 0 })
+            assert p.heard(snd.blow) == 0 && p.heard(snd.rip) == 0
+        }
+        assert bursts == 1 && (inside || last > 0.0)
+    }
+}
+
+test "each saved mix leaves the written call and best score alone" {
+    for mask in 0..9u32 {
+        let p = driver()
+        p.w.restore("mix", "${mask}")
+        p.w.restore("best", "4775")
+        p.run(4)
+        p.start_motor()
+        assert p.g.shift.best == 4775 && p.g.boards.caption.text.letters(p.w) > 20
+        assert p.g.radio.muted == (if mask > 7 { 0 } else { mask })
+        assert p.events(bxr.abi.EVENT_SONG) == (if mask & 1 == 0 { 1 } else { 0 })
+        assert p.heard(p.g.radio.calls[0]) == (if mask & 2 == 0 { 1 } else { 0 })
+        assert p.heard(p.g.sounds.blow) == (if mask & 4 == 0 { 1 } else { 0 })
+        if mask == 7 {
+            assert p.events(bxr.abi.EVENT_SOUND) == 0
+            assert p.g.bay.feed(mut p.w)
+            assert p.listen(0, 600) == 0 && p.g.shift.cars == 1
+        }
+    }
+}
+
+test "a completed song waits for another wreck and a missing one is never retried" {
+    for heard in [true, false] {
+        let p = driver()
+        p.run(4)
+        p.start_motor()
+        assert p.events(bxr.abi.EVENT_SONG) == 1
+        if heard { p.f.beat = 79.0 }
+        p.run(30)
+        p.f.beat = bxr.abi.NO_BEAT
+        assert p.g.bay.feed(mut p.w)
+        let songs: u32 = 0
+        for _ in 0..700u64 {
+            p.run(1)
+            if p.events(bxr.abi.EVENT_SONG) > 0 {
+                assert p.g.bay.standing() && p.g.shift.cars == 1
+                songs += p.events(bxr.abi.EVENT_SONG)
+            }
+        }
+        assert p.g.bay.standing() && songs == (if heard { 1 } else { 0 })
+    }
+}
+
+test "the hoist lands below the next order and a site picture never asks to start a song" {
+    let p = driver()
+    p.w.restore("@do", "feed {}")
+    let landed: u32 = 0
+    for _ in 0..800u64 {
+        p.run(1)
+        assert p.events(bxr.abi.EVENT_SONG) == 0
+        if p.g.radio.call != 1 { continue }
+        for i in 0..p.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = i * bxr.abi.EVENT_STRIDE
+            if p.s.events[k] != bxr.abi.EVENT_SOUND || p.s.events[k+1] != p.g.sounds.land { continue }
+            let gain = f32.from_bits(p.s.events[k+2])
+            assert gain > 0.2 && gain < 0.45
+            landed += 1
+        }
+    }
+    assert p.g.shift.cars == 1 && landed == 1
+}
+
+test "a fourth link can finish over the hoist without losing the wheel order or calling for a part already fed" {
+    for filled in [false, true] {
+        let p = driver()
+        p.run(4)
+        p.start_motor()
+        p.run(200)
+        p.g.shift.chain = 3
+        p.g.shift.hold = 4.0
+        p.g.shift.state = .Done
+        assert p.g.bay.feed(mut p.w)
+        for _ in 0..580u64 { p.run(1); if p.g.shift.cars == 1 { break } }
+        assert p.g.radio.call == FOUR && p.g.shift.job.order == .Wheel
+        // With no loose pieces left behind the hoist only needs 1.25 seconds.
+        p.g.bay.mill.wait = 1.25
+        p.run(113)
+        assert p.g.bay.falling && p.g.radio.call == FOUR
+        if filled { p.g.bay.tally.fed_of[bxr.workshop.WHEEL] += 1 }
+        assert p.listen(p.g.radio.calls[1], 60) == (if filled { 0 } else { 1 })
+    }
+}
+
+test "a string of good deliveries gets an occasional clean crush" {
+    let p = driver()
+    p.f.dt = 0.05
+    p.run(4)
+    p.start_motor()
+    p.run(65)
+    for i in 0..4u64 {
+        p.g.shift.state = .Done
+        p.g.bay.tally.crushed += 1
+        p.run(1)
+        assert p.heard(p.g.radio.calls[CLEAN]) == (if i == 0 || i == 3 { 1 } else { 0 })
+        p.run(199)
+    }
+}

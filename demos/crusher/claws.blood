@@ -1,9 +1,24 @@
 /// The mill's two hands and the cursor that operates them on a page.
 namespace crusher
 
+/// The sight line is shared by the sound switches, holds and taps.
+@inline(never)
+fn cursor_way(f: bxr.input.Frame) -> math.Vec3 { f.through(f.desktop.cursor) }
+
+// Keep one copy of the rotation math for claws, panels and pillars.
+@inline(never)
+priv fn rotate(q: math.Quat, v: math.Vec3) -> math.Vec3 { q.mul_vec3(v) }
+
+@inline(never)
+priv fn relative(b: bxr.workshop.Game, point: math.Vec3) -> math.Vec3 {
+    let (car, turn) = b.stand()
+    rotate(turn.conjugate(), point.sub(car))
+}
+
 /// Distance to the metal, including the end of a door that's swung away from its mount.
+@inline(never)
 priv fn gap(point: math.Vec3, mid: math.Vec3, turn: math.Quat, half: math.Vec3) -> f32 {
-    turn.conjugate().mul_vec3(point.sub(mid)).abs().sub(half).max(math.Vec3.ZERO).length()
+    rotate(turn.conjugate(), point.sub(mid)).abs().sub(half).max(math.Vec3.ZERO).length()
 }
 
 /// A loose piece has extra reach so it can be picked up off the floor. Don't let that margin
@@ -20,8 +35,7 @@ priv fn nearer(b: bxr.workshop.Game, w: bxr.World, i: u64) -> bxr.workshop.Grip 
         let p = b.wreck[0].pieces[k]
         let (mid, q) = b.phys.pose(p.body)
         if gap(point, mid, q, p.half.mul(size)) <= 0.18 { return .Nothing }
-        let (car, turn) = b.stand()
-        let local = turn.conjugate().mul_vec3(point.sub(car))
+        let local = relative(b, point)
         if b.wreck[0].piece_at(local.add(bxr.workshop.center()), 0.16) is .Some(j) { return .Fixed(j) }
         if bxr.workshop.way_out(local.div(size), 0.16).is_some() { return .Body }
     }
@@ -44,9 +58,8 @@ priv fn Game.highlight(mut g: Game, mut w: bxr.World) {
     let lit = g.choice
     for i in 0..2u64 {
         if lit[i] != .Nothing || g.bay.arms[i].grip != .Nothing { continue }
-        let (car, turn) = g.bay.stand()
         let point = g.bay.claw(i)
-        let local = turn.conjugate().mul_vec3(point.sub(car))
+        let local = relative(g.bay, point)
         lit[i] = g.bay.within(point, local, local.div(g.bay.wreck[0].make.size))
     }
     for k in 0..g.bay.wreck[0].pieces.len() {
@@ -76,6 +89,7 @@ priv fn Game.intercept(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 }
 
 /// An entity at the actual centre of the piece, including any lean on a missing wheel.
+@inline(never)
 fn metal(b: bxr.workshop.Game, k: u64) -> bxr.Entity {
     if k < bxr.workshop.FLAPS { b.wreck[0].flaps[k].entity } else { b.wreck[0].solid[k - bxr.workshop.FLAPS].parts[0] }
 }
@@ -105,7 +119,7 @@ priv fn Game.mark(mut g: Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3)
         let point = if glass {
             if !g.bay.wreck[0].whole[k] { continue }
             let e = g.bay.wreck[0].panes[k]
-            w.pos(e).add(w.rot(e).mul_vec3(bxr.workshop.PANES[k].mul(w.scale(e))))
+            w.pos(e).add(rotate(w.rot(e), bxr.workshop.PANES[k].mul(w.scale(e))))
         } else {
             let p = g.bay.wreck[0].pieces[k]
             if p.kind != kind && !(order == .Lids && p.kind == bxr.workshop.BONNET) { continue }
@@ -147,9 +161,10 @@ priv fn exposed(mut b: bxr.workshop.Game, mut w: bxr.World, eye: math.Vec3, way:
         } else if p.at != .On || p.angle < 0.15 { continue }
         let e = metal(b, k)
         let back = w.rot(e).conjugate()
-        if motor && back.mul_vec3(way).y > -0.18 { continue }
+        let direction = rotate(back, way)
+        if motor && direction.y > -0.18 { continue }
         let half = p.half.mul(w.scale(e)).add(math.Vec3.splat(0.02))
-        if bxr.workshop.ray_box(back.mul_vec3(eye.sub(w.pos(e))), back.mul_vec3(way), math.Vec3.ZERO, half) is .Some(t) {
+        if bxr.workshop.ray_box(rotate(back, eye.sub(w.pos(e))), direction, math.Vec3.ZERO, half) is .Some(t) {
             if t < far + (if motor { 0.70 } else { 0.0 }) { far = t; hit = .Fixed(k) }
         }
     }
@@ -168,10 +183,9 @@ priv fn aim(mut b: bxr.workshop.Game, mut w: bxr.World, hit: bxr.workshop.Grip, 
             _ => {}
         }
     }
-    let (at, q) = b.stand()
     b.mouse.on = hit
     b.mouse.at = point
-    b.mouse.local = q.conjugate().mul_vec3(b.mouse.at.sub(at))
+    b.mouse.local = relative(b, point)
 }
 
 const REGRIP: f32 = 2.0
@@ -239,7 +253,7 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     // The lift eases towards the cursor on a slope. Start easing when the drag
     // starts, or merely holding a high roof can feed it before the hand moves.
-    if page && down && took && g.bay.arms[g.bay.mouse.arm].grip == .Body && g.press.dot(f.through(f.desktop.cursor)) > 0.9998 {
+    if page && down && took && g.bay.arms[g.bay.mouse.arm].grip == .Body && g.press.dot(cursor_way(f)) > 0.9998 {
         g.bay.mouse.clock = 0.0
     }
     // Between pointer down and the end of a hold the rollers can already have taken it.
@@ -253,7 +267,7 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     let free = [false; 2]
     if !page {
-        for i in 0..2u64 {
+        for i in 0..g.bay.arms.len() {
             if g.bay.arms[i].grip != .Nothing { continue }
             // The first tracked pose is a starting point. Springing there from the
             // cursor's last position can punch straight through the car.
@@ -283,9 +297,9 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             g.bay.arms[1-g.bay.mouse.arm].grip = .Body
             // A mirrored click can cross the arms. Take the two outer roof pillars.
             let (_, q) = g.bay.stand()
-            let side: f32 = if q.mul_vec3(math.Vec3.X).x > 0.0 { 0.60 } else { -0.60 }
-            let front: f32 = if q.mul_vec3(math.Vec3.Z).x > 0.0 { 0.45 } else { -0.45 }
-            for i in 0..2u64 {
+            let side: f32 = if rotate(q, math.Vec3.X).x > 0.0 { 0.60 } else { -0.60 }
+            let front: f32 = if rotate(q, math.Vec3.Z).x > 0.0 { 0.45 } else { -0.45 }
+            for i in 0..g.bay.arms.len() {
                 let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
                 let pillar = math.Vec3.new(sign * side, 1.40, sign * front - 0.23)
                 g.bay.arms[i].anchor = pillar.mul(g.bay.wreck[0].make.size).sub(bxr.workshop.center())
@@ -293,9 +307,9 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         }
         // A second press can arrive while the first punch is still travelling. Keep its ray
         // until the first lands, then start the hold on the new target.
-        if !down && g.bay.mouse.down { g.press = f.through(f.desktop.cursor) }
+        if !down && g.bay.mouse.down { g.press = cursor_way(f) }
         if g.bay.mouse.lunge >= 0.0 || (down && !striking) { return }
-        let way = if g.bay.mouse.down { g.press } else { f.through(f.desktop.cursor) }
+        let way = if g.bay.mouse.down { g.press } else { cursor_way(f) }
         if striking { g.bay.look(f.head.pos, way) }
         if !g.mark(mut w, f.head.pos, way) { exposed(mut g.bay, mut w, f.head.pos, way) }
         if g.bay.mouse.down { g.bay.mouse.arm = if g.bay.mouse.at.x < g.bay.car_at().x * 0.5 { 0 } else { 1 } }
@@ -303,7 +317,7 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     // A fast approach through the outer grab radius can set "fist" before any metal
     // was struck. Only a real contact, or giving something up, needs an open hand first.
-    for i in 0..2u64 {
+    for i in 0..g.bay.arms.len() {
         if free[i] && g.bay.arms[i].ready && g.bay.arms[i].grip == .Nothing { g.bay.arms[i].fist = false }
     }
     g.highlight(mut w)
