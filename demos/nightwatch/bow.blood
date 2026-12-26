@@ -108,7 +108,6 @@ pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
     let cord = w.mesh(rod())
     let shaft = w.mesh(arrow(looks.stuff))
     let coal = w.mesh(bxr.geo.soft_disc())
-    let bead = w.mesh(bxr.geo.icosphere(1.0, 1))
     let o = math.Vec3.ZERO
     let b = Bow {
         parts: BowParts {
@@ -118,7 +117,7 @@ pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
         }
     }
     w.set_name(b.parts.grip, "the bow")
-    for _ in 0..BEADS { b.beads.push(w.spawn(bead, looks.wash, o)) }
+    for _ in 0..BEADS { b.beads.push(w.spawn_hidden(coal, looks.bead)) }
     let mark = w.mesh(bow_mark())
     for _ in 0..MARKS * 2 { b.marks.push(w.spawn(mark, looks.fire, o)) }
     b
@@ -340,7 +339,13 @@ priv fn meant(f: bxr.input.Frame, ray: math.Vec3, foes: Vec<Foe>, stage: Stage, 
         if !foe.target { continue }
         let to = foe.pos.sub(f.head.pos)
         let far = std.f32.max(to.length(), 0.1)
-        let off = std.f32.acos(std.f32.clamp(to.dot(ray) / far, -1.0, 1.0)) - foe.radius * 0.6 / far
+        let reach = foe.radius * 0.6 / far
+        let toward = to.dot(ray) / far
+        // The cosine is at least 1 - x²/2. Only take an angle for creatures
+        // that could still be inside the cone, even at the edge of their wings.
+        let wide = cone + reach
+        if toward < 1.0 - 0.5 * wide * wide { continue }
+        let off = std.f32.acos(std.f32.clamp(toward, -1.0, 1.0)) - reach
         // Everything else is worth more than his cloak.
         let cost = off + (if foe.kind == .Cloak { 0.05 } else { 0.0 })
         if off > cone || cost >= best { continue }
@@ -495,7 +500,8 @@ pub fn Bow.show(b: Bow, mut w: bxr.World, on: bool) {
     for e in b.marks { w.set_shown(e, on) }
 }
 
-pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye: math.Vec3, long: bool, time: f32, dt: f32) {
+pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, f: bxr.input.Frame, long: bool, time: f32, dt: f32) {
+    let eye = f.head.pos
     let p = b.parts
     let k = b.scale
     let shiver = if b.full > 0.0 { std.f32.min(0.0007 + 0.0006 * b.full, 0.0026) * std.f32.sin(time * 140.0) } else { 0.0 }
@@ -503,6 +509,19 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     b.held_at = base
     let bend = REST_BEND + 0.36 * b.draw + b.twang.value * 0.10
     let tip = tied(bend)
+    // A high shot can pull a limb through the headset's near plane. Ease the
+    // bend just enough to clear the horn, keeping the grip and string hand fixed.
+    if b.hold != .Page && bend > REST_BEND && f.views[0].proj.z_axis.z < 0.0 {
+        let near = f.views[0].proj.w_axis.z / (f.views[0].proj.z_axis.z - 1.0)
+        let forward = f.head.forward()
+        let local = b.rot.conjugate().mul_vec3(forward)
+        let depth = base.sub(eye).dot(forward) - (local.y.abs() * tip.y - local.z * tip.z) * k
+        if depth < near + 0.025 {
+            let rate = (-local.z * (tip.y - ROOT_Y) - local.y.abs() * tip.z) * k
+            bend = std.f32.max(REST_BEND, bend - (near + 0.025 - depth) / std.f32.max(0.1, rate))
+            tip = tied(bend)
+        }
+    }
     // Mid-string: on the line between the ends at rest, and in the fingers when drawn.
     let mid = math.Vec3.new(b.twang.value * 0.12, SHELF * b.draw, tied_z(REST_BEND) + PULL * b.draw - b.twang.value * 0.10)
     w.set_pos(p.grip, base)
@@ -548,16 +567,21 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     let from = b.mouth()
     let many = if long { BEADS } else { FEW }
     let step: f32 = if long { 0.052 } else { 0.034 }
+    // Gold marks the draw at which even a plain arrow can crack stone.
+    let hard = b.draw >= HARD
     for i in 0..BEADS {
         let on = b.drawing && seen > 0.01 && i < many
         w.set_shown(b.beads[i], on)
         if !on { continue }
-        let t = (0.045 + step * i.to_f32()) * (if stage.room { 0.5 } else { 1.0 })
+        // Perspective packs the far dots together. Keep the same first and last
+        // instants, but spend more of the dots on the near part of the arc.
+        let remaining = step * (many - 1 - i).to_f32()
+        let t = (0.045 + step * i.to_f32() / (1.0 + 9.0 * remaining)) * (if stage.room { 0.5 } else { 1.0 })
         let at = arc(from, b.launch, t, b.point.fall())
         let u = i.to_f32() / many.to_f32()
         w.set_pos(b.beads[i], at)
-        w.set_scale(b.beads[i], math.Vec3.splat(std.f32.max(at.distance(eye) * 0.0030 * (1.0 - 0.45 * u), 0.002)))
-        w.set_color(b.beads[i], bxr.rgba(1.0, 0.80, 0.66, seen * (1.0 - u) * 0.95))
+        w.set_scale(b.beads[i], math.Vec3.splat(std.f32.max(at.distance(eye) * 0.0048 * (1.0 - 0.42 * u), 0.002)))
+        w.set_color(b.beads[i], bxr.rgba(1.0, if hard { 0.46 } else { 0.80 }, if hard { 0.08 } else { 0.66 }, seen * (1.0 - u * u)))
     }
 }
 

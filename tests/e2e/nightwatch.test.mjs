@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { open, wait } from './browser.mjs';
-import { button, drag, enter, frames, press, visit } from './play-kit.mjs';
+import { button, drag, enter, frames, haste, press, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -221,6 +221,47 @@ for (const [kind, holds] of [['controllers', 'left'], ['hands', 'left'], ['contr
     assert.deepEqual(errors, []);
   });
 }
+
+test('nightwatch: a tracked silver shot breaks stone between two full swarms', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { headset: true });
+  t.after(close);
+  await enter(page);
+  await page.evaluate(() => {
+    // Send it while only the middle flame is lit, so we know where to aim. Slow the
+    // script clock to leave just these creatures in the sky. They fly at full speed.
+    window.ask('begin', { night: 4 });
+    window.ask('pace', { rate: 0.1 });
+    window.ask('send', { what: 'stone' });
+    const { left, right } = window.headset.controllers;
+    left.position.set(-0.08, 1.45, -0.5);
+    right.position.set(-0.09, 1.40, -0.30);
+  });
+  const reach = (second) => until(async () => (await night(page)).time >= second / 10, wait(30), () => frames(page, 2));
+  await haste(page, 4);
+  await reach(9);
+  for (const from of ['left', 'right']) {
+    assert.equal(await tool(page, 'send', { what: 'swarm', from, bats: 26 }), 'On its way.');
+  }
+  await haste(page, 1);
+  for (let i = 0; i < 2; i++) {
+    await button(page, 'controllers.right', 1, 'a-button');
+    await frames(page, 3);
+    await button(page, 'controllers.right', 0, 'a-button');
+    await frames(page, 3);
+  }
+  await reach(11.5);
+  await button(page, 'controllers.right', 1);
+  await frames(page, 5);
+  await page.evaluate(() => window.headset.controllers.right.position.set(-0.11, 1.30, 0.14));
+  await reach(13.9);
+  assert.equal((await night(page)).silver, 1);
+  await button(page, 'controllers.right', 0);
+  await until(async () => (await night(page)).score >= 60, wait(5), () => frames(page, 3));
+  assert.equal((await night(page)).silver, 0);
+  // Both stone slots are free again, even if bats also scored on the way through.
+  for (const from of ['left', 'right']) assert.equal(await tool(page, 'send', { what: 'stone', from }), 'On its way.');
+  assert.deepEqual(errors, []);
+});
 
 test('nightwatch: losing the only controller keeps the silver arrow for the next draw', async (t) => {
   const { page, errors, close } = await visit('nightwatch', { headset: true });

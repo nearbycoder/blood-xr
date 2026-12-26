@@ -1,0 +1,211 @@
+namespace nightwatch
+
+test "each lantern hangs from its hook all the way down to its cap" {
+    let m = lantern_frame()
+    // There must be iron at every height between the pivot and the top of the cap.
+    for y in [0.0f32, -0.02, -0.04, -0.06, -0.084] {
+        let across = false
+        for t in 0..m.triangle_count() {
+            let a = m.position(m.indices[t * 3].to_u64()).y
+            let b = m.position(m.indices[t * 3 + 1].to_u64()).y
+            let c = m.position(m.indices[t * 3 + 2].to_u64()).y
+            if (a <= y || b <= y || c <= y) && (a >= y || b >= y || c >= y) { across = true; break }
+        }
+        assert across
+    }
+}
+
+test "the gargoyle stays upright through a downstroke and a sweep" {
+    let s = quiet_night(3)
+    run(mut s, 2.7)
+    assert s.g.send_stone(1)
+    run(mut s, 1.3)
+    let _ = s.g.creatures.stones[0].crack(1)
+    let swept = false
+    let down = false
+    for _ in 0..165u64 {
+        run(mut s, 0.1)
+        let stone = s.g.creatures.stones[0]
+        if stone.doing == .Sweeping { swept = true }
+        let upright = false
+        let glowing: u64 = 0
+        for i in 0..s.w.slots() {
+            let .Some(e) = s.w.entity_at(i) else { continue }
+            if !s.w.shown(e) { continue }
+            let m = s.w.material_of(e)
+            if m != s.g.looks.slate && m != s.g.looks.fire { continue }
+            if s.w.pos(e).distance(stone.pos) >= 0.001 { continue }
+            let k = s.w.scale(e)
+            if m == s.g.looks.slate && k.x != k.z {
+                if k.y < 0.0 { down = true }
+                continue
+            }
+            // The body, eyes and the crack through the chest must stay in the same space.
+            assert k.distance(math.Vec3.splat(1.30)) < 0.001
+            assert s.w.rot(e).mul_vec3(math.Vec3.Y).distance(stone.rot.mul_vec3(math.Vec3.Y)) < 0.001
+            if m == s.g.looks.fire { glowing += 1 } else { upright = true }
+        }
+        assert upright && glowing == 2
+    }
+    assert down && swept
+}
+
+test "the aim turns gold as the draw becomes strong enough to crack stone" {
+    let s = quiet_night(3)
+    cursor(mut s, 0.06, 0.48, true)
+    run(mut s, 0.15)
+    for power in [HARD - 0.01, HARD + 0.01] {
+        cursor(mut s, 0.06, 0.48 - 0.42 * power, true)
+        run(mut s, 0.15)
+        assert (s.g.bow.draw - power).abs() < 0.001
+        let found = false
+        for i in 0..s.w.slots() {
+            let .Some(e) = s.w.entity_at(i) else { continue }
+            if !s.w.shown(e) || s.w.material_of(e) != s.g.looks.bead { continue }
+            let blue = (s.w.color(e) >> 16) & 255
+            assert (blue < 64) == (power >= HARD)
+            found = true
+        }
+        assert found
+    }
+}
+
+test "the short aiming line has a dark rim and follows the actual shot" {
+    let s = quiet_night(3)
+    s.g.set.line = false
+    cursor(mut s, 0.06, 0.48, true)
+    run(mut s, 0.1)
+    cursor(mut s, 0.06, 0.04, true)
+    run(mut s, 0.6)
+    assert s.g.bow.drawing && s.g.bow.draw >= HARD
+    let m = s.w.material_at(s.g.looks.bead)
+    assert (m.flags & bxr.abi.MATF_CARD) != 0 && (m.flags & bxr.abi.MATF_SOFT) != 0
+    assert (m.flags & bxr.abi.MATF_ADDITIVE) == 0 && (m.flags & bxr.abi.MATF_NO_DEPTH_WRITE) != 0
+    let guide: Vec<math.Vec3> = []
+    for i in 0..s.w.slots() {
+        let .Some(e) = s.w.entity_at(i) else { continue }
+        if !s.w.shown(e) || s.w.material_of(e) != s.g.looks.bead { continue }
+        guide.push(s.w.pos(e))
+        let info: [u32; 8] = [0; 8]
+        s.w.mesh_info(s.w.mesh_of(e).raw, mut info)
+        assert info[1] <= 36
+    }
+    assert guide.len() == 11
+    cursor(mut s, 0.06, 0.04, false)
+    tick(mut s)
+    let a = s.g.arrows.all[0]
+    assert a.flying
+    let launch = a.vel.add(math.Vec3.Y.scale(a.age * a.point.fall()))
+    for at in guide {
+        let t = (at.z - a.was.z) / launch.z
+        assert at.distance(arc(a.was, launch, t, a.point.fall())) < 0.001
+    }
+}
+
+test "a dismissed flock comes to rest and can return from the other side" {
+    let s = quiet_night()
+    assert s.g.send_swarm(BATS, 0, false)
+    run(mut s, 1.0)
+    s.g.creatures.swarms[0].dismiss()
+    tick(mut s)
+    let roost = s.g.creatures.swarms[0].flock.positions()[0]
+    run(mut s, 1.0)
+    assert s.g.creatures.swarms[0].flock.positions()[0].distance(roost) == 0.0
+    for foe in s.g.creatures.foes { assert foe.kind != .Bat }
+    for seen in s.g.creatures.swarms[0].seen { assert !seen }
+    assert s.g.send_swarm(BATS, 2, false)
+    run(mut s, 0.5)
+    let bats: u64 = 0
+    for foe in s.g.creatures.foes {
+        if foe.kind != .Bat { continue }
+        assert foe.pos.x > 0.0 && foe.was.distance(foe.pos) < 0.5
+        bats += 1
+    }
+    assert bats == BATS
+}
+
+test "both full swarms, five divers and stone fit in a warm frame" {
+    let s = quiet_night(3)
+    run(mut s, 2.7)
+    assert s.g.send_stone(1)
+    run(mut s, 6.5)
+    assert s.g.send_swarm(BATS, 0, false) && s.g.send_swarm(BATS, 2, false)
+    for i in 0..DIVERS { assert s.g.send_diver(i % 3) }
+    cursor(mut s, 0.02, 0.38, true)
+    run(mut s, 0.1)
+    cursor(mut s, 0.02, -0.04, true)
+    run(mut s, 1.0)
+    assert s.g.creatures.foes.len() == 2 * BATS + DIVERS + 1 + LANTERNS
+    let before = std.perf.heap_allocs()
+    run(mut s, 4.0)
+    assert std.perf.heap_allocs() == before
+    assert s.s.most_draws < 100 && s.s.most_triangles < 200000
+}
+
+test "the first visit of the second swarm has its space already" {
+    let s = quiet_night()
+    assert s.g.send_swarm(BATS, 0, false)
+    run(mut s, 2.0)
+    let before = std.perf.heap_allocs()
+    assert s.g.send_swarm(BATS, 2, false)
+    run(mut s, 0.5)
+    assert std.perf.heap_allocs() == before
+}
+
+test "a raised bow has a sleeve all the way to the shoulder, until tracking ends" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    let .Some(glove) = s.w.find_material("hands") else { assert false; return }
+    s.w.loaded(bxr.abi.LOAD_TEXTURE, s.w.material_at(glove).texture, 0.0, 0)
+    for i in 0..2u64 {
+        controller(mut s, i, math.Vec3.new(0.26 * bxr.input.side(i), 1.55, -0.61), math.Quat.IDENTITY, false)
+    }
+    run(mut s, 0.6)
+    let before = std.perf.heap_allocs()
+    run(mut s, 0.2)
+    assert std.perf.heap_allocs() == before
+    let arms: Vec<bxr.Entity> = []
+    for i in 0..s.w.slots() {
+        let .Some(e) = s.w.entity_at(i) else { continue }
+        if !s.w.shown(e) || s.w.material_of(e) != s.g.looks.stuff.cloth { continue }
+        let joint = s.w.pos(e)
+        let shoulder = joint.add(s.w.rot(e).mul_vec3(math.Vec3.Z.scale(UPPER * s.w.scale(e).z)))
+        let want = s.g.eye.add(math.Vec3.new(if joint.x < 0.0 { -0.18 } else { 0.18 }, -0.24, 0.05))
+        assert shoulder.distance(want) < 0.01
+        arms.push(e)
+    }
+    assert arms.len() == 2
+    for i in 0..2u64 { s.f.hands[i].kind = bxr.abi.HAND_NONE; s.f.hands[i].tracked = 0 }
+    run(mut s, bxr.input.GRACE + 0.1)
+    for e in arms { assert !s.w.shown(e) }
+}
+
+test "a high shot keeps both bow tips beyond the near plane without moving the string hand" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    let grip = math.Vec3.new(-0.24, 1.38, -0.48)
+    let way = math.Vec3.new(0.06, 0.25, -1.0).normalize_or_zero()
+    controller(mut s, 0, grip, turn_z(-0.33), false)
+    controller(mut s, 1, grip.sub(way.scale(0.20)), math.Quat.IDENTITY, false)
+    run(mut s, 0.35)
+    controller(mut s, 1, grip.sub(way.scale(0.20)), math.Quat.IDENTITY, true)
+    run(mut s, 0.12)
+    controller(mut s, 1, grip.sub(way.scale(0.655)), math.Quat.IDENTITY, true)
+    run(mut s, 0.6)
+    assert s.g.bow.draw == 1.0
+    let string = s.g.bow.string()
+    let aim = s.g.bow.launch
+    s.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, 1.78, 0.1, 300.0)
+    tick(mut s)
+    assert s.g.bow.string().distance(string) < 0.002
+    assert s.g.bow.launch.distance(aim) < 0.001
+    let tips: u64 = 0
+    for i in 0..s.w.slots() {
+        let .Some(e) = s.w.entity_at(i) else { continue }
+        if !s.w.shown(e) || s.w.material_of(e) != s.g.looks.stuff.all { continue }
+        let at = s.w.pos(e)
+        if (at.distance(s.g.bow.base()) - ROOT_Y).abs() > 0.001 { continue }
+        let nock = at.add(s.w.rot(e).mul_vec3(NOCK))
+        assert s.g.eye.z - nock.z > 0.115
+        tips += 1
+    }
+    assert tips == 2
+}

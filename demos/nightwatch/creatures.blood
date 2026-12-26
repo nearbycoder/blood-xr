@@ -28,23 +28,20 @@ pub struct Foe {
 @derive(Copy, Eq)
 pub enum FoeKind { Bat, Diver, Seal, Cloak, Lantern, Thief, Stone }
 
-/// The three pieces every bat is drawn with, and what a frame needs to place them.
+/// Separate the pieces that flap from the ones that stay upright.
 @derive(Copy)
-pub struct Wings { skin: bxr.MeshId, bones: bxr.MeshId, eyes: bxr.MeshId }
+pub struct Wings { skin: bxr.MeshId, bones: bxr.MeshId, body: bxr.MeshId, eyes: bxr.MeshId }
 
 @derive(Copy)
-pub struct Puppet { skin: bxr.Entity, bones: bxr.Entity, eyes: bxr.Entity, shown: bool = true }
+pub struct Puppet { skin: bxr.Entity, bones: bxr.Entity, body: bxr.Entity, eyes: bxr.Entity, shown: bool = false }
 
-fn Puppet.new(mut w: bxr.World, looks: Looks, m: Wings) -> Puppet { Puppet.made(mut w, looks, m, looks.membrane, looks.shadow) }
-
-priv fn Puppet.made(mut w: bxr.World, looks: Looks, m: Wings, skin: bxr.MaterialId, bones: bxr.MaterialId) -> Puppet {
-    let p = Puppet {
-        skin: w.spawn(m.skin, skin, math.Vec3.ZERO)
-        bones: w.spawn(m.bones, bones, math.Vec3.ZERO)
-        eyes: w.spawn(m.eyes, looks.ink, math.Vec3.ZERO)
+fn Puppet.new(mut w: bxr.World, looks: Looks, m: Wings, stone: bool = false) -> Puppet {
+    Puppet {
+        skin: w.spawn_hidden(m.skin, if stone { looks.slate } else { looks.membrane }, true)
+        bones: w.spawn_hidden(m.bones, looks.shadow, true)
+        body: w.spawn_hidden(m.body, if stone { looks.slate } else { looks.shadow }, true)
+        eyes: w.spawn_hidden(m.eyes, if stone { looks.fire } else { looks.ink }, true)
     }
-    p.show(mut w, false)
-    p
 }
 
 fn Puppet.show(mut p: Puppet, mut w: bxr.World, on: bool) {
@@ -52,6 +49,7 @@ fn Puppet.show(mut p: Puppet, mut w: bxr.World, on: bool) {
     p.shown = on
     w.set_shown(p.skin, on)
     w.set_shown(p.bones, on)
+    w.set_shown(p.body, on)
     w.set_shown(p.eyes, on)
 }
 
@@ -66,6 +64,9 @@ fn Puppet.pose(p: Puppet, mut w: bxr.World, at: math.Vec3, rot: math.Quat, size:
     w.set_pos(p.bones, at)
     w.set_rot(p.bones, rot)
     w.set_scale(p.bones, wings)
+    w.set_pos(p.body, at)
+    w.set_rot(p.body, rot)
+    w.set_scale(p.body, math.Vec3.splat(size))
     w.set_pos(p.eyes, at)
     w.set_rot(p.eyes, rot)
     w.set_scale(p.eyes, math.Vec3.splat(size))
@@ -116,6 +117,7 @@ pub struct Swarm {
     grown: Vec<f32> = []
     beat: Vec<f32> = []
     seen: Vec<bool> = []
+    priv shown: bool = false
     priv puppets: Vec<Puppet> = []
 }
 
@@ -134,6 +136,8 @@ pub fn Swarm.new(mut w: bxr.World, looks: Looks, wings: Wings, seed: u64) -> Swa
     let s = Swarm { center: spec.center, flock: bxr.anim.Flock.new(BATS, spec, seed) }
     s.flock.lures.push(bxr.anim.Lure {})
     s.flock.lures.push(bxr.anim.Lure {})
+    // The first step sizes the neighbour grid. An idle flock may not fly until mid-watch.
+    s.flock.step(1.0 / 72.0)
     let r = bxr.anim.Rng.new(seed + 5)
     for i in 0..BATS {
         s.alive.push(false)
@@ -229,6 +233,12 @@ pub fn keep_off(p: math.Vec3, eye: math.Vec3) -> math.Vec3 {
 }
 
 pub fn Swarm.draw(mut s: Swarm, mut w: bxr.World, stage: Stage, eye: math.Vec3, moonward: math.Vec3, dt: f32) {
+    // Hide the last visible bats once, even if the whole wave was dismissed at once.
+    if s.doing == .Away && !s.shown { return }
+    s.shown = s.doing != .Away
+    let shrink = if s.doing == .Turning { std.f32.clamp(2.1 - s.time * 0.8, 0.35, 1.0) } else { 1.0 }
+    let lean = turn_x(0.75)
+    let glare: f32 = if s.doing == .Feeding { 0.9 } else { 0.3 }
     for i in 0..BATS {
         let p = s.now[i]
         let on = s.alive[i] && stage.sees(eye, p, s.door)
@@ -240,15 +250,15 @@ pub fn Swarm.draw(mut s: Swarm, mut w: bxr.World, stage: Stage, eye: math.Vec3, 
         s.beat[i] += dt * (5.2 + std.f32.clamp(v.y * 0.8, -2.6, 3.0) + (i % 5).to_f32() * 0.35)
         if s.beat[i] > 1000.0 { s.beat[i] -= 1000.0 }
         let beat = 0.22 + 0.95 * std.f32.sin(s.beat[i] * std.f32.TAU)
-        let shrink = if s.doing == .Turning { std.f32.clamp(2.1 - s.time * 0.8, 0.35, 1.0) } else { 1.0 }
         let size = 0.74 * stage.size * bxr.anim.ease(.OutBack, s.grown[i]) * shrink * (0.85 + (i % 7).to_f32() * 0.05)
         // Reared up, so that the wings are seen and not their edges.
-        let rot = s.flock.facings()[i].mul(turn_x(0.75))
-        s.puppets[i].pose(mut w, p, rot, size, beat, 1.0, backlight(eye, p, moonward), if s.doing == .Feeding { 0.9 } else { 0.3 })
+        let rot = s.flock.facings()[i].mul(lean)
+        s.puppets[i].pose(mut w, p, rot, size, beat, 1.0, backlight(eye, p, moonward), glare)
     }
 }
 
 pub fn Swarm.foes(s: Swarm, group: u64, stage: Stage, dt: f32, mut out: Vec<Foe>) {
+    if s.left == 0 { return }
     let per = 1.0 / std.f32.max(dt, 0.002)
     for i in 0..BATS {
         if !s.alive[i] || !s.seen[i] || s.grown[i] < 0.4 { continue }
@@ -492,10 +502,10 @@ pub struct Creatures {
 }
 
 pub fn Creatures.new(mut w: bxr.World, looks: Looks) -> Creatures {
-    let wings = Wings { skin: w.mesh(bat_skin()), bones: w.mesh(bat_bones()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.03, -0.405), 0.05, 0.075)) }
-    let big = Wings { skin: wings.skin, bones: w.mesh(diver_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.075, -0.80), 0.06, 0.075)) }
-    let thin = Wings { skin: wings.skin, bones: w.mesh(thief_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.055, -0.45), 0.03, 0.075)) }
-    let heavy = Wings { skin: wings.skin, bones: w.mesh(stone_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.0, -0.735), 0.06, 0.085)) }
+    let wings = Wings { skin: w.mesh(bat_skin()), bones: w.mesh(wing_bones()), body: w.mesh(bat_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.03, -0.405), 0.05, 0.075)) }
+    let big = Wings { body: w.mesh(diver_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.075, -0.80), 0.06, 0.075)), ..wings }
+    let thin = Wings { body: w.mesh(thief_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.055, -0.45), 0.03, 0.075)), ..wings }
+    let heavy = Wings { body: w.mesh(stone_body()), eyes: w.mesh(stone_eyes()), ..wings }
     let split = w.mesh(stone_cracks())
     let fire = w.mesh(flame())
     let vesture = Vesture.new(mut w, looks.shadow)
@@ -530,8 +540,7 @@ pub fn Creatures.new(mut w: bxr.World, looks: Looks) -> Creatures {
     }
     for i in 0..STONES {
         c.stones.push(Stone { beat: i.to_f32() * 0.5 })
-        let l = StoneLook { puppet: Puppet.made(mut w, looks, heavy, looks.slate, looks.slate), cracks: w.spawn(split, looks.ink, none) }
-        w.set_shown(l.cracks, false)
+        let l = StoneLook { puppet: Puppet.new(mut w, looks, heavy, true), cracks: w.spawn_hidden(split, looks.fire, true) }
         c.stone_looks.push(l)
     }
     for i in 0..SWARMS { c.swarms.push(Swarm.new(mut w, looks, wings, 31 + i * 7)) }
@@ -584,8 +593,6 @@ pub fn Creatures.draw(mut c: Creatures, mut w: bxr.World, stage: Stage, eye: mat
             let warn = if d.doing == .Hovering { std.f32.smoothstep(d.wait - 0.8, d.wait, d.time) } else if folded { 1.0 } else { 0.2 }
             let look = c.diver_looks[i]
             look.puppet.pose(mut w, d.pos, d.rot, size, beat, d.spread, backlight(eye, d.pos, moonward) + 0.25, 0.35 + warn)
-            // The body keeps its thickness while the wings beat.
-            w.set_scale(look.puppet.bones, math.Vec3.new(size * (0.45 + 0.55 * d.spread), size * std.f32.copysign(std.f32.max(beat.abs(), 0.55), beat), size))
             w.set_pos(look.face, d.pos.add(d.rot.mul_vec3(math.Vec3.new(0.0, 0.03, -0.70).scale(size))))
             w.set_rot(look.face, d.rot)
             w.set_scale(look.face, math.Vec3.splat(0.105 * size))
@@ -615,7 +622,6 @@ priv fn Creatures.draw_thief(mut c: Creatures, mut w: bxr.World, i: u64, stage: 
         let size = 0.92 * stage.size * bxr.anim.ease(.OutBack, t.grown)
         let beat = 0.25 + 0.95 * std.f32.sin(t.beat * std.f32.TAU)
         l.puppet.pose(mut w, t.pos, t.rot, size, beat, 0.86, backlight(eye, t.pos, moonward) + if t.doing == .Fleeing { 0.45 } else { 0.1 }, 1.0)
-        w.set_scale(l.puppet.bones, math.Vec3.new(size, size * std.f32.copysign(std.f32.max(beat.abs(), 0.6), beat), size))
     }
     if lit {
         // It hangs from its feet, and shows the way it went.
@@ -647,9 +653,7 @@ priv fn Creatures.draw_stone(mut c: Creatures, mut w: bxr.World, i: u64, stage: 
     let beat = if s.doing == .Rearing { 1.25 } else if s.doing == .Sweeping { -0.6 } else { 0.35 + 0.95 * wave }
     let angry = if s.doing == .Rearing || s.doing == .Sweeping { 1.0 } else { 0.55 }
     l.puppet.pose(mut w, s.pos, s.rot, size, beat, 1.12, -0.1 + 0.8 * s.flinch, angry)
-    // Its body doesn't beat with its wings.
-    w.set_scale(l.puppet.bones, math.Vec3.new(size, size * std.f32.copysign(std.f32.max(beat.abs(), 0.72), beat + 0.0001), size))
-    w.set_param(l.puppet.bones, 0.6 * s.flinch)
+    w.set_param(l.puppet.body, 0.6 * s.flinch)
     if s.cracks > 0 {
         w.set_pos(l.cracks, s.pos)
         w.set_rot(l.cracks, s.rot)
