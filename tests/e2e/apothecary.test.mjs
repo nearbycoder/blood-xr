@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, frames, onPage, press, saved, until as wait, visit } from './play-kit.mjs';
+import { aim, ask, button, enter, frames, onPage, press, saved, until as wait, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -297,15 +297,22 @@ async function reach(page, to, grip, ms = 350, side = 'right') {
   }, [to, grip, ms, side]);
 }
 
-/** Where the emulated controller must be for its fingers to be at a point of the bench. */
-async function handAt(page, at) {
-  return page.evaluate(([at, IN]) => {
+/** From the bench's space to the seated or standing player's room. */
+async function toRoom(page) {
+  const offset = await page.evaluate((IN) => {
     // The camera's place in the world, less the headset's in the room, is where the room is.
     const { input } = window.app.x;
     const head = window.headset.position;
     const eyes = [0, 1, 2].map((i) => input[IN + i]);
-    return [at[0] - eyes[0] + head.x, at[1] - eyes[1] + head.y + 0.044, at[2] - eyes[2] + head.z + 0.052];
-  }, [at, abi.IN_HEAD]);
+    return [head.x - eyes[0], head.y - eyes[1], head.z - eyes[2]];
+  }, abi.IN_HEAD);
+  return (at) => at.map((v, i) => v + offset[i]);
+}
+
+/** Where the emulated controller must be for its fingers to be at a point of the bench. */
+async function handAt(page, [x, y, z]) {
+  const room = await toRoom(page);
+  return room([x, y + 0.044, z + 0.052]);
 }
 
 async function toss(page, from, side = 'right', over = OVER_POT) {
@@ -331,6 +338,46 @@ test('both controllers drop moss and a coin into the same brew', { timeout: 110_
     toss(page, COIN, 'right', [0.052, 1.36, -0.62]),
   ]);
   await until(page, async () => await saved(page, 'apothecary.found') === String(2 ** 27), 'the money shrub');
+  light(await small(page));
+  assert.deepEqual(errors, []);
+});
+
+test('a seated player can point past the other arm to open shop and pull from both shelves', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary', { headset: true, saves: { 'apothecary.found': String(KNOWN), 'apothecary.wishes': '110' } });
+  t.after(close);
+  await page.evaluate(() => {
+    const h = window.headset;
+    h.position.set(0, 1.17, 0);
+    h.quaternion.set(-0.155, 0, 0, 0.9879);
+    h.controllers.left.position.set(-0.23, 0.95, -0.23);
+    h.controllers.right.position.set(0.23, 0.95, -0.23);
+  });
+  await enter(page);
+  const room = await toRoom(page);
+  const point = (side, from, at) => aim(page, 'controllers.' + side, room(from), room(at));
+  const grip = (side, value) => button(page, 'controllers.' + side, value, 'squeeze');
+  await point('left', [-0.15, 1.18, -0.28], [-0.05, 1.18, -0.65]);
+  await point('right', [0.18, 1.27, -0.21], HOURGLASS);
+  await frames(page, 18);
+  await grip('right', 1);
+  await frames(page, 18);
+  await grip('right', 0);
+  await point('left', [-0.2, 1.3, -0.25], MOSS);
+  await point('right', [0.2, 1.3, -0.27], COIN);
+  await frames(page, 22);
+  await Promise.all([grip('left', 1), grip('right', 1)]);
+  await frames(page, 45);
+  await Promise.all(['left', 'right'].map(async (side, i) => {
+    const over = await handAt(page, [i ? 0.052 : -0.052, 1.36, -0.62]);
+    await reach(page, over, true, 590, side);
+  }));
+  await frames(page, 16);
+  await Promise.all([grip('left', 0), grip('right', 0)]);
+  await until(page, async () => await saved(page, 'apothecary.found') === String(KNOWN + 2 ** 27), 'the money shrub while seated');
+  // Asking opens a closed shop. The sand must already have been running.
+  const order = await ask(page, 'shop');
+  const seconds = Number(/(\d+) seconds left, 0 served/.exec(order)?.[1]);
+  assert.ok(seconds > 0 && seconds < 60, order);
   light(await small(page));
   assert.deepEqual(errors, []);
 });
