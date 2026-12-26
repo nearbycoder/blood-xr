@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, enter, fingers, frames, visit as play } from './play-kit.mjs';
+import { ask, enter, fingers, frames, haste, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -173,6 +173,29 @@ test('in a headset a swing putts, a hole in one is written down, and A goes on',
   assert.deepEqual(errors, []);
 });
 
+const eye = (page) => page.evaluate((i) => Array.from(window.app.x.input.subarray(i, i + 3)), abi.IN_HEAD);
+
+test('a seated trigger return stays up on the deck beside a short putt', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await page.evaluate(() => window.headset.position.set(0, 1.04, 0));
+  await enter(page, 'vr');
+  await ask(page, 'hole', { number: 1 });
+  await until(page, 'On hole 1');
+  await frames(page, 45);
+  const [x, y, z] = await eye(page);
+  assert.ok(Math.abs(y - 2.01) < 0.02);
+  await haste(page, 4);
+  await ask(page, 'putt', { speed: 1.42 });
+  await frames(page, 96);
+  await button(page, 'trigger');
+  await frames(page, 24);
+  const [afterX, afterY, afterZ] = await eye(page);
+  assert.ok(Math.abs(afterY - y) < 0.02);
+  assert.ok(Math.abs(Math.hypot(x - afterX, z - afterZ) - 1.704) < 0.04);
+  assert.match(await said(page), /after 1 strokes/);
+  assert.deepEqual(errors, []);
+});
+
 test('a bare hand holds the club in a pinch', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
   await page.evaluate(() => { window.headset.primaryInputMode = 'hand'; });
@@ -269,6 +292,13 @@ test('a phone tap leaves the ball alone and a short finger pull strikes once', {
   await until(page, 'after 1 strokes');
   await frames(page, 65);
   assert.match(await said(page), /after 1 strokes/);
+  // Restart on the portrait card without also starting a pull.
+  await touch('touchStart', [{ x: 56, y: 113 }]);
+  await frames(page, 6);
+  await touch('touchEnd');
+  await until(page, 'after 0 strokes');
+  await frames(page, 8);
+  assert.match(await ask(page, 'round', { action: 'replay' }), /no putt/);
   assert.deepEqual(errors, []);
 });
 
@@ -302,6 +332,40 @@ test('abandoned pulls and a change of players never charge the next ball', { tim
   assert.match(await ask(page, 'round', { action: 'replay' }), /no putt/);
   await ask(page, 'players', { number: 1 });
   assert.match(await said(page), /after 0 strokes.*2 of 9 holes in 5 strokes/);
+  assert.deepEqual(errors, []);
+});
+
+test('the final replay follows the ball, restores the result and leaves the records alone', { timeout: 60_000 }, async (t) => {
+  const saves = { card: '0 3 2 3 3 3 2 3 3', 'best round': '26', 'holes in one': '7', 'best midnight round': '25' };
+  const { page, errors } = await visit(t, { frames: 40, saves });
+  await haste(page, 8);
+  await page.keyboard.press('Enter');
+  await until(page, 'On hole 1');
+  await frames(page, 8);
+  await ask(page, 'putt', { speed: 3.28, left: 0.5 });
+  await until(page, '9 of 9 holes in 23 strokes', 25_000);
+  await frames(page, 64);
+  await page.keyboard.press('Enter');
+  await frames(page, 90);
+  const before = await eye(page);
+  const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+  assert.ok(distance(before, tee(1)[0]) > 5);
+  // The result must return after both ways of skipping, and at the end of the replay.
+  for (const stop of ['button', 'Enter', 'finish']) {
+    await click(page, 0.27, 0.62);
+    await frames(page, 5);
+    assert.ok(distance(await eye(page), tee(1)[0]) < 3);
+    if (stop === 'button') await click(page, 0.16, 0.88);
+    if (stop === 'Enter') await page.keyboard.press('Enter');
+    await frames(page, stop === 'finish' ? 158 : 8);
+    assert.ok(distance(await eye(page), before) < 0.05);
+    assert.match(await said(page), /Best round 23\. Holes in one, ever: 8/);
+  }
+  await page.keyboard.press('Enter');
+  await until(page, 'After midnight');
+  assert.match(await said(page), /Best round 25\. Holes in one, ever: 8/);
+  assert.equal(await page.evaluate(() => window.saved('best round')), '23');
+  assert.equal(await page.evaluate(() => window.saved('holes in one')), '8');
   assert.deepEqual(errors, []);
 });
 

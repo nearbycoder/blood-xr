@@ -1,0 +1,223 @@
+namespace nine_pints
+
+test "a seated return reaches short putts all the way to the lip of the raised tee" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.f = bxr.stage.person(bxr.abi.MODE_VR, 1.04, 72.0)
+    p.tick()
+    assert (p.g.eye - 1.04).abs() < 0.001
+    for hand in [1u64, 0] {
+        if hand == 0 { obey(mut p.g, mut p.w, p.f, .LeftHanded) }
+        for v in [1.12f32, 1.42, 1.64] {
+            go_to(mut p.g, mut p.w, GUT)
+            p.f.dt = 0.05
+            for _ in 0..14u64 { p.tick() }
+            p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -v)), math.Vec3.ZERO)
+            for _ in 0..140u64 { p.tick(); if p.g.table.state != .Rolling { break } }
+            let b = p.g.table.ball.pos
+            assert p.g.ready() && b.z < -0.85 && b.z > DECK_END
+            let jumps = p.g.jumps
+            p.trigger(hand, true)
+            p.tick()
+            p.trigger(hand, false)
+            for _ in 0..16u64 { p.tick() }
+            let head = p.g.spot.local(p.w.rig.to_world(p.f.head).pos)
+            let side = if hand == 0 { 1.0f32 } else { -1.0 }
+            assert p.g.jumps == jumps + 1 && p.g.hand == hand && p.g.putts == jumps + 1
+            assert head.y - b.y > 0.98 && head.y - b.y < 1.06
+            assert (head.x - b.x) * side > 0.30 && std.f32.hypot(head.x - b.x, head.z - b.z) < 0.45
+            assert ground_under(p.g.table.hole, 1.1 * side, b.z, 0.0) == .Some(DECK - 0.03)
+        }
+    }
+}
+
+test "on a page and a table either heel leaves the centre line clear for a short putt" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_AR] {
+        let p = player(mode)
+        go_to(mut p.g, mut p.w, GUT)
+        p.wait(0.6)
+        for left in [false, true] {
+            p.g.set.left = left
+            p.draw_back(0.05)
+            let shaft = p.g.things.shaft
+            let axis = p.w.rot(shaft).mul_vec3(math.Vec3.Y)
+            let half = p.w.scale(shaft).y * 0.5
+            let d = p.g.pull.way
+            let side = v3(-d.z, 0.0, d.x).scale(if left { 1.0 } else { -1.0 })
+            for end in [-1.0f32, 1.0] {
+                let at = p.g.spot.local(p.w.pos(shaft).add(axis.scale(half * end)))
+                assert at.sub(p.g.table.ball.pos).dot(side) > BALL * 1.6
+            }
+            p.g.pull = Pull {}
+            p.trigger(1, false)
+            p.tick()
+        }
+    }
+}
+
+test "a replay follows fixed steps from contact to rest even at ten frames a second" {
+    let p = player(bxr.abi.MODE_FLAT)
+    for dt in [0.1f32, 1.0 / 72.0, 1.0 / 144.0] {
+        go_to(mut p.g, mut p.w, HEART)
+        p.f.dt = dt
+        let start = p.g.table.ball.pos
+        p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -1.60)), math.Vec3.ZERO)
+        let t = Table.new(HEART)
+        t.strike(p.g.table.ball)
+        for _ in 0..800u64 { p.tick(); if p.g.ready() { break } }
+        let last = p.g.tape.used - 1
+        assert last > 60 && p.g.ready() && p.g.tape.at[0] == start
+        for i in 1..last {
+            for _ in 0..8u64 { t.step() }
+            assert p.g.tape.at[i].distance(t.ball.pos) < 0.00001
+        }
+        assert p.g.tape.at[last] == p.g.table.ball.pos
+    }
+}
+
+test "stopping a replay twice cannot replace the lie, phase or saved stroke with a replay sample" {
+    let p = player(bxr.abi.MODE_FLAT)
+    go_to(mut p.g, mut p.w, HEART)
+    p.f.dt = 0.05
+    p.g.table.set_clock(1.13)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -1.60)), math.Vec3.ZERO)
+    p.tick()
+    obey(mut p.g, mut p.w, p.f, .Pause)
+    obey(mut p.g, mut p.w, p.f, .Replay)
+    assert p.g.paused && p.g.tape.now < 0.0
+    obey(mut p.g, mut p.w, p.f, .Close)
+    for _ in 0..110u64 { p.tick() }
+    let at = p.g.table.ball.pos
+    let clock = p.g.table.clock
+    assert p.g.ready() && at.z < -1.4
+    for how in 0..3u64 {
+        p.g.wish = .Some(.Replay)
+        for _ in 0..5u64 { p.tick() }
+        assert p.g.tape.now > 0.0 && p.g.table.ball.pos.z > -0.5 && p.g.table.clock != clock
+        let saved = keep(p.g)
+        assert ((bxr.live.number_arg(saved, "z") ?? 99.0) - at.z).abs() < 0.00001
+        assert ((bxr.live.number_arg(saved, "clock") ?? 99.0) - clock).abs() < 0.00001
+        if how == 0 { p.g.wish = .Some(.Replay) }
+        if how == 1 { p.f.desktop.keys = bxr.abi.KEY_ENTER }
+        for _ in 0..100u64 { p.tick(); if p.g.tape.now < 0.0 { break } }
+        p.f.desktop.keys = 0
+        assert p.g.ready() && p.g.table.ball.pos == at && p.g.table.clock == clock
+        assert p.g.putts == 1 && p.g.strokes == 1
+    }
+}
+
+/// Look straight at the pupil. Turning a closed sphere also moves its lash, but reveals nothing.
+priv fn can_see_eye(p: Player, side: u64, high: f32) -> bool {
+    for e in p.g.giant.lids[side].all {
+        let id = p.w.mesh_of(e).raw
+        let info: [u32; 8] = [0; 8]
+        p.w.mesh_info(id, mut info)
+        let m = bxr.geo.Mesh { verts: Vec.filled(info[0].to_u64() * bxr.abi.VERTEX_STRIDE, 0.0f32), indices: Vec.filled(info[1].to_u64(), 0u32) }
+        p.w.copy_mesh(id, mut m.verts, mut m.indices)
+        let q = p.w.rot(e).inverse().mul(p.g.giant.facing)
+        let ray = math.Ray.new(q.mul_vec3(v3(0.0, high, 1.0)), q.mul_vec3(math.Vec3.NEG_Z))
+        if bxr.geo.Bvh.build(m).raycast(ray, 0.79).is_some() { return false }
+    }
+    true
+}
+
+test "the actual lids show a squint after three pints, two after six and open eyes at nine" {
+    let p = player(bxr.abi.MODE_FLAT)
+    for n in [2u32, 3, 6, 8, 9] {
+        for _ in 0..110u64 { p.g.giant.step(mut p.w, p.g.paints, n.to_f32(), math.Vec3.ZERO, 0, 1.5, 0.05) }
+        assert can_see_eye(p, 1, -0.042) == (n >= 3)
+        assert can_see_eye(p, 0, -0.042) == (n >= 6)
+        for i in 0..2u64 { assert can_see_eye(p, i, 0.088) == (n == 9) }
+    }
+}
+
+test "the last replay follows the ball and returns to the result without another record" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let p = player(mode)
+        p.g.card.took = [0, 3, 2, 3, 3, 3, 2, 3, 3]
+        p.g.card.best_round = 26
+        p.g.card.aces = 7
+        go_to(mut p.g, mut p.w, GUT)
+        p.f.dt = 0.05
+        for _ in 0..16u64 { p.tick() }
+        let tee = p.g.spot.point(p.g.table.ball.pos)
+        let d = math.Quat.from_rotation_y(0.00872665).mul_vec3(p.g.dir)
+        p.g.strike(mut p.w, p.g.spot.turn(d).scale(3.28), math.Vec3.ZERO)
+        for _ in 0..320u64 { p.tick(); if p.g.menu.screen == .Done { break } }
+        assert p.g.menu.screen == .Done && p.g.card.best_round == 23 && p.g.card.aces == 8
+        p.g.wish = .Some(.Replay)
+        p.tick()
+        p.tap(1, bxr.abi.BTN_PRIMARY)
+        assert p.g.menu.screen == .Done
+        p.g.wish = .Some(.Next)
+        for _ in 0..145u64 { p.tick() }
+        assert p.g.menu.screen == .Result
+        let before = p.w.rig.to_world(p.f.head).pos
+        for stop in [true, false] {
+            p.g.wish = .Some(.Replay)
+            for _ in 0..9u64 { p.tick() }
+            assert !p.g.menu.up() && p.g.tape.now > 0.0 && p.g.things.thrown > 90.0
+            let eye = p.w.rig.to_world(p.f.head).pos
+            assert eye.distance(tee) < 2.6 && eye.distance(before) > 3.0
+            if stop { p.tap(1, bxr.abi.BTN_PRIMARY) }
+            let flew = false
+            for _ in 0..260u64 {
+                p.tick()
+                if p.g.menu.screen == .Result { break }
+                if p.g.things.thrown < 0.2 { flew = true }
+            }
+            assert flew == !stop
+            assert p.g.menu.screen == .Result && p.g.tape.now < 0.0
+            for _ in 0..14u64 { p.tick() }
+            assert p.w.rig.to_world(p.f.head).pos.distance(before) < 0.01
+            assert p.g.card.best_round == 23 && p.g.card.aces == 8 && p.g.card.best[GUT] == 1
+            assert p.g.card.total() == 23 && p.g.putts == 1 && p.g.pints == 9.0
+            assert (p.w.saved("best round") ?? "") == "23" && (p.w.saved("holes in one") ?? "") == "8"
+        }
+    }
+}
+
+test "the card clears the fairground signs in landscape and leaves the lower phone free to pull" {
+    let p = player(bxr.abi.MODE_FLAT)
+    go_to(mut p.g, mut p.w, TEETH)
+    for size in [(1280.0f32, 720.0f32), (844.0, 390.0), (390.0, 844.0), (320.0, 568.0)] {
+        p.f.views[0].proj.x_axis.x = p.f.views[0].proj.y_axis.y * size.1 / size.0
+        p.wait(0.2)
+        let head = p.w.rig.to_world(p.f.head)
+        let e = p.g.menu.card_extent()
+        let at = head.rot.inverse().mul_vec3(p.g.menu.card.pose().pos.sub(head.pos))
+        let (half, tall) = p.f.half_view()
+        assert p.g.menu.card_shown() && at.z < 0.0
+        assert at.x - e.x * 0.5 > half * at.z && at.y.abs() + e.y * 0.5 < -tall * at.z
+        if size.0 < size.1 {
+            let width = e.x / (-at.z * 2.0 * half)
+            assert width > 0.43 && width < 0.47 && at.y - e.y * 0.5 > 0.0
+        } else {
+            let sign = p.g.organs[TEETH].sign.transform_point3(v3(0.0, -SIGN.y * 0.5, 0.0))
+            let bottom = head.rot.inverse().mul_vec3(p.g.spot.point(sign).sub(head.pos))
+            assert (at.y + e.y * 0.5) / -at.z < bottom.y / -bottom.z
+        }
+    }
+}
+
+test "confetti falls beside the result without crossing a button or filling the view" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let p = player(mode)
+        p.g.menu.open(mut p.w, .Result)
+        p.wait(0.6)
+        p.f.dt = 0.0
+        let head = p.w.rig.to_world(p.f.head)
+        let .Some(button) = p.g.menu.find(.Midnight) else { assert false; return }
+        let beside = head.point(v3(1.0, 0.0, -0.8))
+        let paper = p.g.gore.confetti.batch
+        for at in [head.point(v3(0.0, 0.0, -0.22)), head.pos.lerp(button, 0.75), beside] {
+            p.g.gore.paper(at, math.Vec3.ZERO, 0.0, 0.0, 1)
+        }
+        p.tick()
+        let .Some(first) = p.w.batch_entity(paper, 0) else { assert false; return }
+        let .Some(second) = p.w.batch_entity(paper, 1) else { assert false; return }
+        assert p.w.shown(first) && p.w.pos(first) == beside && !p.w.shown(second)
+        p.g.menu.open(mut p.w, .None)
+        p.tick()
+        assert p.w.shown(second) && p.w.pos(second) == beside
+    }
+}
