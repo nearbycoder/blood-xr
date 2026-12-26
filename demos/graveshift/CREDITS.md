@@ -15,5 +15,5 @@ games in this collection. All three cues use existing performances.
 | First time down to one candle | Last life. | Dry Fire, the marshal's full `call-life.ogg` |
 | Dawn | Still breathing? Good. | Red Line, the conductor's arrival in `still-breathing.mp3`, 1.245–3.150 seconds |
 
-The two warnings are unchanged. The dawn edit keeps the last two sentences and
+The two warnings load directly from Dry Fire. The dawn edit, `sounds/dawn-keeper.mp3`, keeps the last two sentences and
 their pause, with short fades in the silence on either side.

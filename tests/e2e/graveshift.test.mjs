@@ -3,6 +3,8 @@
 // instances the page hands to the GPU.
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { collectFiles } from '../../host/pwa/build.mjs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { wait } from './browser.mjs';
@@ -142,7 +144,7 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
   // Left alone, the candles go out one by one.
   await until(page, 'The night is over', 60_000);
   assert.equal(await page.evaluate(() => window.effects.filter((id) => id === 'wick.mp3').length), 5);
-  assert.deepEqual(await page.evaluate(() => window.effects.filter((id) => id.startsWith('call-') || id === 'still-breathing.mp3')), ['call-life.ogg']);
+  assert.deepEqual(await page.evaluate(() => window.effects.filter((id) => id.startsWith('call-') || id === 'dawn-keeper.mp3')), ['call-life.ogg']);
   await page.waitForTimeout(900);
   await shot(page, 'result');
   assert.ok(Number(await page.evaluate(() => window.saved('night'))) > 400, 'the best score is kept');
@@ -325,7 +327,7 @@ async function listen(page) {
     audio.play = (id, ...args) => {
       const played = play(id, ...args);
       const url = x.loads.get(`${abi.LOAD_SOUND} ${id}`);
-      if (played && url?.startsWith('sounds/')) window.effects.push(url.slice(7));
+      if (played && url?.includes('sounds/')) window.effects.push(url.split('/').at(-1));
       return played;
     };
     window.beat = () => x.input[abi.IN_BEAT];
@@ -421,15 +423,18 @@ async function emptyBoth(page) {
 
 test('the keeper switch survives a visit and leaves the captions, effects and score independent', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { saves: { 'load alone': '0' } });
-  const lengths = await page.evaluate(async () => {
+  const cues = ['../dry-fire/sounds/call-reload.ogg', '../dry-fire/sounds/call-life.ogg', 'sounds/dawn-keeper.mp3'];
+  const cached = collectFiles(resolve('demos/graveshift'), resolve('.'));
+  for (const cue of cues) assert.ok(cached.includes(resolve('demos/graveshift', cue)), cue);
+  const lengths = await page.evaluate(async (files) => {
     const context = new OfflineAudioContext(1, 1, 48000);
     const seconds = [];
-    for (const file of ['call-reload.ogg', 'call-life.ogg', 'still-breathing.mp3']) {
-      const buffer = await context.decodeAudioData(await (await fetch('sounds/' + file)).arrayBuffer());
+    for (const file of files) {
+      const buffer = await context.decodeAudioData(await (await fetch(file)).arrayBuffer());
       seconds.push(Math.round(buffer.duration * 10));
     }
     return seconds;
-  });
+  }, cues);
   assert.deepEqual(lengths, [11, 10, 19]);
   await press(page, { x: 640, y: 507 });
   await page.waitForTimeout(wait(450));
@@ -465,7 +470,7 @@ test('a reload warning already in the speakers fades on pause, restart, mute and
     const calls = window.calls = [];
     let warning = false;
     audio.play = (id, ...args) => {
-      warning = x.loads.get(sound + ' ' + id) === 'sounds/call-reload.ogg';
+      warning = x.loads.get(sound + ' ' + id) === '../dry-fire/sounds/call-reload.ogg';
       try { return play(id, ...args); } finally { warning = false; }
     };
     AudioBufferSourceNode.prototype.start = function (...args) {
@@ -519,7 +524,7 @@ test('a missing voice still leaves the instruction, the silver reload and a runn
   await page.waitForFunction((then) => window.beat() > then + 2 && window.effects.includes('latch.mp3'), beat);
   assert.equal(await page.evaluate(() => window.effects.includes('call-reload.ogg')), false);
   assert.deepEqual(await page.evaluate(() => window.watch), [0]);
-  assert.deepEqual(failures, [['/demos/graveshift/sounds/call-reload.ogg', 404]]);
+  assert.deepEqual(failures, [['/demos/dry-fire/sounds/call-reload.ogg', 404]]);
   assert.equal(errors.filter((e) => /call-reload\.ogg.*404/.test(e)).length, 1);
   assert.deepEqual(errors.filter((e) => !/call-reload\.ogg.*404|^Failed to load resource: .*404/.test(e)), []);
 });

@@ -12,7 +12,7 @@ mkdirSync('dist/shots', { recursive: true });
 
 const songs = JSON.parse(readFileSync('demos/slicer/songs/charts.json', 'utf8'));
 // The results instrumental uses the song player, not one of the short cues.
-const clips = ['red', 'gold', 'seam', 'miss', 'seam-guide', 'hands-guide', 'first-cut', 'eight', 'complete', 'best', 'full', 'out'];
+const clips = ['red', 'gold-blade', 'seam', 'miss', 'seam-guide', 'hands-guide', 'first-cut-call', 'eight', 'complete', 'best', 'full', 'out'];
 const PLANE = 1.6; // metres ahead that shapes are on their beat, on a page
 const SPEED = 6;
 const WIDTH = 1280;
@@ -295,10 +295,10 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   const best = Number(await page.evaluate((key) => window.saved(key), `best ${song.file} 1`));
   const events = await page.evaluate(() => window.played);
   const lines = events.filter((s) => s.near).map((s) => s.name);
-  assert.deepEqual(lines.slice(0, 3), ['seam-guide', 'first-cut', 'eight']);
+  assert.deepEqual(lines.slice(0, 3), ['seam-guide', 'first-cut-call', 'eight']);
   assert.equal(lines.length, 4);
   assert.ok(['complete', 'full'].includes(lines[3]));
-  assert.equal(events.filter((s) => s.name === 'gold').length, heard[abi.SND_SLICE]);
+  assert.equal(events.filter((s) => s.name === 'gold-blade').length, heard[abi.SND_SLICE]);
   assert.ok(events.some((s) => s.name === 'seam' && !s.near));
   await page.waitForTimeout(1600);
   await page.waitForFunction(() => musicStarts.some((s) => s.duration === 12) && window.peak() > 0.01);
@@ -579,7 +579,7 @@ test('a late blade sample and guide do not replay after a missed download window
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
   const { page, errors } = await visit(t, {
-    before: (page) => page.route(/\/sounds\/(gold|first-cut)\.ogg$/, async (r) => { await gate.promise; await r.continue(); }),
+    before: (page) => page.route(/\/sounds\/(gold-blade|first-cut-call)\.ogg$/, async (r) => { await gate.promise; await r.continue(); }),
   });
   await click(page, 0.5, 0.5);
   await press(page, 'songs');
@@ -589,15 +589,15 @@ test('a late blade sample and guide do not replay after a missed download window
     const shape = await page.waitForFunction(() => window.look().seen.find((s) => s.depth > 2.1 && s.depth < 2.6));
     await swingAt(page, await shape.jsonValue());
   };
-  for (let i = 0; i < 4 && !(await page.evaluate(() => heard[Object.keys(sounds).find((id) => sounds[id] === 'first-cut')])); i++) await strike();
+  for (let i = 0; i < 4 && !(await page.evaluate(() => heard[Object.keys(sounds).find((id) => sounds[id] === 'first-cut-call')])); i++) await strike();
   assert.match(await score(page), /cut [1-9]/);
-  assert.ok(await page.evaluate((id) => heard[id] > 0 && !times('gold') && !times('first-cut'), abi.SND_SLICE));
+  assert.ok(await page.evaluate((id) => heard[id] > 0 && !times('gold-blade') && !times('first-cut-call'), abi.SND_SLICE));
   gate.resolve();
-  await page.waitForFunction(() => performance.getEntriesByType('resource').some((r) => r.name.endsWith('/first-cut.ogg')));
+  await page.waitForFunction(() => performance.getEntriesByType('resource').some((r) => r.name.endsWith('/first-cut-call.ogg')));
   await page.waitForTimeout(wait(700));
-  assert.equal(await page.evaluate(() => times('gold') + times('first-cut')), 0);
-  for (let i = 0; i < 4 && !await page.evaluate(() => times('gold')); i++) await strike();
-  assert.ok(await page.evaluate(() => times('gold') > 0 && !times('first-cut')));
+  assert.equal(await page.evaluate(() => times('gold-blade') + times('first-cut-call')), 0);
+  for (let i = 0; i < 4 && !await page.evaluate(() => times('gold-blade')); i++) await strike();
+  assert.ok(await page.evaluate(() => times('gold-blade') > 0 && !times('first-cut-call')));
   assert.deepEqual(errors, []);
 });
 
@@ -631,7 +631,7 @@ test('a finger cuts in portrait and a swipe back through pause is not a tap', { 
     if (await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE)) break;
   }
   assert.ok(await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE));
-  assert.ok(await page.evaluate(() => times('gold') > 0 && times('first-cut') === 1 && times('seam-guide') === 1));
+  assert.ok(await page.evaluate(() => times('gold-blade') > 0 && times('first-cut-call') === 1 && times('seam-guide') === 1));
   const pause = at(await find(page, 'pause'));
   await touch('touchStart', [pause]);
   await frames(page, 6);
@@ -662,7 +662,7 @@ test('in a headset both controllers point in the menus and have a blade in a son
   await arrives(page, 'playing');
   await wave(page, 'controllers', 0.02);
   await page.waitForFunction((slice) => window.heard[slice] >= 4, abi.SND_SLICE, { timeout: 60_000 });
-  await page.waitForFunction(() => times('red') && times('gold'));
+  await page.waitForFunction(() => times('red') && times('gold-blade'));
   assert.ok(await page.evaluate(() => times('hands-guide') === 1 && times('seam-guide') === 0));
   await shot(page, 'xr');
   // B stops it, in the middle of a swing.

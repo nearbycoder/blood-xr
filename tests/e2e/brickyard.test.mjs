@@ -437,7 +437,7 @@ test('in VR: a brick out of the trays, a finger on the red button, a cannon in e
   await page.screenshot({ path: 'dist/shots/brickyard-vr-down.png' });
   const { cues, songs } = await page.evaluate(() => heard);
   assert.equal(songs.length, 1);
-  for (const cue of ['lift', 'snap', 'recoil', 'tumble']) assert.ok(cues.includes(`sounds/${cue}.ogg`), cue);
+  for (const cue of ['lift', 'brick-snap', 'recoil', 'tumble']) assert.ok(cues.includes(`sounds/${cue}.ogg`), cue);
   await page.evaluate(() => app.session.end());
   await page.waitForFunction(() => !app.session);
   await frames(page, 10);
@@ -498,7 +498,7 @@ test('on a phone everything is in view, and a finger picks up bricks', async (t)
   await touch('touchEnd');
   await until(page, 'build', PUT);
   await page.waitForFunction((i) => app.x.input[i] > 0, abi.IN_BEAT);
-  assert.ok(await page.evaluate(() => heard.cues.includes('sounds/snap.ogg')));
+  assert.ok(await page.evaluate(() => heard.cues.includes('sounds/brick-snap.ogg')));
   for (const [x, mask] of [[275, 3], [205, 1], [135, 0]]) {
     await touch('touchStart', [{ x, y: 217 }]);
     await frames(page, 4);

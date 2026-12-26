@@ -19,6 +19,10 @@ export function references(text, type) {
   const collect = (pattern) => { for (const match of text.matchAll(pattern)) found.push(match[1]); };
   if (type === '.html') {
     collect(/\s(?:src|href|poster)\s*=\s*["']([^"'#]+)["']/g);
+    // Some clips are shared by worlds and named only inside their WebAssembly.
+    for (const [, list] of text.matchAll(/\sdata-offline-files\s*=\s*["']([^"']+)["']/g)) {
+      found.push(...list.trim().split(/\s+/).filter(Boolean));
+    }
   }
   if (type !== '.css') {
     collect(/\b(?:import|export)\s[^'"`;]*?from\s*['"](\.[^'"]+)['"]/g);

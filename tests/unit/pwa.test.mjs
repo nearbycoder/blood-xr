@@ -25,6 +25,8 @@ test('references finds what a module, a page and a stylesheet name', () => {
   const html = `<link rel="icon" href="icon.svg"><a href="#top"></a><a href="https://example.com/x.js"></a>
     <blood-xr src='game.wasm' poster="shot.png"></blood-xr><style>p { background: url(paper.webp) }</style>
     <script type="module">import { run } from '../../host/run.js';</script>`;
+  assert.deepEqual(references('<blood-xr data-offline-files="../other/one.ogg  ../other/two.ogg">', '.html'),
+    ['../other/one.ogg', '../other/two.ogg']);
   assert.deepEqual(references(html, '.html').sort(), ['../../host/run.js', 'game.wasm', 'icon.svg', 'paper.webp', 'shot.png']);
 });
 
