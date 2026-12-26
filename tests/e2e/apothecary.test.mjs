@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, onPage, until as wait, visit } from './play-kit.mjs';
+import { ask, frames, onPage, saved, until as wait, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -133,9 +133,11 @@ test('on a phone the whole bench is in view, and a finger tosses things in', { t
     await touch('touchStart', await onPage(page, MOSS));
     await page.waitForTimeout(90);
     await touch('touchEnd');
-    await page.waitForTimeout(2400);
+    // Tap the dish a second time before the first tuft lands.
+    await frames(page, 4);
   }
   await until(page, async () => await found(page) >= 1, 'the moss does something');
+  assert.equal(await saved(page, 'apothecary.found'), String(2 ** 6));
   assert.deepEqual(errors, []);
 });
 
@@ -262,10 +264,10 @@ test('with bare hands: the hourglass turned over, what is ordered made, and a wa
   assert.deepEqual(errors, []);
 });
 
-/** Moves the right controller so that its fingers go to `to`, in `ms`, squeezing or not. */
-async function reach(page, to, grip, ms = 350) {
-  await page.evaluate(async ([to, grip, ms]) => {
-    const c = window.headset.controllers.right;
+/** Moves a controller so that its fingers go to `to`, in `ms`, squeezing or not. */
+async function reach(page, to, grip, ms = 350, side = 'right') {
+  await page.evaluate(async ([to, grip, ms, side]) => {
+    const c = window.headset.controllers[side];
     c.quaternion.set(0, 0, 0, 1);
     c.updateButtonValue('squeeze', grip ? 1 : 0);
     const from = [c.position.x, c.position.y, c.position.z];
@@ -275,7 +277,7 @@ async function reach(page, to, grip, ms = 350) {
       k = Math.min((performance.now() - start) / ms, 1);
       c.position.set(...from.map((v, i) => v + (to[i] - v) * k));
     }
-  }, [to, grip, ms]);
+  }, [to, grip, ms, side]);
 }
 
 /** Where the emulated controller must be for its fingers to be at a point of the bench. */
@@ -289,17 +291,32 @@ async function handAt(page, at) {
   }, [at, abi.IN_HEAD]);
 }
 
-async function toss(page, from) {
-  const up = (p, y) => [p[0], y, p[2]];
-  const near = await handAt(page, [from[0], from[1], from[2] + 0.12]);
-  await reach(page, near, false, 400);
-  await reach(page, await handAt(page, from), false, 500);
-  await reach(page, await handAt(page, from), true, 200);
-  await reach(page, await handAt(page, up(from, 1.36)), true, 400);
-  await reach(page, await handAt(page, OVER_POT), true, 500);
-  await reach(page, await handAt(page, OVER_POT), true, 350);
-  await reach(page, await handAt(page, OVER_POT), false, 300);
+async function toss(page, from, side = 'right', over = OVER_POT) {
+  const go = async (at, grip, ms) => reach(page, await handAt(page, at), grip, ms, side);
+  await go([from[0], from[1], from[2] + 0.12], false, 400);
+  await go(from, false, 500);
+  await go(from, true, 200);
+  await go([from[0], Math.max(from[1], 1.36), Math.max(from[2], -0.72)], true, 400);
+  await go(over, true, 500);
+  await go(over, true, 350);
+  await go(over, false, 300);
 }
+
+test('both controllers drop moss and a coin into the same brew', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary', { headset: true });
+  t.after(close);
+  await page.evaluate(() => window.headset.quaternion.set(-0.2, 0, 0, 0.98));
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
+  await frames(page, 12);
+  await Promise.all([
+    toss(page, MOSS, 'left', [-0.052, 1.36, -0.62]),
+    toss(page, COIN, 'right', [0.052, 1.36, -0.62]),
+  ]);
+  await until(page, async () => await saved(page, 'apothecary.found') === String(2 ** 27), 'the money shrub');
+  light(await small(page));
+  assert.deepEqual(errors, []);
+});
 
 test('in VR a controller drops two frogs in, and a bottle that is thrown breaks', { timeout: 110_000 }, async (t) => {
   const { page, errors, close } = await visit('apothecary', { headset: true });

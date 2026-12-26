@@ -19,10 +19,10 @@ pub struct Mouse {
     over: f32 = 0.0
     into: u64 = 99
     side: f32 = 1.0
-    /// Doses asked for on top of the first.
-    more: f32 = 0.0
-    /// Sent off again as soon as it is home.
-    again: u64 = 9999
+    /// A second tap on the spot just vacated asks for another from the same dish.
+    sent: u64 = 9999
+    next: u64 = 9999
+    wait: f32 = 0.0
     pub hover: u64 = 9999
     was: math.Vec3 = math.Vec3.ZERO
     looked: math.Vec3 = math.Vec3.ZERO
@@ -81,11 +81,16 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
 
     if a.grab.down && !busy && g.mouse.thing == NOBODY {
         g.calm = 0.0
+        let sent = g.mouse.sent
+        g.mouse.sent = NOBODY
         if g.book.lifted {
             if g.book.hit(from, dir) is .None { g.book.lifted = false; w.sound(g.snd.page, BOOK, 0.5, 1.1) } else { click_on(mut g, mut w, from, dir, hit) }
             return
         }
         if g.wonders.prick(from, dir) { return }
+        if over == NOBODY && sent != NOBODY && near_ray(from, dir, g.things.all[sent].from.pos, 0.055) {
+            if another(mut g, mut w, sent) { return }
+        }
         if over != NOBODY && !flying {
             g.mouse.thing = over
             g.mouse.carrying = false
@@ -93,8 +98,7 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
             g.mouse.dir = dir
             if hit is .Some(h) { g.mouse.hit = h.point }
         } else if flying {
-            // Clicked again on its way: a second dose while it is there.
-            if g.things.all[over].what == .Glass { if g.things.all[over].fly < 5.0 { g.mouse.more += 1.0 } else { g.mouse.again = over }; w.sound(bxr.abi.SND_CLICK, from.add(dir), 0.3, 1.9) }
+            let _ = another(mut g, mut w, over)
         } else { click_on(mut g, mut w, from, dir, hit) }
     }
     let i = g.mouse.thing
@@ -107,7 +111,7 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
             // A flick throws. A still cursor just lets go.
             let v = if g.mouse.vel.length() > 0.9 { capped(g.mouse.vel.scale(1.25).add(v3(0.0, 0.3, 0.0)), 7.0) } else { math.Vec3.ZERO }
             if g.things.all[i].hand == 2 { let_go(mut g, i, v, if v == math.Vec3.ZERO { v } else { v3(3.0, 1.0, 2.0) }) }
-        } else { send(mut g, mut w, i) }
+        } else if !busy && a.active { send(mut g, mut w, i); g.mouse.sent = i }
         g.mouse.thing = NOBODY
         g.mouse.carrying = false
         return
@@ -265,10 +269,31 @@ priv fn click_on(mut g: Game, mut w: bxr.World, from: math.Vec3, dir: math.Vec3,
 
 priv fn near_ray(from: math.Vec3, dir: math.Vec3, p: math.Vec3, r: f32) -> bool {
     let q = p.sub(from)
-    q.sub(dir.scale(q.dot(dir))).length() < r
+    let t = q.dot(dir)
+    t > 0.0 && q.sub(dir.scale(t)).length() < r
 }
 
 // ── Flying by itself ───────────────────────────────────────────────────────────────────────────
+
+/// The replacement may still be growing. Never take an ingredient out of somebody's hand.
+priv fn another(mut g: Game, mut w: bxr.World, i: u64) -> bool {
+    let kind = g.things.all[i].index
+    if g.things.all[i].what == .Glass && g.things.all[i].fly >= 0.0 && g.things.vessels[kind].stock != NONE {
+        if g.things.all[i].fly < 5.0 { g.things.all[i].more += 1.0 } else { g.things.all[i].again = true }
+        g.mouse.sent = i
+    } else if g.things.all[i].what == .Solid && g.mouse.next == NOBODY {
+        for k in 0..g.things.all.len() {
+            if g.things.all[k].what == .Solid && g.things.all[k].index == kind && !g.things.all[k].here && g.things.all[k].wait > 0.0 {
+                g.mouse.next = k
+                g.mouse.wait = g.things.all[k].wait + 0.15
+                break
+            }
+        }
+        if g.mouse.next == NOBODY { return false }
+    } else { return false }
+    w.sound(bxr.abi.SND_CLICK, g.things.all[i].from.pos, 0.3, 1.9)
+    true
+}
 
 /// Sends a thing off to do what it is for.
 fn send(mut g: Game, mut w: bxr.World, i: u64) {
@@ -280,7 +305,11 @@ fn send(mut g: Game, mut w: bxr.World, i: u64) {
     g.things.all[i].from = g.things.all[i].pose
     g.things.all[i].hand = 2
     if what == .Solid && g.things.all[i].fresh { g.things.all[i].fresh = false; g.things.restock(g.things.all[i].index) }
-    if what == .Glass { g.things.all[i].mood = g.things.vessels[g.things.all[i].index].mix.volume }
+    if what == .Glass {
+        g.things.all[i].mood = g.things.vessels[g.things.all[i].index].mix.volume
+        g.things.all[i].more = 0.0
+        g.things.all[i].again = false
+    }
 }
 
 fn smooth_step(t: f32) -> f32 { std.f32.smoothstep(0.0, 1.0, std.f32.clamp(t, 0.0, 1.0)) }
@@ -288,6 +317,14 @@ fn smooth_step(t: f32) -> f32 { std.f32.smoothstep(0.0, 1.0, std.f32.clamp(t, 0.
 /// Moves everything that is flying by itself.
 fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.dt <= 0.0 { return }
+    let next = g.mouse.next
+    if next != NOBODY {
+        g.mouse.wait -= f.dt
+        if g.things.all[next].here || g.mouse.wait <= 0.0 {
+            g.mouse.next = NOBODY
+            if g.things.all[next].fresh && g.things.all[next].hand == 9 && g.mouse.thing != next { send(mut g, mut w, next) }
+        }
+    }
     for i in 0..g.things.all.len() {
         if g.things.all[i].fly < 0.0 || !g.things.all[i].here { continue }
         g.things.all[i].fly += f.dt
@@ -326,8 +363,8 @@ fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                 }
                 // Pours one dose of a bottle, or all of a glass.
                 let dose = if g.things.vessels[v].stock != NONE { form.litres * 0.74 / DOSES } else { 9.0 }
-                if t < 0.05 { g.mouse.more = 0.0 }
-                let done = g.things.all[i].mood - volume >= dose * (1.0 + g.mouse.more) || volume < 0.003 || t > 4.5 + g.mouse.more * 0.4
+                let more = g.things.all[i].more
+                let done = g.things.all[i].mood - volume >= dose * (1.0 + more) || volume < 0.003 || t > 4.5 + more * 0.4
                 if t >= 0.5 && !done { g.things.all[i].fly = std.f32.max(t, 0.5); g.things.all[i].lean = bxr.anim.damp(g.things.all[i].lean, pour_angle(g, v, side) + 0.05 + std.f32.max(t - 1.0, 0.0) * 0.12, 9.0, f.dt) }
                 if t < 0.5 { g.things.all[i].lean = 0.0 }
                 if done && g.things.all[i].fly < 5.0 { g.things.all[i].fly = 5.0 }
@@ -340,7 +377,7 @@ fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                     g.things.all[i].fly = -1.0
                     g.things.all[i].lean = 0.0
                     let_go(mut g, i, math.Vec3.ZERO, math.Vec3.ZERO)
-                    if g.mouse.again == i { g.mouse.again = NOBODY; send(mut g, mut w, i); g.things.all[i].from = from }
+                    if g.things.all[i].again { send(mut g, mut w, i); g.things.all[i].from = from }
                 }
             }
             .Rod => {

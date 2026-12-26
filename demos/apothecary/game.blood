@@ -79,8 +79,8 @@ pub struct Game {
     rig_was: bxr.input.Rig = bxr.input.Rig {}
     /// Seconds left of the day that the book was full.
     pub finale: f32 = 0.0
-    /// There is one thing in the pot, and it has been remarked on.
-    one_in: bool = false
+    /// How many doses the slate has acknowledged on the first brew.
+    first_doses: u64 = 0
 
     pub mode: u32 = 99
     since: u32 = 0
@@ -176,6 +176,7 @@ pub fn setup(mut w: bxr.World) -> Game {
 priv fn remember(mut g: Game, w: bxr.World) {
     g.remembered = true
     if w.saved(MEMORY) is .Some(s) { g.found = found_from(s) }
+    if g.found.bits != 0 { g.first_done = true }
     if w.saved(WISHED) is .Some(s) {
         let b: [u8] = s
         if b.len() == 3 { g.wishes = Wishes { sizes: b[0] == 49, flashes: b[1] == 49, naughty: b[2] == 49 } }
@@ -444,7 +445,13 @@ priv fn pull_and_shove(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands:
         let a = hands[i]
         // Only a swipe, or it would knock over the very thing it reaches for.
         if g.shoving[i] > 0.0 { g.shoving[i] -= f.dt }
-        if a.linear_vel.length() > 0.85 { g.shoving[i] = 0.12 }
+        let speed = a.linear_vel.length()
+        if speed > 0.85 {
+            // On a straight reach the fingertip arrives before the gripping fingers. Keep
+            // lateral swipes and deliberate jabs, without batting the ingredient off its dish.
+            let reaching = speed < 1.9 && a.aim.forward().dot(a.linear_vel) > speed * 0.8
+            g.shoving[i] = if reaching { 0.0 } else { 0.12 }
+        }
         let shoves = g.shoving[i] > 0.0 && a.active && f.mode != bxr.abi.MODE_FLAT && g.held[i] == NOBODY && std.f32.max(a.grab.value, a.select.value) < 0.35 && w.rig.size > 0.5 && g.grabber.hovered(i.to_u32()) is .None
         for k in 0..2u64 {
             let id = g.push[i * 2 + k]
@@ -524,11 +531,18 @@ priv fn brew(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     let near = if g.pot.mix.spent || g.pot.mix.strength() < 0.5 { 0.0 } else { match g.pot.mix.does() { .Wonder { .. } => g.pot.mix.ready, .Bits { .. } => g.pot.mix.ready * 0.35, .Nothing => 0.0 } }
     g.pot.eager = bxr.anim.damp(g.pot.eager, near, if near > g.pot.eager { 14.0 } else { 6.0 }, dt)
-    // Whoever hasn't found anything yet is told that there is more to it.
-    let one = !g.pot.mix.spent && g.pot.mix.strength() > 0.8 && g.pot.mix.strength() < 1.5
-    if one != g.one_in {
-        g.one_in = one
-        if one && g.found.bits == 0 && !g.rush.on { g.slate.say(mut w, "That is one", "Now another, the same or not.", 7.0) }
+    if g.found.bits == 0 && !g.rush.on {
+        let strength = if g.pot.mix.spent { 0.0f32 } else { g.pot.mix.strength() }
+        let doses = if strength >= 1.5 { 2u64 } else if strength > 0.8 { 1 } else { 0 }
+        if doses != g.first_doses {
+            g.first_doses = doses
+            if doses == 1 && g.pot.mix.strongest() is .Some(q) {
+                let kind = bearer(q)
+                g.slate.say(mut w, STUFFS[kind].name, "One in the pot. Add more ${SHORT_NAMES[kind]} or something new.", 7.0)
+            } else if doses == 2 {
+                g.slate.say(mut w, "The pot is thinking", "Let it bubble, or give it a stir.", 7.0)
+            }
+        }
     }
     if g.pot.mix.brew(g.pot.heat, std.f32.min(g.pot.swirl.abs() * 0.7, 1.2), slow) {
         let d = g.pot.mix.does()
@@ -1006,7 +1020,7 @@ priv fn read(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
     let n = g.found.count()
     if n != g.counted && !g.rush.on { g.counted = n; g.slate.tally(mut w, g.found, g.rush.best) }
     if g.slate.fresh <= -24.0 { g.seed += 7 }
-    g.slate.step(mut w, g.found, on_sale(g.found) >= ENOUGH, g.seed, dt)
+    g.slate.step(mut w, g.found, on_sale(g.found) >= ENOUGH, g.seed, f)
     g.slate.bump = std.f32.max(g.slate.bump - dt * 0.8, 0.0)
     let sway = math.Quat.from_rotation_x(std.f32.sin(f.time * 11.0) * 0.07 * g.slate.bump * g.slate.bump)
     let hung = slate_home()

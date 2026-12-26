@@ -17,7 +17,7 @@ fn capped(v: math.Vec3, most: f32) -> math.Vec3 {
 priv fn able(a: bxr.interact.Actor) -> bxr.interact.Actor {
     if a.kind != bxr.abi.HAND_CONTROLLER { return a }
     let b = a
-    if !(a.grab.held || a.grab.up) { b.grab = a.select }
+    if !a.grab.held && (a.select.held || !a.grab.up) { b.grab = a.select }
     b.grab.value = std.f32.max(a.grab.value, a.select.value)
     let palm = palm_of(a)
     b.pinch = palm.point(v3(0.0, -0.034, -0.052))
@@ -72,9 +72,12 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
     // From the middle of the room, and for what has rolled away, things come along the ray.
     g.grabber.far = if near { 0.0 } else { 4.5 }
     let what = g.grabber.update(mut w, hands, f.head.pos, f.dt)
+    // Both hands can reach the same thing in one frame. Only its final owner takes it up,
+    // and a handoff mustn't release the body out from under that hand.
+    for i in 0..2u64 { g.held[i] = held_as(g, g.grabber.held(i.to_u32())) }
     for i in 0..2u64 {
-        if what.grabbed[i] is .Some(e) {
-            let k = held_as(g, .Some(e))
+        if what.grabbed[i] is .Some(_) && g.held[i] != NOBODY {
+            let k = g.held[i]
             w.haptic(i.to_u32(), 0.45, 18.0)
             g.calm = 0.0
             taken_up(mut g, mut w, k, hands[i].pinch)
@@ -86,7 +89,7 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
         }
         if what.released[i] is .Some(t) {
             let k = held_as(g, .Some(t.entity))
-            if k >= NOBODY { continue }
+            if k >= NOBODY || g.held[1 - i] == k { continue }
             let go = t.linear_vel
             let spin = t.angular_vel
             // Hands tremble. Something set down gently is set down, not thrown.
@@ -98,8 +101,7 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
         }
     }
     for i in 0..2u64 {
-        let k = held_as(g, g.grabber.held(i.to_u32()))
-        g.held[i] = k
+        let k = g.held[i]
         if k == NOBODY { continue }
         g.calm = 0.0
         if k == HOLD_BELLOWS { g.tools.pull_to(hands[i].pinch); continue }
@@ -192,7 +194,13 @@ fn hold_thing(mut g: Game, k: u64, pose: bxr.input.Pose) {
 fn let_go(mut g: Game, k: u64, vel: math.Vec3, spin: math.Vec3) {
     g.things.all[k].hand = 9
     g.things.all[k].thrown = 0.0
-    g.p.release(g.things.all[k].body, vel, spin)
+    let go = vel
+    // The feather falls up. Only the cauldron can draw it down on a gentle release.
+    if g.things.all[k].what == .Solid && g.things.all[k].index == FEATHER && vel.length() < 0.25 {
+        let q = g.things.all[k].pose.pos
+        if over_pot(q) && q.y > POT.y && q.y < POT.y + POT_RIM + 0.40 { go = v3(0.0, -1.6, 0.0) }
+    }
+    g.p.release(g.things.all[k].body, go, spin)
 }
 
 // ── The bell ───────────────────────────────────────────────────────────────────────────────────
@@ -207,6 +215,8 @@ fn ring(mut g: Game, mut w: bxr.World, hard: f32) {
 
 /// Everything goes home, clean, and whatever was going on is over.
 fn tidy(mut g: Game, mut w: bxr.World) {
+    g.mouse.sent = NOBODY
+    g.mouse.next = NOBODY
     g.wonders.stop()
     g.puddles.clear()
     g.pot.mix = fresh_pot()
@@ -357,6 +367,7 @@ fn on_ground(p: math.Vec3) -> math.Vec3 { v3(p.x, ground_below(p.add(v3(0.0, 0.0
 
 fn add_to_pot(mut g: Game, mut w: bxr.World, part: Mix, at: math.Vec3) {
     g.pot.mix.join(part)
+    if !g.pot.mix.spent { g.first_done = true }
     if g.pot.mix.volume > POT_LITRES * 1.02 {
         let extra = g.pot.mix.take(1.0 - POT_LITRES * 1.02 / g.pot.mix.volume)
         g.puddles.spill(on_ground(v3(POT.x + 0.05, TOP + 0.05, POT.z + 0.24)), extra)
