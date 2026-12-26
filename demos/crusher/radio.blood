@@ -1,0 +1,244 @@
+/// The operator in the booth, the shift's music and what reaches the booth from the mill.
+namespace crusher
+
+/// File, caption and seconds to leave the channel clear, including the switch clicking off.
+const CALLS: [(str, str, f32); 8] = [
+    ("sounds/radio-door.ogg", "Breaker Nine, rip a door off.", 1.80f32)
+    ("sounds/radio-wheel.ogg", "Wheel to the rollers.", 1.45)
+    ("sounds/radio-gas.ogg", "Pull the gas off the roof.", 1.65)
+    ("sounds/radio-engine.ogg", "Pull that engine.", 1.15)
+    ("sounds/radio-jam.ogg", "Mill's jammed. Hit it!", 1.45)
+    ("sounds/radio-clean.ogg", "Clean crush.", 1.25)
+    ("sounds/radio-chain.ogg", "Chain times four!", 1.40)
+    ("sounds/radio-clear.ogg", "Nine wrecks. Line clear!", 1.90)
+]
+const JAM: u64 = 4
+const CLEAN: u64 = 5
+const FOUR: u64 = 6
+const CLEAR: u64 = 7
+const QUIET: u64 = 8
+
+struct Radio {
+    calls: [u32; 8]
+    latch: u32
+    ram: u32
+    fold: u32
+    pressure: u32
+    call: u64 = QUIET
+    busy: f32 = 0.0
+    praise: f32 = 0.0
+    combo: f32 = 0.0
+    four: bool = false
+    waiting_order: bool = false
+    spoiled: bool = false
+    heard: bool = false
+    level: f32 = 0.0
+    holding: [bool; 2] = [false; 2]
+    both: bool = false
+    low: f32 = 0.0
+    pump: f32 = 0.0
+    chewing: bool = false
+    gulp: f32 = 0.0
+    bite: f32 = 0.0
+    jam: u32 = 0
+    /// Each switch on the instruction plate is independent of the headset's master volume.
+    muted: u32 = 0
+    hover: u64 = 3
+    pressed: u64 = 2
+}
+
+fn Radio.load(mut w: bxr.World) -> Radio {
+    let calls = [0u32; 8]
+    for i in 0..CALLS.len() { calls[i] = w.load_sound(CALLS[i].0) }
+    Radio {
+        calls, latch: w.load_sound("sounds/latch.ogg"), ram: w.load_sound("sounds/ram.ogg")
+        fold: w.load_sound("sounds/fold.ogg"), pressure: w.load_sound("sounds/pressure.ogg")
+    }
+}
+
+/// The workshop plays the sounds that happen once at a known place. We group the rest
+/// below: one click of a mouse can close two claws, strike twice and break several panes.
+fn Radio.machine(r: Radio, s: Sounds, running: bool) -> bxr.workshop.Voices {
+    let v = bxr.workshop.Voices { blow: 0, rip: 0, glass: 0, grab: 0, bite: 0, jam: 0, drop: 0, land: 0, hiss: 0, boom: 0, fall: 0 }
+    if !r.on(EFFECTS) { return v }
+    v.jam = s.jam
+    v.land = s.land
+    v.hiss = s.hiss
+    v.fall = s.fall
+    if running {
+        v.groan = s.groan
+        v.drop = s.drop
+        if !r.speaking() { v.hum = s.hum; v.roll = s.roll }
+    }
+    v
+}
+
+fn Radio.speaking(r: Radio) -> bool { r.on(SPEECH) && r.busy > 0.0 }
+
+fn Radio.gain(r: Radio) -> f32 {
+    if !r.on(EFFECTS) { 0.0 } else if r.speaking() { 0.34 } else { 0.74 }
+}
+
+fn Radio.step(mut r: Radio, mut w: bxr.World, b: bxr.workshop.Game, snd: Sounds, old: Shift, s: Shift,
+    got: Earned, replace: bool, standing: bool, f: bxr.input.Frame) {
+    let arrived = !standing && b.standing()
+    r.praise -= f.dt
+    r.busy -= f.dt
+    r.combo -= f.dt
+    if r.busy <= 0.0 { r.call = QUIET }
+    if got.began || replace || arrived { r.spoiled = false }
+    if got.began { r.praise = 0.0; r.combo = 0.0 }
+    let jam = b.tally.jams > old.seen.jams
+    if jam || b.tally.blasts > old.seen.blasts { r.spoiled = true }
+    if replace || got.began {
+        r.holding = [false; 2]
+        r.both = false
+        r.chewing = false
+        r.pump = 0.0
+        r.bite = 0.0
+        r.jam = 0
+    }
+
+    // The four on the board can arrive with an order and the car on the same frame.
+    // Announce it once, in place of praise for the car. Never queue a stale order.
+    if s.chain != 4 || got.ended || replace { r.four = false }
+    else if old.chain < 4 && r.combo <= 0.0 && r.busy < 0.65 { r.four = true }
+    // A quick hoist can beat the end of the last call by a fraction of a second.
+    // Only the current order can wait, and only while the car is still on its way down.
+    let brief = got.began || arrived || (r.waiting_order && b.falling && !replace)
+    r.waiting_order = false
+    let call = QUIET
+    if got.ended {
+        if s.cleared { call = CLEAR }
+        w.stop_music()
+        r.heard = false
+    } else if s.stage == .On {
+        if jam { call = JAM }
+        else if r.four { call = FOUR }
+        else if got.car && (old.state == .Done || got.order) && !r.spoiled && r.praise <= 0.0 { call = CLEAN }
+        else if brief && b.standing() && s.state == .Open {
+            call = match s.job.order {
+                .Door => 0, .Wheel => 1, .Gas => if b.has(bxr.workshop.GAS) { 2 } else { QUIET }
+                .Engine => 3, _ => QUIET
+            }
+            r.waiting_order = call != QUIET && r.busy > 0.0 && r.busy < 0.4
+        }
+    }
+    if call != QUIET && r.busy <= 0.0 {
+        r.call = call
+        r.busy = CALLS[call].2
+        r.praise = if call == CLEAN { 27.0 } else { std.f32.max(r.praise, r.busy + 1.05) }
+        if call == FOUR { r.combo = 9.0; r.four = false }
+        if r.on(SPEECH) { w.sound_near(r.calls[call], 1.0, 1.0) }
+    }
+
+    if s.stage != .On { return }
+    if r.on(MUSIC) {
+        // A complete phrase, then a breath until the next wreck. NO_BEAT also means
+        // loading or unavailable, so never retry a song we haven't actually heard.
+        // For the site's automatic picture the car was already in the mill before input.
+        let volume: f32 = if r.speaking() { 0.18 } else { 0.43 }
+        if (got.began && standing) || (arrived && r.heard && f.beat == bxr.abi.NO_BEAT) {
+            w.song("sounds/steel-toe.ogg", 100.0, 0.0, volume)
+            r.heard = false
+            r.level = volume
+        } else if f.beat != bxr.abi.NO_BEAT {
+            r.heard = true
+            if r.level != volume { w.music_volume(volume); r.level = volume }
+        }
+    }
+    if r.on(EFFECTS) { r.yard(mut w, b, snd, old.seen, f.dt) }
+}
+
+priv fn Radio.yard(mut r: Radio, mut w: bxr.World, b: bxr.workshop.Game, s: Sounds, before: bxr.workshop.Tally, dt: f32) {
+    let now = b.tally
+    let gain = r.gain()
+    let lock: u64 = 2
+    for i in 0..2u64 {
+        let shut = b.arms[i].grip != .Nothing
+        if shut && !r.holding[i] { lock = i }
+        r.holding[i] = shut
+    }
+    r.pump -= dt
+    let both = b.arms[0].on_car() && b.arms[1].on_car()
+    if both {
+        let y = b.car_at().y
+        if !r.both { r.low = y }
+        if y > r.low + 0.07 {
+            let side: u64 = if b.effort(0) > b.effort(1) { 0 } else { 1 }
+            if r.pump <= 0.0 { w.sound(r.ram, b.arms[side].machine.base, gain, 1.0, 2.5); r.pump = 1.37 }
+            r.low = 99.0
+        }
+    }
+    r.both = both
+    if now.blasts > before.blasts {
+        // Inside the mill the tank goes off behind the teeth, with a much longer rumble.
+        let inside = now.mishaps > before.mishaps
+        w.sound(r.pressure, b.boom, gain, if inside { 0.87 } else { 1.0 }, 5.0)
+        if inside { w.sound(s.boom, b.boom, gain * 0.24, 0.90, 4.0) }
+    } else if now.torn > before.torn {
+        let k = bxr.workshop.ENGINE
+        w.sound(s.rip, now.at, gain, if now.torn_of[k] > before.torn_of[k] { 0.73 } else { 1.0 }, 3.6)
+    } else if lock < 2 {
+        w.sound(if both { r.latch } else { s.grab }, b.claw(lock), gain, 0.96, 3.5)
+    } else if now.blows > before.blows {
+        w.sound(s.blow, now.at, gain, 1.18 - now.force * 0.9, 3.0)
+    } else if b.jammed() < r.jam && (b.jammed() > 0 || now.freed > before.freed) {
+        w.sound(s.blow, now.at, gain, 0.95, 4.0)
+    }
+    r.jam = b.jammed()
+    if now.panes > before.panes { w.sound(s.glass, now.at, 0.58 * gain, 1.07, 3.0) }
+
+    r.bite -= dt
+    if b.milling() && !r.chewing {
+        let mouth = math.Vec3.new(b.mill.from.x, bxr.workshop.NIP, bxr.workshop.ROLL + 1.0)
+        w.sound(r.fold, mouth, gain, 0.96, 5.8)
+        r.bite = 0.72
+    } else if r.bite <= 0.0 && (b.mill.gulp > r.gulp || now.fed > before.fed || now.swept > before.swept) {
+        let point = math.Vec3.new(w.env.lamp.pos.x, bxr.workshop.NIP, bxr.workshop.ROLL + 0.65)
+        w.sound(s.bite, point, gain * 0.80, 0.88 + 0.26 * std.f32.fract(b.phase * 3.7), 4.2)
+        r.bite = 0.20
+    }
+    r.chewing = b.milling()
+    r.gulp = b.mill.gulp
+}
+
+const MUSIC: u64 = 0
+const SPEECH: u64 = 1
+const EFFECTS: u64 = 2
+const SWITCHES: [(str, str); 3] = [("Music on", "Music off"), ("Radio on", "Radio off"), ("FX on", "FX off")]
+const BITS: [u32; 3] = [1u32, 2, 4]
+const SPACE: f32 = 0.435
+
+fn Radio.on(r: Radio, i: u64) -> bool { (r.muted & BITS[i]) == 0 }
+
+/// In a headset the row sits above the briefing, away from hands reaching for the car.
+fn row(high: f32, f: bxr.input.Frame) -> f32 { high + (if f.mode == bxr.abi.MODE_FLAT { -0.425 } else { 0.37 }) }
+
+/// Keep a press on a switch until it comes up, even if it slides onto the car.
+fn Radio.adjust(mut r: Radio, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame, high: f32) -> bool {
+    if r.pressed < 2 && t.hands[r.pressed].select.held { return true }
+    r.pressed = 2
+    r.hover = 3
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    for i in (if flat { 1u64 } else { 0u64 })..2u64 {
+        let h = t.hands[i]
+        if !h.tracked { continue }
+        let from = if flat { f.head.pos } else { h.aim.pos }
+        let way = if flat { cursor_way(f) } else { h.aim.forward() }
+        if way.z > -0.05 { continue }
+        let far = (PLATE - from.z) / way.z
+        let p = from.add(way.scale(far))
+        if far <= 0.0 || (p.y - row(high, f)).abs() > 0.075 || p.x.abs() >= SPACE * 1.5 { continue }
+        let k: u64 = if p.x < -0.5 * SPACE { 0 } else if p.x > 0.5 * SPACE { 2 } else { 1 }
+        w.offer(i, far)
+        r.hover = k
+        if h.select.down && f.dt > 0.0 {
+            r.pressed = i
+            r.muted = r.muted ^ BITS[k]
+            save_number(mut w, "mix", r.muted)
+            return true
+        }
+    }
+    false
+}

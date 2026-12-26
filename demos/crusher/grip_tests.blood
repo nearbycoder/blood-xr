@@ -1,0 +1,183 @@
+namespace crusher
+
+fn driver(mode: u32 = bxr.abi.MODE_VR) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Player { w, g, f: bxr.stage.person(mode, 1.6, 90.0), s: bxr.stage.Stage.new() }
+}
+
+fn Player.run(mut p: Player, frames: u64) {
+    for _ in 0..frames {
+        let f = p.s.begin(mut p.w, mut p.f)
+        update(mut p.g, mut p.w, f)
+        p.s.finish(mut p.w, f)
+    }
+}
+
+// Invert the arm's reach with the controller level, so we can stop just short of the metal.
+fn Player.reach(mut p: Player, i: u64, to: math.Vec3, shut: bool) {
+    let wrist = to.sub(at(if i == 0 { 0.32 } else { -0.32 }, 0.0, -0.68).scale(0.76))
+    let far = -wrist.z
+    let ahead = if far > 0.36 * 13.2 { (far + 0.36 * 7.0) / 20.2 } else { far / 13.2 }
+    let hand = at(wrist.x / 6.7, (wrist.y - 1.9) / 4.6, -ahead)
+    bxr.stage.hold(mut p.f, i, bxr.input.Pose { pos: p.f.head.pos.add(hand), rot: math.Quat.IDENTITY })
+    bxr.stage.trigger(mut p.f, i, shut)
+}
+
+fn Player.point(mut p: Player, spot: math.Vec3, pressed: bool) {
+    bxr.stage.cursor(mut p.f, p.w.rig, spot)
+    bxr.stage.trigger(mut p.f, 1, pressed)
+}
+
+test "an early squeeze that stops beside a door can still close on it" {
+    let p = driver()
+    p.reach(0, REST[0], false)
+    p.reach(1, REST[1], false)
+    p.run(70)
+    let door = p.w.pos(p.g.bay.wreck[0].flaps[1].entity)
+    let out = math.Quat.from_rotation_y(-0.95).mul_vec3(math.Vec3.X)
+    p.reach(1, door.add(out.scale(1.55)), false)
+    p.run(45)
+    p.reach(1, door.add(out.scale(0.24)), true)
+    p.run(60)
+    assert p.g.bay.arms[1].grip == .Fixed(1) && !p.g.bay.carries()
+    p.reach(1, door.add(out.scale(1.2)), true)
+    p.run(60)
+    assert p.g.bay.carries() && p.g.shift.orders == 1
+}
+
+test "an interrupted pull can resume at the edge of the open door on a page" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.run(30)
+    let e = p.g.bay.wreck[0].flaps[1].entity
+    let door = p.w.pos(e)
+    p.point(door, true)
+    p.run(32)
+    assert p.g.bay.arms[1].grip == .Fixed(1)
+    assert p.w.shown(p.g.boards.pull.back) && !p.w.shown(p.g.boards.pull.bar)
+    p.point(door.add(at(0.45, 0.0, 0.0)), true)
+    p.run(23)
+    assert p.w.shown(p.g.boards.pull.bar) && p.g.boards.pull.share > 0.25
+    p.point(door, false)
+    p.run(50)
+    assert !p.w.shown(p.g.boards.pull.back) && !p.w.shown(p.g.boards.pull.bar)
+    let handle = p.w.pos(e).add(p.w.rot(e).mul_vec3(at(0.0, 0.0, -0.51)))
+    assert p.g.bay.wreck[0].pieces[1].angle > 0.5 && p.g.bay.tally.torn == 0
+    p.point(handle, true)
+    p.run(33)
+    assert p.g.bay.arms[1].grip == .Fixed(1)
+}
+
+test "a second press during a page punch grabs the new target" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.run(30)
+    let roof = p.g.bay.car_at().add(at(0.0, 0.6, 0.0))
+    p.point(roof, true)
+    p.run(5)
+    p.point(roof, false)
+    p.run(2)
+    p.point(p.w.pos(p.g.bay.wreck[0].flaps[1].entity), true)
+    p.run(32)
+    assert p.g.bay.arms[1].grip == .Fixed(1) && p.g.bay.tally.blows == 2
+}
+
+test "the roof beats a loose panel just beyond the closing claw" {
+    let p = driver()
+    p.reach(0, REST[0], false)
+    p.reach(1, REST[1], false)
+    p.run(60)
+    let (car, q) = p.g.bay.stand()
+    let roof = car.add(at(0.28, 0.84, 0.0))
+    p.reach(1, roof, false)
+    p.run(75)
+    // A corner of the other door sticks up beside the cab. The claw touches the roof.
+    p.g.bay.wreck[0].free(0, mut p.g.bay.phys, car, q, math.Vec3.ZERO, math.Vec3.ZERO)
+    let id = p.g.bay.wreck[0].pieces[0].body
+    p.g.bay.phys.teleport(id, roof.add(at(0.38, -0.18, 0.0)), math.Quat.IDENTITY)
+    p.g.bay.phys.lull(id)
+    p.run(2)
+    assert !p.g.bay.wreck[0].pieces[0].lit
+    p.reach(1, roof, true)
+    p.run(25)
+    assert p.g.bay.arms[1].grip == .Body && !p.g.bay.carries()
+}
+
+test "a punch stays a punch even when the fist rests against the car" {
+    let p = driver()
+    p.reach(0, REST[0], false)
+    p.reach(1, REST[1], false)
+    p.run(60)
+    let c = p.g.bay.car_at()
+    p.reach(1, c.add(at(0.0, 0.1, 2.5)), true)
+    p.run(35)
+    p.reach(1, c.add(at(0.0, 0.1, 0.7)), true)
+    p.run(55)
+    assert p.g.bay.tally.blows == 1 && p.g.bay.arms[1].grip == .Nothing
+}
+
+fn Player.take_door(mut p: Player) -> math.Vec3 {
+    p.reach(0, REST[0], false)
+    p.reach(1, REST[1], false)
+    p.run(60)
+    let door = p.w.pos(p.g.bay.wreck[0].flaps[1].entity)
+    let out = math.Quat.from_rotation_y(-0.95).mul_vec3(math.Vec3.X)
+    let near = door.add(out.scale(0.22))
+    p.reach(1, near, false)
+    p.run(60)
+    p.reach(1, near, true)
+    p.run(45)
+    assert p.g.bay.arms[1].grip == .Fixed(1)
+    let far = door.add(out.scale(1.15))
+    p.reach(1, far, true)
+    p.run(50)
+    assert p.g.bay.arms[1].grip == .Prize(1)
+    far
+}
+
+fn Player.lift(mut p: Player) -> [math.Vec3; 2] {
+    let car = p.g.bay.car_at()
+    let roof = [car.add(at(-0.39, 0.82, 0.26)), car.add(at(0.39, 0.82, -0.26))]
+    for i in 0..2u64 { p.reach(i, roof[i].add(math.Vec3.Y), false) }
+    p.run(60)
+    for i in 0..2u64 { p.reach(i, roof[i], false) }
+    p.run(60)
+    for i in 0..2u64 { p.reach(i, roof[i], true) }
+    p.run(35)
+    for i in 0..2u64 {
+        assert p.g.bay.arms[i].grip == .Body
+        p.reach(i, roof[i].add(at(0.0, 1.0, -4.15 - car.z)), true)
+    }
+    p.run(55)
+    // The rollers park the body high offstage, so height alone cannot prove a lift.
+    assert p.g.bay.standing() && p.g.bay.phys.held(p.g.bay.body) && p.g.bay.car_at().y > car.y + 0.7
+    assert p.g.bay.arms[0].grip == .Body && p.g.bay.arms[1].grip == .Body
+    roof
+}
+
+test "a torn door can change hands, drop, and leave both claws free to lift the wreck" {
+    let p = driver()
+    let _ = p.take_door()
+    p.reach(1, at(0.0, 1.45, -3.4), true)
+    p.run(75)
+    let id = p.g.bay.wreck[0].pieces[1].body
+    let (mid, q) = p.g.bay.phys.pose(id)
+    let edge = mid.add(q.mul_vec3(at(0.0, 0.0, -0.45)))
+    p.reach(0, edge, false)
+    p.run(55)
+    let score = p.g.shift.points
+    p.reach(0, edge, true)
+    p.run(30)
+    assert p.g.bay.arms[0].grip == .Prize(1) && p.g.bay.arms[1].grip == .Nothing
+    assert p.g.bay.tally.torn == 1 && p.g.shift.points == score
+    p.reach(0, at(-2.6, 1.3, -3.1), true)
+    p.reach(1, REST[1], false)
+    p.run(72)
+    p.reach(0, at(-2.6, 1.3, -3.1), false)
+    p.run(45)
+    assert !p.g.bay.carries() && !p.g.bay.phys.held(id)
+    let roof = p.lift()
+    assert p.g.bay.tally.torn == 1
+    for i in 0..2u64 { p.reach(i, roof[i].add(at(0.0, 1.0, -3.2)), true) }
+    p.run(60)
+    assert p.g.bay.milling() && p.g.shift.orders == 1
+}
