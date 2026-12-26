@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, frames, onPage, saved, until as wait, visit } from './play-kit.mjs';
+import { ask, frames, onPage, press, saved, until as wait, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -114,8 +114,25 @@ test('somebody who has found a few things turns the hourglass over, and makes wh
   const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
   await ask(page, 'mix', { ingredients: `${one}, ${other}` });
   await until(page, async () => / 1 served/.test(await ask(page, 'shop')), 'the order is served');
+  await until(page, async () => await saved(page, 'apothecary.sold') === '1', 'the sale is kept before the shift ends');
   await page.screenshot({ path: 'dist/shots/apothecary-served.png' });
   light(await small(page));
+  assert.deepEqual(errors, []);
+});
+
+test('the bell still answers a click when the player is the size of a mouse', { timeout: 60_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary');
+  t.after(close);
+  const height = () => page.evaluate((at) => window.app.x.input[at + 1], abi.IN_HEAD);
+  const normal = await height();
+  const whisker = await onPage(page, [-0.82, 1.233, -0.97]);
+  await press(page, whisker);
+  await press(page, whisker);
+  await until(page, async () => await height() < 1.2, 'small on the bench');
+  await frames(page, 25);
+  await press(page, await onPage(page, BELL));
+  await until(page, async () => Math.abs(await height() - normal) < 0.05, 'back to normal size');
+  assert.equal(await saved(page, 'apothecary.found'), String(2 ** 13));
   assert.deepEqual(errors, []);
 });
 

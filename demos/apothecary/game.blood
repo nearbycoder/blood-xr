@@ -297,13 +297,17 @@ priv fn shop(mut g: Game, mut w: bxr.World, dt: f32) {
     if !g.rush.on && g.rush.best == 0 && dt > 0.0 && g.fx.rng.unit() < dt * 5.0 && on_sale(g.found) >= ENOUGH {
         g.fx.glint(hourglass().add(v3(0.0, 0.02, 0.0)), v3(1.4, 0.95, 0.35), 2, 0.05, 0.010, 0.12, 0.9)
     }
+    // Keep each record as it is earned, even if the player leaves mid-shift.
+    if g.rush.on && g.rush.served > g.rush.best {
+        g.rush.best = g.rush.served
+        g.rush.record = true
+        w.save(SOLD, "${g.rush.best}")
+    }
     // It stops when time does.
     if g.rush.step(mut w, mut g.slate, g.snd, g.voice, if g.size < 0.5 { 0.0 } else { dt * std.f32.max(g.slow, 0.0) }) {
         let n = g.rush.served
-        let best = n > g.rush.best
-        if best { g.rush.best = n; w.save(SOLD, "$n") }
         let head = if n == 1 { "One order served" } else { "$n orders served" }
-        g.slate.say(mut w, head, if best { "The most yet. ${verdict(n)}" } else { verdict(n) }, 14.0)
+        g.slate.say(mut w, head, if g.rush.record { "The most yet. ${verdict(n)}" } else { verdict(n) }, 14.0)
         g.slate.bump = 1.0
         g.counted = 99
         g.chime = std.num.min(n, 8)
@@ -365,7 +369,7 @@ priv fn rejoice(mut g: Game, mut w: bxr.World, dt: f32) {
         w.sound(g.snd.boom, POT, 0.7, 0.8)
         w.sound(g.snd.bell, POT, 1.0, 1.0)
     }
-    if was > 12.0 && g.finale <= 12.0 { g.slate.say(mut w, "The book is full", "The tower is yours. Even the cat has nodded.", 16.0); g.slate.bump = 1.0 }
+    if !g.rush.on && was > 12.0 && g.finale <= 12.0 { g.slate.say(mut w, "The book is full", "The tower is yours. Even the cat has nodded.", 16.0); g.slate.bump = 1.0 }
     if g.fx.rng.unit() < dt * 3.0 {
         let q = v3(g.fx.rng.range(-1.2, 1.2), g.fx.rng.range(1.5, 2.4), g.fx.rng.range(-0.8, 0.5))
         let c = lamp_color(g.fx.rng.below(37).to_u64())
@@ -624,13 +628,12 @@ priv fn nearly(m: Mix, a: u64, b: u64) -> str {
     if best == FINDINGS { return "It wants something else." }
     let x = ALL[best].a
     let y = ALL[best].b
-    if x == y { let n = QUALITY_NAMES[x]; return "More of what is $n, and it might mean it." }
-    let n = QUALITY_NAMES[if m.doses[x] < m.doses[y] { x } else { y }]
-    "It could do with something more $n."
+    let need = if m.doses[x] < m.doses[y] { x } else { y }
+    "Try another dose of ${SHORT_NAMES[bearer(need)]}."
 }
 
 /// Starts a wonder: what it does at once. What goes on afterwards is in `Wonders`.
-pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) {
+pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3, preview: bool = false) {
     let c = g.last.color
     let v = g.voice
     g.wonders.begin(which, k, at)
@@ -663,9 +666,9 @@ pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) 
     g.cat.startle(mut w, g.snd, loud, v)
     g.pot.eager = 0.0
     g.pot.ripple(g.pot.surface(), 1.6)
-    let new = g.found.add(which)
+    let new = if preview { !g.found.has(which) } else { g.found.add(which) }
     let luck = g.fx.rng.below(1_000_000).to_u64()
-    if g.rush.serve(which, g.found, luck) { hand_over(mut g, mut w, at) } else if !g.rush.on { g.slate.say(mut w, ALL[which].name, ALL[which].says, if new { 13.0 } else { 9.0 }) }
+    if !preview && g.rush.serve(which, g.found, luck) { hand_over(mut g, mut w, at) } else if !g.rush.on { g.slate.say(mut w, ALL[which].name, ALL[which].says, if new { 13.0 } else { 9.0 }) }
     g.slate.bump = 1.0
     if !new { return }
     // Something nobody has seen before: a fountain in its own colours, a run of notes, and a light for its lamp.
@@ -679,6 +682,8 @@ pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) 
     g.chime = 5
     g.chime_wait = 0.30
     for h in 0..2u32 { w.haptic(h, 0.8, 140.0) }
+    if preview { return }
+    g.tag.what = NOBODY
     g.lamps.send(which, at)
     w.sound(g.snd.ding, BOOK, 0.6, 1.5)
     g.book.glow = 1.0
@@ -922,7 +927,20 @@ priv fn use_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.
         .Settings => { g.menu.open(mut w, .Settings) }
         .Back => { g.menu.open(mut w, if g.menu.screens.screen == .Confirm { .Settings } else { .Main }) }
         .AskEmpty => { g.menu.open(mut w, .Confirm) }
-        .Empty => { g.found = Found {}; g.lamps.settle(g.found); w.save(MEMORY, "0"); g.book.refresh(); g.counted = 99; g.menu.open(mut w, .Main) }
+        .Empty => {
+            g.found = Found {}
+            g.lamps.settle(g.found)
+            w.save(MEMORY, "0")
+            g.book.refresh()
+            g.tag.what = NOBODY
+            g.counted = 99
+            // There is no longer a single recipe the shop can order.
+            g.rush.on = false
+            g.rush.left = 0.0
+            g.rush.turn = -1.0
+            g.slate.fresh = 0.0
+            g.menu.open(mut w, .Main)
+        }
         .Bring => { g.menu.open(mut w, .None); if !flat && g.size == 1.0 { stand_at_bench(mut g, mut w, f) } }
         .Sizes => { g.wishes.sizes = !g.wishes.sizes }
         .Flashes => { g.wishes.flashes = !g.wishes.flashes }

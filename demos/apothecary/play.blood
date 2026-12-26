@@ -84,8 +84,7 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
             if k < NOBODY { g.things.all[k].hand = i; g.things.all[k].fly = -1.0 }
             if k == HOLD_BELL { ring(mut g, mut w, 1.0) }
             if k == HOLD_HOURGLASS { turn_over(mut g, mut w) }
-            if k == HOLD_PAGE { g.book.turn(mut w, g.snd, true) }
-            if k == HOLD_BACK { g.book.turn(mut w, g.snd, false) }
+            if (k == HOLD_PAGE || k == HOLD_BACK) && !g.book.touching[i] { g.book.turn(mut w, g.snd, k == HOLD_PAGE) }
         }
         if what.released[i] is .Some(t) {
             let k = held_as(g, .Some(t.entity))
@@ -116,6 +115,8 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
     g.stroke = 0.0
     for i in 0..2u64 {
         let a = hands[i]
+        let touching = g.book.touching[i]
+        g.book.touching[i] = false
         if !a.active { continue }
         if small {
             // Too small for most of it, but not for the bell's rim.
@@ -125,10 +126,14 @@ fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
         if g.tools.push(a.tip, f.dt) || g.held[i] == NOBODY && g.tools.push(a.pinch, f.dt) { g.calm = 0.0; if f.dt > 0.0 && g.buzz[i] <= 0.0 { g.buzz[i] = 0.05; w.haptic(i.to_u32(), 0.18, 12.0) } }
         let fast = a.tip.sub(g.tip_was[i]).length() / std.f32.max(f.dt, 0.005)
         if a.tip.distance(BELL.add(v3(0.0, 0.14, 0.0))) < 0.055 && fast > 0.25 && g.bell_wait <= 0.0 { ring(mut g, mut w, std.f32.min(fast, 1.5)) }
-        if g.book.wait <= 0.0 && g.held[i] == NOBODY && book_touch(a.tip) is .Some(page) {
-            g.book.wait = 0.9
-            w.haptic(i.to_u32(), 0.25, 14.0)
-            g.book.turn(mut w, g.snd, page == 1)
+        if !g.menu.up() && book_touch(a.tip) is .Some(page) {
+            // Turning the page underneath a resting finger isn't a second touch.
+            g.book.touching[i] = true
+            if !touching && g.book.wait <= 0.0 && g.held[i] == NOBODY {
+                g.book.wait = 0.18
+                w.haptic(i.to_u32(), 0.25, 14.0)
+                g.book.turn(mut w, g.snd, page == 1)
+            }
         }
         let back = cat_pose().point(v3(0.0, 0.17, 0.0))
         for q in [a.tip, a.pinch] {
@@ -213,25 +218,47 @@ fn ring(mut g: Game, mut w: bxr.World, hard: f32) {
     tidy(mut g, mut w)
 }
 
-/// Everything goes home, clean, and whatever was going on is over.
+/// Everything except what is held goes home. The customer keeps waiting.
 fn tidy(mut g: Game, mut w: bxr.World) {
     g.mouse.sent = NOBODY
     g.mouse.next = NOBODY
     g.wonders.stop()
+    g.finale = 0.0
+    g.lamps.feast = 0.0
     g.puddles.clear()
     g.pot.mix = fresh_pot()
     g.pot.heat = 0.12
+    g.pot.swirl = 0.0
+    g.pot.eager = 0.0
+    g.tools.pumping = 0.0
     g.drop = Mix {}
     g.calm = 0.0
+    g.first_doses = 0
+    if !g.rush.on { g.slate.fresh = 0.0; g.slate.hinting = 999 }
+    // A hand may be holding the first of several copies. Only count it as stock
+    // when it is still in the dish, and leave a cork in any bottle being held.
+    let stocked = [false; 16]
     for i in 0..g.things.all.len() {
+        if g.things.all[i].what != .Solid || g.things.all[i].hand == 9 || g.things.all[i].fly >= 0.0 { continue }
+        let close = g.things.all[i].pose.pos.distance(g.things.all[i].home.pos) < 0.09
+        g.things.all[i].fresh = close
+        if close { stocked[g.things.all[i].index] = true }
+    }
+    for i in 0..g.things.all.len() {
+        // An automatic toss or pour uses the mouse hand too. Cancel its flight.
+        let flying = g.things.all[i].fly >= 0.0
+        if g.things.all[i].hand != 9 && !flying { continue }
+        let v = g.things.all[i].plugs
+        if v != NONE && g.things.all[v].hand != 9 && g.things.all[v].fly < 0.0 { continue }
         let home = g.things.all[i].home.pos
-        let lost = !g.things.all[i].here || g.things.all[i].pose.pos.distance(home) > 0.02
+        let lost = flying || !g.things.all[i].here || g.things.all[i].pose.pos.distance(home) > 0.02
         let used = g.things.all[i].what == .Glass && g.things.vessels[g.things.all[i].index].altered(g.things.forms)
-        if g.things.all[i].hand != 9 { continue }
         if g.things.all[i].what == .Solid {
-            // One of each kind goes in its dish.
-            let first = i == 0 || g.things.all[i - 1].what != .Solid || g.things.all[i - 1].index != g.things.all[i].index
-            if first && !lost && !g.things.all[i].gilded || !first && !g.things.all[i].here { continue }
+            let kind = g.things.all[i].index
+            let first = !stocked[kind]
+            stocked[kind] = true
+            if first && !lost && !g.things.all[i].gilded && g.things.all[i].fresh { continue }
+            if !first && !g.things.all[i].here { g.things.all[i].wait = -1.0; continue }
             if g.things.all[i].here { g.fx.glint(g.things.all[i].pose.pos, v3(1.0, 0.75, 0.35), 3, 0.02) }
             g.things.vanish(mut w, mut g.p, i, -1.0)
             if first { g.things.appear(mut w, mut g.p, i) }
