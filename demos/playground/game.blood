@@ -42,6 +42,8 @@ pub struct Game {
     result_in: f32 = 0.0
     /// Barrels that are about to go off.
     fuses: Vec<Fuse> = []
+    /// Orders arrive before the physics step clears the previous frame's cues.
+    blasts: Vec<math.Vec3> = []
     /// Things are put down without a sound, for when many come at once.
     quiet: bool = false
     //+agent
@@ -176,7 +178,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.ride.thing is .Some(id) {
         if g.yard.find(id) is .Some(i) {
             if g.ride.mode != f.mode { g.ride.center(f); g.ride.told = false }
-            let c = g.ride.read(g.tracker, f, g.yard.things[i].plan.drive, g.hands.busy)
+            let c = if g.dims() { bxr.craft.Controls {} } else { g.ride.read(g.tracker, f, g.yard.things[i].plan.drive, g.hands.busy) }
             if g.hands.busy[1] || (flat && g.armed()) { c.triggers.y = 0.0; c.a = 0.0 }
             g.yard.things[i].controls = c
             g.watch_turtle(mut w, i, dt)
@@ -217,9 +219,11 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.chute.hang(mut w, g.ride, f.head.pos)
     g.run_race(mut w, f, dt)
     g.yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos, hands: [actors[0].tip, actors[1].tip] })
-    g.burn_powder(mut w, flat, dt)
+    for at in g.blasts { g.yard.burst(at, 8.0) }
+    g.blasts.clear()
+    g.burn_powder(mut w, dt)
     g.run_trial(mut w, f, dt)
-    g.show_cues(mut w, dt)
+    g.show_cues(mut w, flat, dt)
     g.time_lap(mut w, dt)
 
     if !sliding || g.dims() { g.loco.shade.step(mut w, f.head, if flat { 0.0 } else { g.ride.narrow }, g.dims(), f.dt) }
@@ -534,17 +538,30 @@ priv fn Game.keep_carrying(mut g: Game, mut w: bxr.World, h: u64, was: Carry, a:
 // ── What it looks and sounds like ──────────────────────────────────────────────────────────────
 
 /// Flashes, smoke, sparks and knocks for what has just happened, and dust behind what moves.
-priv fn Game.show_cues(mut g: Game, mut w: bxr.World, dt: f32) {
+priv fn Game.show_cues(mut g: Game, mut w: bxr.World, flat: bool, dt: f32) {
+    let boom = g.noise.loudest(g.yard.cues, g.eye.pos, dt)
+    let thuds: u32 = 0
     for k in 0..g.yard.cues.len() {
         let c = g.yard.cues[k]
         match c.kind {
             .Grew => w.sound(bxr.abi.SND_DROP, c.at, 0.5, std.f32.clamp(1.6 / (0.6 + c.strength * 0.4), 0.35, 1.4))
             .Shot => { g.dust.shot(c.at, c.toward, c.strength); w.sound(bxr.abi.SND_SHOOT, c.at, std.f32.clamp(0.25 + c.strength * 9.0, 0.2, 1.0), std.f32.clamp(0.05 / (c.strength + 0.02), 0.28, 1.3), std.f32.clamp(c.strength * 100.0, 1.5, 9.0)) }
             // A blast fills the plain, and one among toys the room.
-            .Blast => { g.dust.blast(c.at, c.strength); w.sound(g.noise.boom, c.at, 1.0, std.f32.clamp(1.25 - c.strength * 0.045, 0.6, 1.3), std.f32.clamp(c.strength * 2.2, 1.5, 16.0)); w.sound(bxr.abi.SND_BURST, c.at, 0.8, 0.45, std.f32.clamp(c.strength, 1.5, 8.0)) }
+            .Blast => {
+                g.dust.blast(c.at, c.strength, boom != .Some(k))
+                if boom != .Some(k) { continue }
+                w.sound(g.noise.boom, c.at, 1.0, std.f32.clamp(1.25 - c.strength * 0.045, 0.6, 1.3), std.f32.clamp(c.strength * 2.2, 1.5, 16.0))
+                w.sound(bxr.abi.SND_BURST, c.at, 0.8, 0.45, std.f32.clamp(c.strength, 1.5, 8.0))
+                let felt = std.f32.min(1.25 - g.noise.distance / 6.0, 1.0)
+                if !flat && felt > 0.05 { for h in 0..2u32 { w.haptic(h, felt, 100.0) } }
+            }
             .Thud => {
                 if c.strength > 5.0 { g.dust.spark(c.at, c.strength) }
-                w.sound(bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.085, 0.04, 1.0), std.f32.clamp(1.35 - c.strength * 0.06, 0.45, 1.35), std.f32.clamp(c.strength * 0.4, 1.0, 5.0))
+                // The mixer plays at most four copies together.
+                if thuds < 4 {
+                    thuds += 1
+                    w.sound(bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.085, 0.04, 1.0), std.f32.clamp(1.35 - c.strength * 0.06, 0.45, 1.35), std.f32.clamp(c.strength * 0.4, 1.0, 5.0))
+                }
                 // What lands hard on the ground beats the dust out of it.
                 if c.strength > 3.0 && c.at.y < 0.5 { g.dust.kick(c.at, math.Vec3.ZERO, std.f32.min(0.14 + c.strength * 0.05, 0.7), EARTH) }
             }
@@ -571,8 +588,14 @@ priv fn Game.show_cues(mut g: Game, mut w: bxr.World, dt: f32) {
             g.dust.kick(math.Vec3.new(t.pos.x, 0.02, t.pos.z).add(out.scale(t.reach * 0.6)), out.scale(3.0).add(v.scale(0.3)), 0.4, EARTH)
         }
         if t.speed < 5.0 && t.slip < 1.5 { continue }
-        for spot in g.yard.contact_spots(i) {
-            let (at, slip) = spot
+        // Read the contact straight from the wheel. Collecting a list allocated once
+        // per moving car every time it threw dust.
+        for rim in t.rims {
+            if !rim.grounded || rim.role == .Pad || rim.role == .Foot { continue }
+            let wheel = g.yard.phys.wheel(rim.id)
+            let slip = wheel.slip
+            if rim.steer != 0.0 && slip <= 1.6 { continue }
+            let at = wheel.point
             let size = std.f32.min(0.10 + t.speed * 0.012 + slip * 0.07, 0.9)
             if slip > 1.6 { g.dust.kick(at, v.scale(0.25), size, math.Vec4.new(0.62, 0.58, 0.58, 0.20)) }
             else if t.speed > 9.0 && (g.clock * 33.0 + at.x).to_i32() % 3 == 0 { g.dust.kick(at, v.scale(0.35), size, EARTH) }
