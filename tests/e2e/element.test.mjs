@@ -438,10 +438,14 @@ test('hiding the tab silences it, and showing it goes on without a jump', async 
     Object.defineProperty(document, 'hidden', { value, configurable: true });
     document.dispatchEvent(new Event('visibilitychange'));
   }, hidden);
+  assert.ok(await page.evaluate(() => el.app.audio.play(1, 1, 0.1)));
   await hide(true);
   await page.waitForFunction(() => !el.app.audio.running);
+  assert.equal(await page.evaluate(() => el.app.audio.voices), 0);
   await hide(false);
   await page.waitForFunction(() => el.app.audio.running);
+  assert.equal(await page.evaluate(() => el.app.audio.voices), 0);
+  assert.ok(await page.evaluate(() => el.app.audio.play(1)));
   // Losing focus lets go of whatever was held.
   await page.mouse.move(300, 250);
   await page.mouse.down();

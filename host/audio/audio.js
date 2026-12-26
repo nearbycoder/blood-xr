@@ -15,6 +15,8 @@ class AudioEngine {
   #last = new Map();
   #loads = new Map();
   #volume = 1;
+  #suspending = null;
+  #paused = false;
   #ear = new Ear();
 
   /** Extra output delay in seconds, for headphones that don't report theirs. A page can calibrate it. */
@@ -27,7 +29,7 @@ class AudioEngine {
 
   /** The AudioContext, or null before the first `resume`. */
   get context() { return this.#ctx; }
-  get running() { return this.#ctx?.state === 'running'; }
+  get running() { return !this.#paused && this.#ctx?.state === 'running'; }
   /** Voices sounding now. */
   get voices() { return this.#mixer?.active ?? 0; }
 
@@ -37,6 +39,10 @@ class AudioEngine {
     if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return false;
     try {
       this.#open();
+      this.#paused = false;
+      // Visibility can return before the context has finished suspending.
+      if (this.#suspending) await this.#suspending;
+      if (this.#paused || !this.#ctx) return false;
       if (!this.running) await this.#ctx.resume();
     } catch {
       return false;
@@ -45,7 +51,12 @@ class AudioEngine {
   }
 
   async suspend() {
-    if (this.running) await this.#ctx.suspend();
+    this.#paused = true;
+    // Hold the song's clock, but don't continue a warning from before the tab was hidden.
+    this.stopSound();
+    if (!this.#ctx || this.#suspending) return this.#suspending;
+    this.#suspending = this.#ctx.suspend();
+    try { await this.#suspending; } finally { this.#suspending = null; }
   }
 
   /** Moves the ears to the head pose in a frame's input. */
@@ -59,7 +70,7 @@ class AudioEngine {
    * metres it is as loud as it gets: 1 for what a hand does, more for what should be heard from afar.
    */
   play(id, gain = 1, pitch = 1, x, y, z, carry = 1) {
-    if (!this.running || !(gain > 0) || !(pitch > 0)) return false;
+    if (!this.running || !this.#volume || !(gain > 0) || !(pitch > 0)) return false;
     if (x !== undefined && !Number.isFinite(x + y + z)) return false;
     const buffer = this.#pick(id);
     if (!buffer) return false;
@@ -105,6 +116,7 @@ class AudioEngine {
 
   /** Master volume, 0 to 1, without a click. */
   setVolume(v) {
+    if (v <= 0 && this.#volume > 0) this.stopSound();
     this.#volume = Math.min(Math.max(v, 0), 1);
     this.#mixer?.volume.gain.setTargetAtTime(this.#volume, this.#ctx.currentTime, 0.02);
   }

@@ -161,7 +161,9 @@ test('Nine Pints keeps the beat across headset changes and obeys the host volume
   await ask(page, 'hole', { number: 6 });
   await frames(page, 5);
   await ask(page, 'putt', { speed: 3.8 });
-  await heard(page, 'drive.mp3');
+  // The game still strikes the ball, but a muted mixer must discard the hit before unmute.
+  await page.waitForFunction(() => ears.plays.some((p) => p.file === 'drive.mp3'));
+  assert.deepEqual(await page.evaluate(() => ears.plays.filter((p) => p.file === 'drive.mp3').map((p) => p.ok)), [false]);
   await page.waitForTimeout(650);
   assert.ok(await page.evaluate(() => ears.peak < 0.001));
   await page.evaluate(async (choice) => {

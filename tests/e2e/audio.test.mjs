@@ -235,10 +235,17 @@ test('audio: silent until a gesture, then live', async (t) => {
     const loaded = audio.play(64, 1, 1, 0, 1, -1);
     const missing = await audio.load(65, '/nope.wav').then(() => '', (e) => e.message);
 
+    audio.setVolume(0);
+    const muted = [audio.voices, audio.play(64)];
     audio.setVolume(0.5);
+    const audible = audio.play(64, 1, 0.1);
     await audio.suspend();
+    const stale = audio.voices;
     const suspended = audio.play(1);
-    return { on, queued, all, bad, voices, loaded, missing, suspended, again: await audio.resume(), played: audio.play(1) };
+    const again = await audio.resume();
+    const played = audio.play(1);
+    await Promise.all([audio.suspend(), audio.resume()]);
+    return { on, queued, all, bad, voices, loaded, missing, muted, audible, stale, suspended, again, played, back: audio.running };
   });
   assert.equal(after.on, true);
   assert.equal(after.queued, 0, 'what was asked for earlier is not played late');
@@ -247,7 +254,8 @@ test('audio: silent until a gesture, then live', async (t) => {
   assert.equal(after.voices, 12);
   assert.equal(after.loaded, true);
   assert.match(after.missing, /404/);
-  assert.deepEqual([after.suspended, after.again, after.played], [false, true, true]);
+  assert.deepEqual(after.muted, [0, false]);
+  assert.deepEqual([after.audible, after.stale, after.suspended, after.again, after.played, after.back], [true, 0, false, true, true, true]);
   assert.deepEqual(problems(), []);
 });
 
