@@ -83,8 +83,8 @@ fn metal(b: bxr.workshop.Game, k: u64) -> bxr.Entity {
 /// The page can't reach round to the far side of a car. Put a small grip on a requested
 /// part. Prefer the nearest, but let the player point right at any of the others.
 priv fn Game.mark(mut g: Game, mut w: bxr.World, eye: math.Vec3, way: math.Vec3) -> bool {
-    if g.shift.stage == .Over || g.shift.state != .Open { return false }
-    let order = g.shift.job.order
+    if g.shift.stage == .Over { return false }
+    let order = if g.shift.state == .Open { g.shift.job.order } else { g.shift.hazard(g.bay) ?? return false }
     let kind = match order {
         .Doors => bxr.workshop.DOOR
         .Wheel | .Wheels => bxr.workshop.WHEEL
@@ -174,8 +174,41 @@ priv fn aim(mut b: bxr.workshop.Game, mut w: bxr.World, hit: bxr.workshop.Grip, 
     b.mouse.local = q.conjugate().mul_vec3(b.mouse.at.sub(at))
 }
 
+const REGRIP: f32 = 2.0
+
+/// A squeeze held across menu close belongs to the menu. Give the operator time to
+/// squeeze again. Otherwise the arm springing back to rest can throw its load.
+fn Game.wait_for_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) -> bool {
+    g.regrip -= f.dt
+    let hands = bxr.interact.actors(g.tracker, f)
+    for i in 0..2u64 {
+        let grip = g.bay.arms[i].grip
+        if grip == .Nothing { continue }
+        if f.mode != bxr.abi.MODE_FLAT && !g.bay.reset {
+            if hands[i].active && (hands[i].grab.held || hands[i].select.held) { continue }
+            if g.regrip > 0.0 {
+                g.bay.tracker.update(f)
+                // A payout can be floating over the very claw that needs the cue.
+                g.boards.pops.step(mut w, f.head.pos, 0.0, false)
+                let cue = if g.boards.kind == 2 { "Pinch again" } else { "Grip again" }
+                g.boards.pull.signal(mut w, g.bay.claw(i), f.head.pos, cue, g.regrip / REGRIP)
+                return true
+            }
+        }
+        if grip is .Prize(k) {
+            g.bay.wreck[0].pieces[k].at = .Loose
+            g.bay.phys.release(g.bay.wreck[0].pieces[k].body, math.Vec3.ZERO, math.Vec3.ZERO)
+        } else if g.bay.phys.held(g.bay.body) {
+            g.bay.phys.release(g.bay.body, math.Vec3.ZERO, math.Vec3.ZERO)
+        }
+        g.bay.arms[i].grip = .Nothing
+        g.bay.arms[i].ready = false
+    }
+    g.regrip = 0.0
+    false
+}
+
 fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    g.tracker.update(f)
     w.set_shown(g.boards.target, false)
     let page = f.mode == bxr.abi.MODE_FLAT
     // The first car comes down while the results are still up. Let the arms move,
@@ -192,7 +225,23 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         for a in mut g.bay.arms { a.ready = false; if reading { a.fist = true } }
     }
     let down = g.bay.mouse.down
+    let took = g.bay.mouse.took
     let striking = g.bay.mouse.lunge >= 0.0
+    // Throw with the last stroke. On release the automatic arm springs back to
+    // hover, which would fling even a motionless part back across the roof.
+    if page && down && took && !g.bay.reset && !g.tracker.hands[1].select.held
+        && (f.desktop.buttons & bxr.abi.BTN_TRIGGER) == 0 && (f.desktop.keys & bxr.abi.KEY_SPACE) == 0 {
+        let i = g.bay.mouse.arm
+        if g.bay.arms[i].grip is .Prize(k) {
+            g.bay.throw(i, k)
+            g.bay.arms[i].grip = .Nothing
+        }
+    }
+    // The lift eases towards the cursor on a slope. Start easing when the drag
+    // starts, or merely holding a high roof can feed it before the hand moves.
+    if page && down && took && g.bay.arms[g.bay.mouse.arm].grip == .Body && g.press.dot(f.through(f.desktop.cursor)) > 0.9998 {
+        g.bay.mouse.clock = 0.0
+    }
     // Between pointer down and the end of a hold the rollers can already have taken it.
     if page && down && !g.bay.mouse.took {
         let lost = match g.bay.mouse.on {
@@ -203,9 +252,20 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if lost { g.bay.mouse.on = .Nothing }
     }
     let free = [false; 2]
-    if !page && g.bay.standing() && !g.bay.reset {
-        for i in 0..2u64 { free[i] = g.bay.arms[i].grip == .Nothing && !g.bay.arms[i].fist }
-        g.intercept(mut w, f)
+    if !page {
+        for i in 0..2u64 {
+            if g.bay.arms[i].grip != .Nothing { continue }
+            // The first tracked pose is a starting point. Springing there from the
+            // cursor's last position can punch straight through the car.
+            let h = g.tracker.hands[i]
+            if h.tracked && (!g.bay.tracker.hands[i].live || h.source != g.bay.tracker.hands[i].source) {
+                g.bay.arms[i].machine.wrist = bxr.anim.Spring3 { value: bxr.workshop.reach_of(h.grip.pos.sub(f.head.pos)) }
+                g.bay.arms[i].machine.turn = bxr.anim.SpringQuat { value: h.aim.rot }
+                g.choice[i] = .Nothing
+            }
+            free[i] = !g.bay.arms[i].fist
+        }
+        if g.bay.standing() && !g.bay.reset { g.intercept(mut w, f) }
     }
     g.choice = [bxr.workshop.Grip.Nothing; 2]
     // The body is parked offstage once the rollers take over. Keep a burning
@@ -217,6 +277,20 @@ fn Game.drive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if lit { g.bottle(mut w, fuse, f.dt) }
     if !g.bay.standing() { return }
     if page {
+        if !took && g.bay.mouse.took && g.bay.arms[g.bay.mouse.arm].grip == .Body {
+            // The second claw has already struck the roof, but gets the open-hand
+            // target for this first frame. Keep its grip without a second blow.
+            g.bay.arms[1-g.bay.mouse.arm].grip = .Body
+            // A mirrored click can cross the arms. Take the two outer roof pillars.
+            let (_, q) = g.bay.stand()
+            let side: f32 = if q.mul_vec3(math.Vec3.X).x > 0.0 { 0.60 } else { -0.60 }
+            let front: f32 = if q.mul_vec3(math.Vec3.Z).x > 0.0 { 0.45 } else { -0.45 }
+            for i in 0..2u64 {
+                let sign: f32 = if i == 0 { -1.0 } else { 1.0 }
+                let pillar = math.Vec3.new(sign * side, 1.40, sign * front - 0.23)
+                g.bay.arms[i].anchor = pillar.mul(g.bay.wreck[0].make.size).sub(bxr.workshop.center())
+            }
+        }
         // A second press can arrive while the first punch is still travelling. Keep its ray
         // until the first lands, then start the hold on the new target.
         if !down && g.bay.mouse.down { g.press = f.through(f.desktop.cursor) }

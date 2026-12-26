@@ -1,0 +1,384 @@
+namespace crusher
+
+test "a suspended frame cannot open a loaded claw or drop its part" {
+    let p = driver()
+    let far = p.take_door()
+    let id = p.g.bay.wreck[0].pieces[1].body
+    assert p.g.bay.carries() && p.g.bay.phys.held(id)
+    let clock = p.g.shift.clock
+    let grip = p.g.bay.claw(1)
+    let (at, _) = p.g.bay.phys.pose(id)
+    bxr.stage.trigger(mut p.f, 1, false)
+    p.f.dt = 0.0
+    p.run(45)
+    let (still, _) = p.g.bay.phys.pose(id)
+    assert p.g.bay.carries() && p.g.bay.phys.held(id)
+    assert p.g.shift.clock == clock && still == at && p.g.bay.claw(1) == grip && p.s.out[bxr.abi.OUT_EVENTS] == 0
+    p.f.dt = 1.0 / 90.0
+    p.reach(1, far, true)
+    p.run(5)
+    assert p.g.bay.carries() && p.g.bay.phys.held(id)
+    p.reach(1, far, false)
+    p.run(4)
+    assert !p.g.bay.carries() && !p.g.bay.phys.held(id)
+}
+
+test "suspending a lit fuse holds every spark still and leaves the clock alone" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.wreck(9)
+    let gas = p.g.bay.still_at(bxr.workshop.GAS) ?? { assert false; return }
+    p.click(gas)
+    p.run(33)
+    let fuse = p.g.bay.wreck[0].fuse
+    let clock = p.g.shift.clock
+    let count = p.s.out[bxr.abi.OUT_INSTANCES]
+    assert fuse > 0.0
+    p.f.dt = 0.0
+    p.run(40)
+    assert count == p.s.out[bxr.abi.OUT_INSTANCES] && p.g.bay.wreck[0].fuse == fuse && p.g.shift.clock == clock
+    p.f.dt = 1.0 / 90.0
+    p.run(52)
+    assert p.g.bay.tally.blasts == 1 && p.g.bay.tally.torn == 10 && p.g.bay.tally.panes == 4
+}
+
+test "only the undamaged car needs a moving body on the factory floor" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.run(1)
+    assert p.g.bay.phys.awake_count() <= 1 && p.g.bay.phys.contact_count() <= 1
+    p.run(90)
+    assert p.g.bay.phys.awake_count() == 0 && p.g.bay.phys.contact_count() <= 1
+}
+
+test "a gas blast wakes all the broken glass and metal without allocating" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.wreck(9)
+    let gas = p.g.bay.still_at(bxr.workshop.GAS) ?? { assert false; return }
+    p.click(gas)
+    p.run(33)
+    let before = std.perf.heap_allocs()
+    p.run(52)
+    assert p.g.bay.tally.blasts == 1
+    let loose: u64 = 0
+    for part in p.g.bay.wreck[0].pieces {
+        if part.at != .Loose { continue }
+        loose += 1
+        assert !p.g.bay.phys.asleep(part.body)
+    }
+    assert loose == 10 && p.g.bay.tally.panes == 4
+    for id in p.g.bay.wreck[0].glass.pieces { assert !p.g.bay.phys.asleep(id) }
+    assert p.g.bay.wreck[0].sparks.live() > 100
+    p.run(300)
+    assert p.g.bay.tally.fed > 0
+    assert p.s.most_draws < 100 && p.s.most_triangles < 200000 && p.w.dropped() == 0
+    assert std.perf.heap_allocs() == before
+    for part in p.g.bay.wreck[0].pieces {
+        if part.at == .Gone { assert p.g.bay.phys.asleep(part.body) }
+    }
+}
+
+test "a fresh car never arrives on fire or with the previous wreck still moving" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.wreck(9)
+    let gas = p.g.bay.still_at(bxr.workshop.GAS) ?? { assert false; return }
+    p.click(gas)
+    p.run(85)
+    assert p.g.bay.tally.blasts == 1 && p.w.shown(p.g.bay.fire[0])
+    let score = p.g.shift.points
+    p.f.desktop.keys = bxr.abi.KEY_R
+    p.run(1)
+    p.f.desktop.keys = 0
+    assert p.g.bay.standing() && p.g.bay.has(bxr.workshop.GAS)
+    assert !p.w.shown(p.g.bay.fire[0]) && p.w.env.lamp.color == math.Vec3.ZERO
+    assert p.g.bay.wreck[0].sparks.live() == 0 && !p.g.bay.wreck[0].glass.broken
+    assert p.g.bay.phys.awake_count() <= 1 && p.g.shift.points == score
+    p.run(30)
+    p.click(gas)
+    p.run(85)
+    assert p.g.bay.tally.blasts == 2 && p.g.bay.tally.torn == 20 && p.g.bay.tally.panes == 8
+}
+
+test "a suspended opening restores the record and waits for play before feeding" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.w.restore("best", "1234567")
+    p.w.restore("@do", "feed {}")
+    p.f.dt = 0.0
+    p.run(6)
+    assert p.g.shift.best == 1234567 && p.g.shift.stage == .Waiting
+    assert p.w.saved("@do") == .Some("feed {}") && p.g.bay.standing()
+    assert p.s.out[bxr.abi.OUT_WALKS] == 1 && p.w.shown(p.g.boards.plate)
+    p.f.dt = 1.0 / 60.0
+    p.run(2)
+    assert p.g.bay.milling() && p.g.shift.stage == .On
+    p.g.shift.clock = 0.5
+    p.run(420)
+    assert p.g.shift.cars == 1 && p.g.bay.standing()
+    p.g.shift.clock = 0.01
+    p.run(2)
+    assert p.g.shift.stage == .Over && !p.g.shift.record && p.w.saved("best") == .Some("1234567")
+}
+
+test "returning from the menu gives a loaded claw time for a fresh squeeze" {
+    let p = driver()
+    let far = p.take_door()
+    let clock = p.g.shift.clock
+    let held = p.g.bay.claw(1)
+    // The host hides a button held across menu close until it comes up.
+    bxr.stage.trigger(mut p.f, 1, false)
+    p.f.menu_open = true
+    p.f.dt = 0.0
+    p.run(60)
+    p.f.menu_open = false
+    p.f.dt = 1.0 / 90.0
+    p.run(55)
+    assert p.g.bay.carries() && p.g.bay.claw(1) == held && p.g.shift.clock == clock
+    assert p.w.shown(p.g.boards.pull.bar)
+    p.reach(1, far, true)
+    p.run(18)
+    assert p.g.bay.carries() && p.g.shift.clock < clock && !p.w.shown(p.g.boards.pull.bar)
+    p.reach(1, far, false)
+    p.run(8)
+    assert !p.g.bay.carries()
+}
+
+test "a claw returning to rest after the menu cannot throw a door into the rollers" {
+    let p = driver()
+    let _ = p.take_door()
+    let id = p.g.bay.wreck[0].pieces[1].body
+    assert p.g.bay.phys.held(id)
+    let clock = p.g.shift.clock
+    let score = p.g.shift.points
+    p.f.menu_open = true
+    p.f.dt = 0.0
+    p.run(60)
+    p.f.menu_open = false
+    p.f.dt = 1.0 / 60.0
+    p.f.hands[1].kind = bxr.abi.HAND_NONE
+    p.run(200)
+    assert !p.g.bay.carries() && !p.g.bay.phys.held(id) && p.g.shift.clock < clock
+    assert p.g.bay.tally.fed == 0 && p.g.shift.points == score
+    assert p.g.bay.wreck[0].pieces[1].at == .Loose
+}
+
+test "both claws can take up the weight again before a suspended lift continues" {
+    let p = driver()
+    for i in 0..2u64 { p.reach(i, REST[i], false) }
+    p.run(60)
+    let car = p.g.bay.car_at()
+    let roof = p.lift()
+    let high = p.g.bay.car_at()
+    p.f.menu_open = true
+    p.f.dt = 0.0
+    for i in 0..2u64 { bxr.stage.trigger(mut p.f, i, false) }
+    p.run(60)
+    p.f.menu_open = false
+    p.f.dt = 1.0 / 90.0
+    let before = std.perf.heap_allocs()
+    p.run(15)
+    bxr.stage.trigger(mut p.f, 1, true)
+    p.run(55)
+    assert p.g.bay.car_at() == high && p.g.bay.phys.held(p.g.bay.body)
+    bxr.stage.trigger(mut p.f, 0, true)
+    p.run(16)
+    assert p.g.bay.arms[0].grip == .Body && p.g.bay.arms[1].grip == .Body
+    assert p.g.bay.car_at().y > car.y + 0.7 && !p.w.shown(p.g.boards.pull.bar)
+    assert std.perf.heap_allocs() == before
+    for i in 0..2u64 { p.reach(i, roof[i].add(at(0.0, 1.0, -3.2)), true) }
+    p.run(60)
+    assert p.g.bay.milling()
+    for i in 0..2u64 { p.reach(i, REST[i], false) }
+    p.run(700)
+    assert p.g.bay.standing() && p.g.shift.cars == 1
+    assert !p.g.bay.wreck[0].glass.broken && p.g.bay.phys.awake_count() <= 1
+}
+
+test "the automatic claws stay on opposite roof pillars under a steady cursor" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.f.dt = 1.0 / 60.0
+    let roof = at(0.0, 0.5, -4.55)
+    p.point(roof, false)
+    p.run(65)
+    let (_, start) = p.g.bay.stand()
+    p.point(roof, true)
+    p.run(120)
+    assert p.g.bay.arms[0].grip == .Body && p.g.bay.arms[1].grip == .Body
+    assert p.g.bay.tally.blows == 2
+    let (mid, q) = p.g.bay.stand()
+    assert p.g.bay.standing() && p.g.bay.phys.held(p.g.bay.body) && mid.y > 0.6
+    assert p.g.bay.claw(0).x < mid.x - 0.55 && p.g.bay.claw(1).x > mid.x + 0.55
+    assert q.mul_vec3(math.Vec3.Y).y > 0.98
+    assert q.mul_vec3(math.Vec3.Z).dot(start.mul_vec3(math.Vec3.Z)) > 0.95
+    p.point(at(0.0, 1.25, -7.5), true)
+    p.run(60)
+    assert p.g.bay.milling()
+}
+
+test "a finger can hold each wreck steady before dragging it into the rollers" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.f = bxr.stage.person(bxr.abi.MODE_FLAT, 1.6, 60.0, 0.5)
+    p.f.device = bxr.abi.DEVICE_PHONE
+    for k in 1..10u64 {
+        p.wreck(k.to_u32())
+        let a = p.g.bay.car_at()
+        let roof = a.add(at(0.0, 0.60, 0.0))
+        p.point(roof, false)
+        p.run(30)
+        p.point(roof, true)
+        p.run(150)
+        let (pos, q) = p.g.bay.stand()
+        assert p.g.bay.standing() && p.g.bay.phys.held(p.g.bay.body)
+        assert p.g.bay.arms[0].grip == .Body && p.g.bay.arms[1].grip == .Body
+        assert pos.y > 0.6 && q.mul_vec3(math.Vec3.Y).y > 0.98
+        p.point(at(0.0, 1.25, -7.5), true)
+        p.run(60)
+        assert p.g.bay.milling()
+        p.point(roof, false)
+        p.run(4)
+    }
+}
+
+// Draw the same frame without the flying numbers and count the missing letters.
+fn Player.payout_shown(mut p: Player) -> bool {
+    let count = p.s.out[bxr.abi.OUT_INSTANCES]
+    p.g.boards.pops.step(mut p.w, p.f.head.pos, 0.0, false)
+    p.s.finish(mut p.w, p.f)
+    p.s.out[bxr.abi.OUT_INSTANCES] < count
+}
+
+test "the board pays at once but the floating amount waits for the fireball to clear" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.wreck(9)
+    let gas = p.g.bay.still_at(bxr.workshop.GAS) ?? { assert false; return }
+    p.click(gas)
+    let score = p.g.shift.points
+    p.run(85)
+    assert p.w.shown(p.g.bay.fire[0]) && p.g.shift.points > score
+    assert p.g.boards.pops.live() > 0 && !p.payout_shown()
+    p.run(48)
+    assert !p.w.shown(p.g.bay.fire[0]) && p.payout_shown()
+}
+
+test "a returning player's record leaves all three lines for the controls" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.w.restore("best", "1234567")
+    for kind in 0..3u64 {
+        if kind == 1 {
+            p.f = bxr.stage.person(bxr.abi.MODE_VR, 1.6, 90.0)
+            for i in 0..2u64 { p.reach(i, REST[i], false) }
+        }
+        if kind == 2 { bxr.stage.bare(mut p.f) }
+        p.run(5)
+        assert p.g.boards.kind.to_u64() == kind
+        assert p.g.boards.lines[0].block.lines == 3 && p.g.boards.lines[0].block.width < 1.29
+        assert p.g.boards.lines[1].letters(p.w) == 0 && p.g.boards.lines[2].letters(p.w) == 0
+        assert p.g.boards.head.letters(p.w) == 11 && p.g.boards.head.block.width < 1.29
+    }
+}
+
+test "putting on the headset with hands low is not a punch" {
+    for bare in [false, true] {
+        let p = driver(bxr.abi.MODE_FLAT)
+        p.run(24)
+        // Both hands already at rest twenty centimetres to either side of the head,
+        // half a metre down and thirty centimetres ahead.
+        p.f = bxr.stage.person(bxr.abi.MODE_VR, 1.6, 60.0)
+        if bare { bxr.stage.bare(mut p.f) }
+        p.run(60)
+        assert p.g.bay.tally.blows == 0 && p.g.shift.stage == .Waiting
+        for i in 0..2u64 { p.reach(i, REST[i], false) }
+        p.run(60)
+        let car = p.g.bay.car_at()
+        p.reach(1, car.add(at(0.0, 0.1, 2.5)), true)
+        p.run(35)
+        p.reach(1, car.add(at(0.0, 0.1, 0.7)), true)
+        p.run(55)
+        assert p.g.bay.tally.blows == 1 && p.g.shift.stage == .On
+    }
+}
+
+test "after the last window the board points out gas before asking for the roof" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.g.shift.job = job(4, 1)
+    p.g.bay.reset = true
+    p.run(35)
+    assert p.g.shift.job.order == .Glass && p.g.bay.has(bxr.workshop.GAS)
+    for _ in 0..4u64 {
+        assert p.w.shown(p.g.boards.target)
+        p.click(p.w.pos(p.g.boards.target))
+    }
+    assert p.g.shift.orders == 1 && p.g.shift.state == .Done
+    let bonus = p.g.boards.bonus
+    assert p.w.shown(p.g.boards.target)
+    let spot = p.w.pos(p.g.boards.target)
+    p.point(spot, true)
+    p.run(24)
+    assert p.g.bay.mouse.on == .Fixed(bxr.workshop.BOTTLE)
+    p.point(at(2.4, -0.1, -3.2), true)
+    p.run(70)
+    assert p.g.bay.carries() && !p.g.bay.has(bxr.workshop.GAS)
+    let body = p.g.bay.wreck[0].pieces[bxr.workshop.BOTTLE].body
+    let (before, _) = p.g.bay.phys.pose(body)
+    p.point(at(2.4, -0.1, -3.2), false)
+    p.run(1)
+    let speed = p.g.bay.phys.velocity(body)
+    assert speed.x.abs() < 0.02 && speed.z.abs() < 0.02 && speed.y < 0.0
+    p.run(34)
+    let (after, _) = p.g.bay.phys.pose(body)
+    assert (after.x - before.x).abs() < 0.02 && (after.z - before.z).abs() < 0.02
+    assert !p.w.shown(p.g.boards.target) && p.g.boards.bonus == bonus
+    let car = p.g.bay.car_at()
+    p.point(car.add(at(0.0, 0.62, 0.0)), true)
+    p.run(32)
+    assert p.g.bay.arms[0].grip == .Body && p.g.bay.arms[1].grip == .Body
+    p.point(at(0.0, 1.25, -7.5), true)
+    p.run(70)
+    assert p.g.bay.milling()
+    p.point(spot, false)
+    p.run(690)
+    assert p.g.shift.cars == 1 && p.g.shift.orders == 1 && p.g.bay.tally.mishaps == 0
+}
+
+test "a deliberate flick still throws a part into the mill from across the floor" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.run(35)
+    let door = p.w.pos(p.g.bay.wreck[0].flaps[1].entity)
+    p.point(door, true)
+    p.run(26)
+    p.point(at(1.8, -0.1, -3.2), true)
+    p.run(80)
+    assert p.g.bay.carries()
+    let mouth = at(0.0, 1.4, -7.5)
+    p.point(mouth, true)
+    p.run(4)
+    let id = p.g.bay.wreck[0].pieces[1].body
+    let (from, _) = p.g.bay.phys.pose(id)
+    assert p.g.bay.phys.held(id) && from.z > -4.5
+    p.point(mouth, false)
+    p.run(1)
+    assert !p.g.bay.phys.held(id) && p.g.bay.phys.velocity(id).z < -4.0
+    p.run(85)
+    assert p.g.bay.tally.fed == 1 && p.g.bay.tally.fed_of[bxr.workshop.DOOR] == 1
+}
+
+test "a paid glass order can still point to the bonnet and then a jamming engine" {
+    let p = driver(bxr.abi.MODE_FLAT)
+    p.g.shift.job = job(4, 22)
+    p.g.bay.reset = true
+    p.run(35)
+    assert p.g.shift.job.order == .Glass && p.g.shift.job.make.jams
+    for _ in 0..4u64 { p.click(p.w.pos(p.g.boards.target)) }
+    assert p.g.shift.orders == 1 && p.g.shift.state == .Done
+    let before = std.perf.heap_allocs()
+    for k in [bxr.workshop.LID, bxr.workshop.MOTOR] {
+        assert p.w.shown(p.g.boards.target)
+        p.point(p.w.pos(p.g.boards.target), true)
+        p.run(25)
+        assert p.g.bay.mouse.on == .Fixed(k)
+        let aside = p.w.pos(metal(p.g.bay, k)).add(at(-1.3, 0.9, 0.0))
+        p.point(aside, true)
+        p.run(80)
+        p.point(aside, false)
+        p.run(22)
+    }
+    assert !p.g.bay.has(bxr.workshop.ENGINE) && !p.w.shown(p.g.boards.target)
+    assert p.g.shift.orders == 1 && std.perf.heap_allocs() == before
+}
