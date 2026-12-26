@@ -1,6 +1,4 @@
-/// Five things to do with a medal in them, besides the race: a lap against the clock, a jump, a demolition,
-/// and rings to fly through by helicopter and by plane. Each brings its own ground. What stood on the plain
-/// before is put away meanwhile, and comes back when they are done.
+/// The six medal courses. What stood on the plain is put away until they are done.
 namespace playground
 
 pub const RACE: u64 = 0
@@ -41,10 +39,9 @@ pub struct Trial {
     next: Option<u64> = .None
     pub clock: f32 = 0.0
     pub score: f32 = 0.0
-    /// Seconds since it was over.
-    over: f32 = 0.0
-    /// The numbers of the things that belong to it, and the one to sit in.
-    own: Vec<u32> = []
+    /// A return to the track waits for the same fade as a change of course.
+    recover: bool = false
+    lost: f32 = 0.0
     mount: u32 = 0
     /// What was put away, and the rest of how the plain was.
     away: Vec<Was> = []
@@ -54,6 +51,7 @@ pub struct Trial {
     ways: Vec<math.Vec3> = []
     met: [bool; 12] = [false; 12]
     ring: u64 = 0
+    missed: u64 = 0
     push: f32 = 0.0
     flying: bool = false
     told: i64 = -1
@@ -87,6 +85,9 @@ struct Before {
     gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
     wind: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     blaster: bool = false
+    hits: u32 = 0
+    bow: bool = false
+    laps: u32 = 3
     best: f32 = 0.0
     feet: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
     yaw: f32 = 0.0
@@ -190,8 +191,10 @@ fn Trial.recall(mut t: Trial, w: bxr.World) {
 
 pub fn Trial.on(t: Trial) -> bool { t.phase != .Off }
 
+fn Trial.on_road(t: Trial) -> bool { t.on() && t.phase != .Done && (t.which == RACE || t.which == LAP) }
+
 /// Whether it asks for the view to go dark.
-fn Trial.wants_dark(t: Trial) -> bool { t.next.is_some() }
+fn Trial.wants_dark(t: Trial) -> bool { t.next.is_some() || t.recover }
 
 /// One of them by its name, or by part of it.
 fn play_named(name: str) -> Option<u64> {
@@ -203,7 +206,6 @@ fn play_named(name: str) -> Option<u64> {
 
 /// Starts one of them, or starts it again.
 fn Game.play(mut g: Game, mut w: bxr.World, which: u64) -> str {
-    if which == RACE { return g.lay(mut w, parse_order("{\"race\":true}")) }
     g.trial.next = .Some(which)
     "${PLAY_NAMES[which]} is being set out: ${PLAY_HOW[which]}. ${next_goal(which, g.trial.medals[which])}"
 }
@@ -211,33 +213,53 @@ fn Game.play(mut g: Game, mut w: bxr.World, which: u64) -> str {
 /// Ends it at once and puts everything back, for an order that needs the plain as it was.
 fn Game.end_trial(mut g: Game, mut w: bxr.World) {
     g.trial.next = .None
+    g.trial.recover = false
     if !g.trial.on() { return }
+    let rig = w.rig
+    let head = rig.to_room(g.eye)
     g.clear_trial(mut w)
     let all = std.mem.take(mut g.trial.away)
-    let marks = g.undo.steps.len()
     g.put_back(mut w, all)
-    g.undo.steps.truncate(marks)
     let b = g.trial.was
     g.track.race.best = b.best
     g.land.depth = b.water
     g.yard.phys.gravity = b.gravity
     g.yard.wind = b.wind
     g.blaster.on = b.blaster
+    g.blaster.hits = b.hits
+    g.bow.carry(mut w, b.bow)
+    g.contest.laps = b.laps
     g.newest = b.newest
     g.flood()
-    if g.ride.busy() { g.ride.leave(mut w, mut g.yard, g.eye) }
-    g.ride.falling = false
-    let rig = w.rig
     rig.stand(g.eye, b.feet, b.yaw)
     w.rig = rig
+    g.eye = rig.to_world(head)
 }
 
-/// Takes its own things and marks away, and nothing else.
+/// A shell still in the air must never land in the next course or on somebody's creation.
+priv fn Game.clear_ground(mut g: Game, mut w: bxr.World) {
+    if g.ride.busy() { g.ride.leave(mut w, mut g.yard, g.eye) }
+    g.ride.falling = false
+    g.contest.stop(mut w)
+    g.results.hide(mut w)
+    g.result_in = 0.0
+    g.trial.recover = false
+    g.trial.party = 0.0
+    g.fuses.clear()
+    g.blaster.shots.clear()
+    g.blaster.hits = 0
+    g.blaster.wait = 0.0
+    g.bow.put_away(mut w)
+    g.yard.clear(mut w)
+    if g.track.shown {
+        let changed = g.changed_at
+        g.clear_track(mut w)
+        g.changed_at = changed
+    }
+}
+
 priv fn Game.clear_trial(mut g: Game, mut w: bxr.World) {
-    if g.ride.thing is .Some(id) { for o in g.trial.own { if o == id { g.ride.leave(mut w, mut g.yard, g.eye); break } } }
-    for k in 0..g.trial.own.len() { if g.yard.find(g.trial.own[k]) is .Some(i) { g.yard.remove(mut w, i) } }
-    if g.trial.which == LAP { g.clear_track(mut w) }
-    g.trial.own.clear()
+    g.clear_ground(mut w)
     g.trial.homes.clear()
     g.trial.spots.clear()
     g.trial.ways.clear()
@@ -250,12 +272,12 @@ priv fn Game.clear_trial(mut g: Game, mut w: bxr.World) {
 
 /// Builds one thing that belongs to the trial.
 @inline(never)
-priv fn Game.stage(mut g: Game, mut w: bxr.World, order: str) -> u32 {
+fn Game.stage(mut g: Game, mut w: bxr.World, order: str) -> u32 {
     let had = g.newest
     g.newest = 0
     let _ = g.build(mut w, parse_order(order))
     let id = g.newest
-    if id == 0 { g.newest = had } else { g.trial.own.push(id) }
+    if id == 0 { g.newest = had }
     id
 }
 
@@ -263,20 +285,29 @@ priv fn Game.stage(mut g: Game, mut w: bxr.World, order: str) -> u32 {
 fn Game.set_out(mut g: Game, mut w: bxr.World, which: u64) {
     if which == HOME { g.end_trial(mut w); return }
     let here = g.eye
-    let marks = g.undo.steps.len()
+    let again = g.trial.on() && g.trial.which == which
+    let view = if again { g.ride.look } else { Look.Seat }
     if g.trial.on() { g.clear_trial(mut w) } else {
-        g.fold_welcome(mut w)
+        // Come back beside a parked car rather than inside it or at the height of an aircraft.
+        let home = here
+        if g.ride.riding() {
+            let head = w.rig.to_room(here)
+            g.ride.leave(mut w, mut g.yard, here)
+            home = w.rig.to_world(head)
+        }
+        let floor = if g.ride.falling { floor_under(g.yard, home.pos) } else { w.rig.pos.y }
         g.trial.was = Before {
-            water: g.land.depth, gravity: g.yard.phys.gravity, wind: g.yard.wind, blaster: g.blaster.on, best: g.track.race.best
-            feet: math.Vec3.new(here.pos.x, w.rig.pos.y, here.pos.z), yaw: bxr.input.heading(here), newest: g.newest
+            water: g.land.depth, gravity: g.yard.phys.gravity, wind: g.yard.wind, blaster: g.blaster.on, hits: g.blaster.hits, bow: g.bow.on
+            best: g.track.race.best, laps: g.contest.laps
+            feet: math.Vec3.new(home.pos.x, floor, home.pos.z), yaw: bxr.input.heading(home), newest: g.newest
         }
         let gone: Vec<Was> = []
         if g.track.shown { gone.push(Was { id: TRACK_ID, source: g.track.source.clone(), pos: math.Vec3.ZERO, yaw: 0.0 }) }
-        while g.yard.things.len() > 0 { gone.push(g.take_away(mut w, g.yard.things.len() - 1)) }
-        g.contest.stop(mut w)
-        g.clear_track(mut w)
+        for t in g.yard.things { gone.push(remember(t)) }
         g.trial.away = move gone
+        g.clear_ground(mut w)
     }
+    if !again && which == RACE { g.contest.laps = 3 }
     g.yard.phys.gravity = math.Vec3.new(0.0, -9.81, 0.0)
     g.yard.wind = math.Vec3.ZERO
     g.land.depth = 0.0
@@ -289,27 +320,33 @@ fn Game.set_out(mut g: Game, mut w: bxr.World, which: u64) {
     g.trial.phase = .Ready
     g.trial.clock = 0.0
     g.trial.score = 0.0
-    g.trial.over = 0.0
+    g.trial.medal = 0
+    g.trial.record = false
+    g.trial.lost = 0.0
+    g.trial.count = 0.0
+    g.trial.from = math.Vec3.ZERO
     g.trial.ring = 0
+    g.trial.missed = 0
     g.trial.push = 0.0
     g.trial.flying = false
     g.trial.told = -1
     g.trial.met = [false; 12]
     match which {
+        RACE => g.set_race(mut w)
         LAP => g.set_lap(mut w)
         JUMP => g.set_jump(mut w)
         SMASH => g.set_smash(mut w)
         _ => g.set_rings(mut w, which)
     }
     g.quiet = false
-    g.undo.steps.truncate(marks)
     g.eye = here
     g.newest = g.trial.mount
     g.ride.thing = .None
-    g.ride.look = .Seat
+    g.ride.look = view
     g.ride.board(g.trial.mount)
     let goal = next_goal(which, g.trial.medals[which])
-    g.contest.say(mut w, PLAY_NAMES[which], "${PLAY_HOW[which]}${if goal == "" { "" } else { "\n$goal" }}", 6.0)
+    let how = if which == RACE && g.contest.laps != 3 { "${g.contest.laps} lap${if g.contest.laps == 1 { "" } else { "s" }} against five rivals" } else { PLAY_HOW[which] }
+    g.contest.say(mut w, PLAY_NAMES[which], "$how${if goal == "" { "" } else { "\n$goal" }}", 6.0)
 }
 
 priv fn Game.set_lap(mut g: Game, mut w: bxr.World) {
@@ -349,6 +386,7 @@ priv fn Game.set_jump(mut g: Game, mut w: bxr.World) {
 
 priv fn Game.set_smash(mut g: Game, mut w: bxr.World) {
     g.trial.mount = g.stage(mut w, "{\"from\":\"tank\",\"at\":[0,0],\"turn\":0}")
+    if g.yard.find(g.trial.mount) is .Some(i) { g.yard.things[i].hold = true }
     for at in ["[-9,-34]", "[2,-46]", "[13,-36]"] { let _ = g.stage(mut w, "{\"from\":\"tower\",\"scale\":1.8,\"at\":$at,\"turn\":20}") }
     for at in ["[-14,-52]", "[12,-60]"] { let _ = g.stage(mut w, "{\"from\":\"wall\",\"scale\":1.7,\"at\":$at,\"turn\":0}") }
     for at in ["[-7.2,-33]", "[3.8,-45]", "[11.2,-35]", "[-12,-50.6]", "[-16.4,-50.6]", "[10,-58.4]", "[14.4,-58.4]"] { let _ = g.stage(mut w, "{\"from\":\"powder barrel\",\"scale\":1.25,\"at\":$at}") }
@@ -383,13 +421,34 @@ priv fn Game.set_rings(mut g: Game, mut w: bxr.World, which: u64) {
 
 /// One frame of whichever is on.
 fn Game.run_trial(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
-    if g.trial.next is .Some(k) { if g.loco.shade.dark() >= 0.99 { g.trial.next = .None; g.set_out(mut w, k) } }
+    if g.trial.next is .Some(k) {
+        if g.loco.shade.dark() >= 0.99 { g.trial.next = .None; g.set_out(mut w, k) }
+        return
+    }
     g.celebrate(mut w, f, dt)
-    if !g.trial.on() || dt <= 0.0 { return }
-    if g.trial.phase == .Done { g.trial.over += dt }
+    if !g.trial.on() || g.trial.phase == .Done || dt <= 0.0 { return }
     let .Some(i) = g.yard.find(g.trial.mount) else { return }
     if g.yard.things[i].bodies.is_empty() { return }
-    let now = g.yard.things[i].pos.add(g.yard.things[i].rot.mul_vec3(g.yard.things[i].middle))
+    let now = if g.trial.which == JUMP { g.yard.things[i].pos } else { g.yard.things[i].pos.add(g.yard.things[i].rot.mul_vec3(g.yard.things[i].middle)) }
+    let aboard = g.ride.thing == .Some(g.trial.mount)
+    if g.trial.on_road() {
+        g.follow_course(mut w, i, f, dt)
+        return
+    }
+    if !aboard && g.trial.which != SMASH {
+        g.trial.from = now
+        g.trial.flying = false
+        if g.trial.phase == .Go { g.trial.clock += dt }
+        w.set_shown(g.trial.arrow, false)
+        return
+    }
+    let far = match g.trial.which {
+        JUMP => !g.trial.flying && (now.x.abs() > 20.0 || now.z > 18.0)
+        SMASH => now.distance_sq(math.Vec3.new(0.0, 0.0, -35.0)) > 10000.0
+        RINGS | AIR => now.distance(g.trial.spots[g.trial.ring]) > (if g.trial.which == AIR { 420.0 } else { 150.0 })
+        _ => false
+    }
+    g.off_course(mut w, f, far && aboard, dt)
     match g.trial.which {
         JUMP => g.run_jump(mut w, i, dt)
         SMASH => g.run_smash(mut w, i, dt)
@@ -397,6 +456,39 @@ fn Game.run_trial(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         _ => {}
     }
     g.trial.from = now
+}
+
+/// The clock keeps running. Put them back only if they ask, while the screen is dark.
+priv fn Game.follow_course(mut g: Game, mut w: bxr.World, i: u64, f: bxr.input.Frame, dt: f32) {
+    let along = g.track.race.along
+    let lost = g.track.race.lost
+    if g.trial.which == RACE {
+        if g.contest.stage == .Race { g.trial.phase = .Go }
+        let .Some(k) = g.contest.racer(g.trial.mount) else { return }
+        along = g.contest.racers[k].gone
+        lost = g.contest.racers[k].lost
+    } else if along < 0.0 { along = -8.0 }
+    if g.trial.recover {
+        if g.loco.shade.dark() < 0.99 { return }
+        g.trial.recover = false
+        g.ride.fresh = true
+        g.yard.set_on_road(i, along)
+        g.contest.say(mut w, "", "Back on track", 1.2)
+        lost = false
+    }
+    g.off_course(mut w, f, lost && g.ride.riding(), dt)
+}
+
+priv fn Game.off_course(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, lost: bool, dt: f32) {
+    if !lost { g.trial.lost = 0.0; return }
+    g.trial.lost += dt
+    if g.trial.lost >= 0.65 && g.trial.lost - dt < 0.65 {
+        let road = g.trial.on_road()
+        let how = if f.mode == bxr.abi.MODE_FLAT { if road { "Reset to return to the track" } else { "Reset to try again" } }
+            else if road { "Ride menu: Back to track" } else { "Ride menu: Start this again" }
+        g.contest.say(mut w, "Off course", how, 4.0)
+        w.sound_near(bxr.abi.SND_FAIL, 0.5, 0.8)
+    }
 }
 
 /// A lap of the time trial is over.
@@ -415,12 +507,14 @@ priv fn Game.run_jump(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     g.trial.clock += dt
     for k in 0..STRIPS {
         let at = g.trial.spots[k]
-        if g.trial.met[k] || (p.x - at.x).abs() > 1.9 || (p.z - at.z).abs() > 2.6 { continue }
+        if g.trial.met[k] || p.z >= g.trial.from.z || p.y > 1.0 || (p.x - at.x).abs() > 1.9 || (p.z - at.z).abs() > 2.6 { continue }
         g.trial.met[k] = true
         g.trial.push = 0.5
         w.set_color(g.trial.strips[k], bxr.rgba(1.0, 0.95, 0.80, 1.0))
         w.sound_near(bxr.abi.SND_WHOOSH, 0.9, 0.8 + 0.18 * g.trial.ring.to_f32())
         g.trial.ring += 1
+        let cue = if k == 0 { "Next strip to the left" } else if k == 1 { "Next strip in the middle" } else if k == 2 { "Next strip to the right" } else { "Aim for the ramp" }
+        g.contest.say(mut w, "", "Boost ${g.trial.ring}/$STRIPS   $cue", 0.9)
         for h in 0..2u32 { w.haptic(h, 0.8, 160.0) }
         for n in 0..5u64 { g.dust.flame(p.add(math.Vec3.new(n.to_f32() * 0.3 - 0.6, 0.25, 2.0)), math.Vec3.new(0.0, 0.0, -10.0), 0.45) }
     }
@@ -430,7 +524,7 @@ priv fn Game.run_jump(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     }
     let gone = LIP_Z - p.z
     if !g.trial.flying {
-        if gone > -1.0 && gone < 9.0 && p.y > 1.4 && !g.yard.things[i].grounded { g.trial.flying = true; w.sound_near(bxr.abi.SND_WHOOSH, 0.8, 0.55) }
+        if gone > -1.0 && gone < 9.0 && p.x.abs() < 6.5 && p.z < g.trial.from.z && p.y > 1.4 && !g.yard.things[i].grounded { g.trial.flying = true; w.sound_near(bxr.abi.SND_WHOOSH, 0.8, 0.55) }
         else if gone > 14.0 { g.finish_trial(mut w, 0.0) }
         return
     }
@@ -448,10 +542,11 @@ priv fn Game.run_smash(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     if g.trial.homes.is_empty() {
         // Everything has grown and stands.
         for t in g.yard.things { if t.age < 1.8 { return } }
-        for id in g.trial.own { if id != g.trial.mount { if g.yard.find(id) is .Some(n) {
-            if is_powder(g.yard.things[n].name) { continue }
-            for b in 0..g.yard.things[n].bodies.len() { g.trial.homes.push(Piece { thing: id, body: b, at: g.yard.phys.center(g.yard.things[n].bodies[b]) }) }
-        } } }
+        for t in g.yard.things {
+            if t.id == g.trial.mount || is_powder(t.name) { continue }
+            for b in 0..t.bodies.len() { g.trial.homes.push(Piece { thing: t.id, body: b, at: g.yard.phys.center(t.bodies[b]) }) }
+        }
+        g.yard.things[i].hold = false
         return
     }
     if g.trial.phase == .Ready {
@@ -461,7 +556,6 @@ priv fn Game.run_smash(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
     }
     let was = g.trial.clock
     g.trial.clock += dt
-    if g.trial.phase == .Done { return }
     let left = SMASH_TIME - g.trial.clock
     // The last five seconds are counted aloud.
     if left < 5.0 && std.f32.floor(left) != std.f32.floor(SMASH_TIME - was) { w.sound_near(bxr.abi.SND_CHIME, 0.5, 0.75) }
@@ -473,17 +567,60 @@ priv fn Game.run_smash(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
         let .Some(n) = g.yard.find(h.thing) else { down += 1; continue }
         if h.body < g.yard.things[n].bodies.len() && g.yard.phys.center(g.yard.things[n].bodies[h.body]).distance_sq(h.at) > 0.6 { down += 1 }
     }
+    let was_down = g.trial.score
     g.trial.score = 100.0 * down.to_f32() / g.trial.homes.len().to_f32()
     if down == g.trial.homes.len() { g.finish_trial(mut w, 100.0 + std.f32.max(left, 0.0)) }
     else if left <= 0.0 { g.finish_trial(mut w, g.trial.score) }
+    else if medal_for(SMASH, g.trial.score) > medal_for(SMASH, was_down) {
+        let medal = medal_for(SMASH, g.trial.score)
+        g.contest.say(mut w, "", "${MEDALS[medal.to_u64()]}    ${next_goal(SMASH, medal)}", 2.0)
+        w.sound_near(bxr.abi.SND_CHIME, 0.7, 1.2)
+    }
+}
+
+/// Intersect the flight path with the ring itself. The end of a long frame can be on either
+/// side of the rim even when the crossing was clean.
+priv fn Game.cross_ring(mut g: Game, mut w: bxr.World, now: math.Vec3, wide: f32) {
+    let next = g.trial.ring
+    let n = g.trial.spots.len()
+    let at = g.trial.spots[next]
+    let way = g.trial.ways[next]
+    let a = g.trial.from.sub(at).dot(way)
+    let b = now.sub(at).dot(way)
+    if !((a < 0.0 && b >= 0.0) || (a > 0.0 && b <= 0.0)) { return }
+    let distance = g.trial.from.lerp(now, a / (a - b)).distance(at)
+    let missed = distance > wide * 1.05
+    if missed && (a > 0.0 || distance >= wide * 5.0) { return }
+    g.trial.ring += 1
+    if missed {
+        g.trial.clock += MISSED
+        g.trial.missed += 1
+        w.sound_near(bxr.abi.SND_FAIL, 0.6, 1.0)
+        for h in 0..2u32 { w.haptic(h, 0.4, 120.0) }
+        g.contest.say(mut w, "Missed", "+${MISSED.to_u32()} seconds", 1.4)
+    } else {
+        w.sound_near(bxr.abi.SND_CHIME, 0.8, 0.8 + 0.09 * next.to_f32())
+        for h in 0..2u32 { w.haptic(h, 0.6, 60.0) }
+        if g.trial.ring < n { g.contest.say(mut w, "", "Ring ${g.trial.ring}/$n    ${lap_time(g.trial.clock)}", 1.0) }
+        let side = way.cross(math.Vec3.Y)
+        for k in 0..10u64 {
+            let turn = k.to_f32() * 0.628
+            g.dust.star(at.add(side.scale(std.f32.cos(turn) * wide)).add(math.Vec3.Y.scale(std.f32.sin(turn) * wide)), math.Vec3.new(1.0, 0.7, 0.2), wide * 0.4, 1)
+        }
+    }
+    if g.trial.ring == n { g.finish_trial(mut w, g.trial.clock) }
 }
 
 priv fn Game.run_rings(mut g: Game, mut w: bxr.World, i: u64, now: math.Vec3, f: bxr.input.Frame, dt: f32) {
     let wide = HOOP_WIDE[g.trial.which - RINGS]
     let n = g.trial.spots.len()
-    let next = g.trial.ring
     if g.trial.phase == .Ready && (g.yard.things[i].height > 0.5 || g.yard.things[i].speed > 3.0) { g.trial.phase = .Go }
-    if g.trial.phase == .Go { g.trial.clock += dt; g.trial.score = g.trial.clock }
+    if g.trial.phase == .Go {
+        g.trial.clock += dt
+        g.cross_ring(mut w, now, wide)
+        g.trial.score = g.trial.clock
+    }
+    let next = g.trial.ring
     let pulse = 0.75 + 0.25 * std.f32.sin(g.clock * 5.0)
     for k in 0..HOOPS {
         let e = g.trial.hoops[k]
@@ -497,29 +634,7 @@ priv fn Game.run_rings(mut g: Game, mut w: bxr.World, i: u64, now: math.Vec3, f:
         w.set_color(e, if k == next { bxr.rgba(1.0 * pulse, 0.56 * pulse, 0.05, 1.0) } else if k == next + 1 { bxr.rgba(0.50, 0.42, 0.34, 1.0) } else { bxr.rgba(0.20, 0.17, 0.16, 1.0) })
     }
     if g.trial.phase != .Go || next >= n { w.set_shown(g.trial.arrow, false); return }
-    // Through it, from either side.
     let at = g.trial.spots[next]
-    let way = g.trial.ways[next]
-    let a = g.trial.from.sub(at).dot(way)
-    let b = now.sub(at).dot(way)
-    if a < 0.0 && b >= 0.0 && now.distance(at) >= wide * 1.05 && now.distance(at) < wide * 5.0 {
-        g.trial.ring += 1
-        g.trial.clock += MISSED
-        w.sound_near(bxr.abi.SND_FAIL, 0.6, 1.0)
-        for h in 0..2u32 { w.haptic(h, 0.4, 120.0) }
-        g.contest.say(mut w, "Missed", "${MISSED.to_u32()} seconds more", 1.4)
-        if g.trial.ring >= n { w.set_shown(g.trial.arrow, false); g.finish_trial(mut w, g.trial.clock); return }
-    } else if a * b <= 0.0 && now.distance(at) < wide * 1.05 {
-        g.trial.ring += 1
-        w.sound_near(bxr.abi.SND_CHIME, 0.8, 0.8 + 0.09 * next.to_f32())
-        for h in 0..2u32 { w.haptic(h, 0.6, 60.0) }
-        for k in 0..10u64 {
-            let turn = k.to_f32() * 0.628
-            let side = way.cross(math.Vec3.Y)
-            g.dust.star(at.add(side.scale(std.f32.cos(turn) * wide)).add(math.Vec3.Y.scale(std.f32.sin(turn) * wide)), math.Vec3.new(1.0, 0.7, 0.2), wide * 0.4, 1)
-        }
-        if g.trial.ring >= n { w.set_shown(g.trial.arrow, false); g.finish_trial(mut w, g.trial.clock); return }
-    }
     // An arrow over the windscreen points at it, for when it is out of sight.
     let look = f.head.rot.mul_vec3(math.Vec3.NEG_Z)
     let to = at.sub(f.head.pos).normalize_or_zero()
@@ -538,11 +653,13 @@ priv fn Game.run_rings(mut g: Game, mut w: bxr.World, i: u64, now: math.Vec3, f:
 priv fn Game.finish_trial(mut g: Game, mut w: bxr.World, score: f32) {
     let which = g.trial.which
     g.trial.phase = .Done
-    g.trial.over = 0.0
+    g.result_in = 2.6
     g.trial.score = score
     let medal = g.trial.award(mut w, which, score)
     let words = if which == JUMP && score <= 0.0 { "Missed the ramp" } else { score_words(which, score) }
-    g.contest.say(mut w, words, "${if medal > 0 { "${MEDALS[medal.to_u64()]}!" } else { next_goal(which, 0) }}", 3.2)
+    let praise = if medal > 0 { "${MEDALS[medal.to_u64()]}!" } else { next_goal(which, 0) }
+    if g.trial.missed > 0 { praise.push("\n${g.trial.missed} missed   +${g.trial.missed * MISSED.to_u64()} seconds") }
+    g.contest.say(mut w, words, praise, 3.2)
     g.cheer(mut w, medal)
 }
 
@@ -574,7 +691,7 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f3
 fn Trial.words(t: Trial) -> str {
     if t.phase == .Off || t.which == LAP || t.which == RACE { return "" }
     match t.which {
-        SMASH => if t.phase == .Ready { "75 seconds\nstart when you like" } else { "${std.f32.floor(t.score).to_u32()}% down\n${std.f32.max(std.f32.ceil(SMASH_TIME - t.clock), 0.0).to_u32()} s left" }
+        SMASH => if t.homes.is_empty() { "Setting up" } else if t.phase == .Ready { "75 seconds\nDrive or fire" } else { "${std.f32.floor(std.f32.min(t.score, 100.0)).to_u32()}% down\n${std.f32.max(std.f32.ceil(SMASH_TIME - t.clock), 0.0).to_u32()} s left" }
         JUMP => "strips ${t.ring}/$STRIPS${if t.best[JUMP] > 0.0 { "\nbest ${score_words(JUMP, t.best[JUMP])}" } else { "" }}"
         _ => "ring ${std.num.min(t.ring + 1, t.spots.len())}/${t.spots.len()}\n${lap_time(std.f32.floor(t.clock * 10.0) / 10.0)}"
     }

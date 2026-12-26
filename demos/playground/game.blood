@@ -133,7 +133,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         }
     }
     // What was put out for the plain is too large for a room, and the other way about.
-    if g.hello.fresh() && g.hello.small != (f.mode == bxr.abi.MODE_AR) { g.fold_welcome(mut w); g.eye = f.head; g.welcome_in(mut w, f.mode == bxr.abi.MODE_AR) }
+    if !g.trial.on() && g.hello.fresh() && g.hello.small != (f.mode == bxr.abi.MODE_AR) { g.fold_welcome(mut w); g.eye = f.head; g.welcome_in(mut w, f.mode == bxr.abi.MODE_AR) }
     g.clock += f.dt
     g.eye = f.head
     let dt = std.f32.min(f.dt, 0.05)
@@ -168,7 +168,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if g.ride.busy() { if g.menu.open { g.shut_menu(mut w) }; g.ride.leave(mut w, mut g.yard, f.head) }
         else if g.nearest_seat(14.0) is .Some(i) { g.ride.board(g.yard.things[i].id) }
     }
-    if flat && (keys & bxr.abi.KEY_R) != 0 { g.upright(mut w) }
+    if flat && (keys & bxr.abi.KEY_R) != 0 && !g.dims() { g.reset_ride(mut w) }
 
     for i in 0..g.yard.things.len() { for k in 0..g.yard.things[i].touched.len() { g.yard.things[i].touched[k] = 0.0 } }
     let sliding = false
@@ -201,10 +201,17 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 
     //+agent
-    // What wears a model is a thing of the yard's.
-    g.worn.clear()
-    for i in 0..g.yard.things.len() { if g.yard.things[i].worn() is .Some(e) { g.worn.push(e) } }
-    g.guests.follow(mut w, mut g.yard.phys, g.worn)
+    // A model worn by a vehicle already has a body. In a challenge every guest stays
+    // out of the physics, including a builder's loose models in the tank's path.
+    if !g.trial.on() || g.guests.count() > 0 {
+        g.worn.clear()
+        if g.trial.on() {
+            for guest in w.guests { g.worn.push(guest.e) }
+        } else {
+            for t in g.yard.things { if t.worn() is .Some(e) { g.worn.push(e) } }
+        }
+        g.guests.follow(mut w, mut g.yard.phys, g.worn)
+    }
     //-agent
     g.use_blaster(mut w, actors, f, dt)
     g.chute.hang(mut w, g.ride, f.head.pos)
@@ -229,7 +236,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let light = w.env.sun_color.scale(0.22).add(w.env.sky_horizon.scale(0.8)).add(math.Vec3.splat(0.06))
     g.dust.step(mut w, f.head.pos, light, g.yard.wind, dt)
     g.noise.step(mut w, g.yard, f.head.pos, dt)
-    g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, g.trial, f)
+    g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, g.trial, f, g.results.open)
 
     // Kept a little after the last change, once, or now if they are about to leave.
     let now = w.must_save()
@@ -245,7 +252,7 @@ priv fn Game.time_lap(mut g: Game, mut w: bxr.World, dt: f32) {
     let .Some(id) = g.ride.thing else { g.track.race.on = false; g.track.race.along = -1.0; bxr.craft.carry_wisps(mut w, g.track.wisps, math.Vec3.ZERO, math.Quat.IDENTITY, false); return }
     let .Some(i) = g.yard.find(id) else { return }
     let best = g.track.race.best
-    if g.track.race.follow(g.track.road, g.yard.things[i].pos, g.yard.things[i].rot, g.yard.things[i].source, dt) {
+    if g.track.race.follow(g.track.road, g.yard.things[i].pos, g.yard.things[i].rot, g.yard.things[i].source, dt, g.trial.on()) {
         w.sound_near(bxr.abi.SND_CHIME, 0.6, if g.track.race.best != best { 1.3 } else { 0.9 })
         if g.trial.on() && g.trial.which == LAP { g.lap_done(mut w) }
     }
@@ -279,7 +286,6 @@ fn Game.use_menu(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2],
             flying = !t.grounded && t.height > 1.5
         } }
         g.results.hide(mut w)
-        g.result_in = 0.0
         g.menu.seen = true
         g.menu.toggle(mut w, f.head, f.rig, g.ride.riding(), flying, g.trial)
     }
@@ -303,7 +309,11 @@ fn Game.use_menu(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2],
             .Clear => g.obey(mut w, "world {\"remove\":\"all\"}")
             .Out => { g.shut_menu(mut w); g.ride.leave(mut w, mut g.yard, f.head); "" }
             .View => { g.ride.look = if g.ride.look == .Seat { .Behind } else { .Seat }; "" }
-            .Upright => { g.upright(mut w); if !flat { g.ride.center(f) }; "" }
+            .Upright => {
+                if g.trial.on_road() { g.reset_ride(mut w); g.shut_menu(mut w) } else { g.upright(mut w) }
+                if !flat { g.ride.center(f) }
+                ""
+            }
             .Time(hour) => { g.land.goal = hour; g.changed_at = g.clock; "" }
             .Calm(share) => { g.ride.calm = share; "" }
             .None => ""
@@ -327,17 +337,28 @@ fn Game.shut_menu(mut g: Game, mut w: bxr.World) {
 /// The panel with the medal: it comes a moment after the end, and leads on.
 priv fn Game.use_results(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame) {
     let race = g.contest.stage == .Over
-    if g.result_in > 0.0 { g.result_in -= f.dt; if g.result_in <= 0.0 && race && !g.menu.open && g.ride.riding() { g.results.show(mut w, f, RACE, g.trial.score_of_race, g.trial) } }
     let over = g.trial.phase == .Done
-    if over && !g.results.open && !g.menu.open && !g.dims() && g.trial.over > 2.6 && g.trial.over - f.dt <= 2.6 { g.results.show(mut w, f, g.trial.which, g.trial.score, g.trial) }
+    // Leave the result pending while the menu or a seat change owns the hands.
+    if g.result_in > 0.0 && !g.dims() && g.ride.riding() {
+        if g.result_in > f.dt { g.result_in -= f.dt }
+        else if !g.menu.open {
+            g.result_in = 0.0
+            if race { g.results.show(mut w, f, RACE, g.trial.score_of_race, g.trial) }
+            else if over { g.results.show(mut w, f, g.trial.which, g.trial.score, g.trial) }
+        }
+    }
     if !g.results.open { return }
     if g.dims() || !(over || race) || !g.ride.riding() { g.results.hide(mut w); return }
     if g.hands.use_panel(mut w, mut g.results.holder, mut g.results.panel, mut g.tracker, actors, f, [true; 2]) is .Some(e) {
         if e is .Click(id) {
             let which = g.results.which
-            if id == g.results.again { g.results.hide(mut w); let _ = g.play(mut w, which) }
+            if id == g.results.again {
+                g.results.hide(mut w)
+                if which == RACE && !g.trial.on() { let _ = g.line_up(mut w); g.ride.fresh = true }
+                else { let _ = g.play(mut w, which) }
+            }
             else if id == g.results.next { g.results.hide(mut w); if !g.menu.open { g.menu.toggle(mut w, f.head, f.rig, true, true, g.trial); g.menu.turn_to(mut w, PAGE_PLAY) } }
-            else if id == g.results.done { g.results.hide(mut w); if which != RACE { g.trial.next = .Some(HOME) } }
+            else if id == g.results.done { g.results.hide(mut w); if g.trial.on() { g.trial.next = .Some(HOME) } }
         }
     }
     g.results.step(mut w, f)
@@ -348,8 +369,10 @@ priv fn Game.use_results(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Ac
 priv fn Game.tell_how(mut g: Game, mut w: bxr.World, i: u64, flat: bool) {
     // During a trial its own words come first. Before a race there is time to read while the seconds are counted.
     let waits = g.contest.stage == .Grid || g.contest.stage == .Count
-    let when: f32 = if g.trial.on() { 6.2 } else if waits { 0.2 } else { 0.6 }
+    if g.trial.phase == .Done || g.dims() || g.trial.lost > 0.0 || (g.trial.which == JUMP && g.trial.phase == .Go) { return }
+    let when: f32 = if waits { 0.2 } else if g.trial.on() { 6.2 } else { 0.6 }
     if g.ride.since < when { return }
+    if g.trial.on() && !waits && g.contest.stays > 0.0 { return }
     let bare = !flat && (g.tracker.hands[0].source == .Hand || g.tracker.hands[1].source == .Hand)
     if g.ride.told && (bare == g.ride.bare || !(g.tracker.hands[0].tracked || g.tracker.hands[1].tracked)) { return }
     g.ride.told = true
@@ -362,6 +385,21 @@ priv fn Game.tell_how(mut g: Game, mut w: bxr.World, i: u64, flat: bool) {
     g.hello.told[k] += 1
     if waits { g.contest.how = words.clone() }
     g.contest.say(mut w, "", words, 7.0)
+}
+
+/// A race keeps the distance earned. A jump or a flight needs another run-up.
+fn Game.reset_ride(mut g: Game, mut w: bxr.World) {
+    if g.trial.on() {
+        if !g.ride.riding() || g.trial.phase == .Done || g.trial.which == JUMP || g.trial.which == AIR || g.trial.which == RINGS || (g.trial.which == SMASH && g.trial.lost > 0.0) {
+            let _ = g.play(mut w, g.trial.which)
+            return
+        }
+        if g.trial.on_road() {
+            if g.contest.stage != .Grid && g.contest.stage != .Count { g.trial.recover = true }
+            return
+        }
+    }
+    g.upright(mut w)
 }
 
 /// Sets what they sit in back on its wheels where it is.
@@ -420,6 +458,7 @@ priv fn Game.carry_things(mut g: Game, mut w: bxr.World, actors: [bxr.interact.A
         if !a.select.down && !a.grab.down { continue }
         let .Some(hit) = g.yard.aim(w, a.aim.pos, a.aim.forward(), 60.0) else { continue }
         let (i, part, far) = hit
+        if g.trial.on() && !g.can_board(i) { continue }
         if g.yard.things[i].bodies.is_empty() { continue }
         let near = !flat && far < 0.6
         let body = g.yard.things[i].body_of[part].to_u64()
@@ -455,6 +494,7 @@ priv fn Game.keep_carrying(mut g: Game, mut w: bxr.World, h: u64, was: Carry, a:
     let still = g.yard.phys.mass(body) <= 0.0
     // A missing hand did not tap the seat or throw what it was carrying.
     if !a.active || g.tracker.hands[h].source != c.source { g.drop_carry(h); return }
+    if g.trial.on() && (c.taken || a.aim.forward().distance(c.from) > 0.03 || c.age > 0.45) { g.drop_carry(h); return }
     c.age += f.dt
     c.moved = std.f32.max(c.moved, a.aim.forward().distance(c.from))
     if !c.taken && (c.moved > 0.03 || (c.age > 0.45 && f.mode != bxr.abi.MODE_FLAT)) { c.taken = true; w.sound(bxr.abi.SND_GRAB, g.yard.things[i].pos, 0.35, 0.8) }

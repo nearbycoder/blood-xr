@@ -50,7 +50,8 @@ pub struct Race {
     pub on: bool = false
     along: f32 = -1.0
     station: u32 = 0xffff_ffff
-    /// Thirds of the lap that have been driven through in turn.
+    lost: bool = false
+    /// Quarters of the lap that have been driven through in turn.
     passed: u32 = 0
     pub time: f32 = 0.0
     pub last: f32 = 0.0
@@ -721,18 +722,32 @@ fn Track.throw_shade(mut t: Track, mut w: bxr.World, sun: math.Vec3) {
 
 // ── The clock ──────────────────────────────────────────────────────────────────────────────────
 
+/// Signed progress across the start line, including when someone backs up.
+fn road_step(last: f32, now: f32, length: f32) -> f32 {
+    let step = now - last
+    if step > length * 0.5 { step - length } else if step < -length * 0.5 { step + length } else { step }
+}
+
+/// Allow a short trip over the verge. A return on another part of the course isn't a lap.
+const REJOIN: f32 = 12.0
+
 /// Follows a car round. True on the frame a lap ends.
-fn Race.follow(mut r: Race, road: bxr.phys.Road, pos: math.Vec3, rot: math.Quat, who: str, dt: f32) -> bool {
+fn Race.follow(mut r: Race, road: bxr.phys.Road, pos: math.Vec3, rot: math.Quat, who: str, dt: f32, trial: bool = false) -> bool {
     r.time += dt
     let found = road.find(pos, r.station)
     if found is .None { found = road.find(pos) }
-    let .Some(s) = found else { r.station = 0xffff_ffff; return false }
+    let .Some(s) = found else { r.station = 0xffff_ffff; r.lost = true; return false }
     r.station = s.station
     let was = r.along
+    r.lost = was >= 0.0 && road_step(was, s.along, road.length).abs() > REJOIN
+    if r.lost {
+        if !trial { r.on = false; r.passed = 0; r.along = s.along }
+        return false
+    }
     r.along = s.along
     let share = s.along / std.f32.max(road.length, 1.0)
     // Each quarter has to be driven through after the one before, so nobody turns round at the line.
-    let quarter = (share * 4.0).to_u32()
+    let quarter = std.num.min((share * 4.0).to_u32(), 3)
     if quarter == r.passed + 1 { r.passed = quarter }
     if r.on && r.now.len() < 6000 && r.time * 10.0 > r.now.len().to_f32() { r.now.push(Mark { pos, rot }) }
     let crossed = was > road.length * 0.8 && share < 0.2
@@ -786,13 +801,29 @@ fn lap_time(t: f32) -> str {
 fn Game.lay(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
     if !v.is_object() { return "Nothing was laid: the arguments are an object, like {\"shape\":\"oval\"} or {\"path\":\"S180 L180/60 S180 L180/60\"}." }
     let wrongs: Vec<str> = []
+    // A new lap count on the current grid is still a retry, not a new track on the home plain.
+    if g.trial.on() && g.trial.which == RACE && bxr.craft.flag_field(v, "race") {
+        let again = true
+        if v is .Object { keys, values } {
+            for k in 0..keys.len() {
+                let key: str = keys[k].clone()
+                if key != "race" && key != "laps" && key != "say" { again = false }
+            }
+        }
+        if again {
+            if bxr.craft.number_field(v, "laps") is .Some(n) { g.contest.laps = std.f32.clamp(std.f32.round(n), 1.0, 50.0).to_u32() }
+            let _ = g.play(mut w, RACE)
+            return "The race starts again. 5 rivals and ${g.contest.laps} lap${if g.contest.laps == 1 { "" } else { "s" }}."
+        }
+    }
+    if g.trial.on() && bxr.craft.flag_field(v, "remove") { return "Stop playing before removing the track." }
+    g.end_trial(mut w)
     if bxr.craft.flag_field(v, "remove") {
         if !g.track.shown { return "There is no track." }
         g.undo.steps.push([Was { id: TRACK_ID, source: g.track.source.clone(), pos: math.Vec3.ZERO, yaw: 0.0 }])
         g.clear_track(mut w)
         return "The track is gone. Undo brings it back."
     }
-    g.end_trial(mut w)
     g.fold_welcome(mut w)
     // What isn't said stays as it was.
     let order = parse_order(if g.track.source == "" { "{}" } else { g.track.source })
@@ -957,6 +988,16 @@ priv fn path_text(legs: [Leg]) -> str {
         if l.bank >= 0.0 { out.push("~${short_number(l.bank)}") }
     }
     out
+}
+
+/// Race on a copy of their track. The grid and rivals never become part of their build.
+fn Game.set_race(mut g: Game, mut w: bxr.World) {
+    let quiet: Vec<str> = []
+    for q in g.trial.away { if q.id == TRACK_ID { let _ = g.lay_as(mut w, parse_order(q.source), mut quiet); break } }
+    if !g.track.shown { let _ = g.lay_as(mut w, parse_order("{\"shape\":\"kart\",\"at\":[0,0],\"turn\":0}"), mut quiet) }
+    g.trial.mount = g.stage(mut w, "{\"from\":\"${g.usual_car()}\"}")
+    g.add_rivals(mut w, 5)
+    let _ = g.line_up(mut w)
 }
 
 /// What people drive on this track when they don't say.

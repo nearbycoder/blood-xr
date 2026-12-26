@@ -22,9 +22,9 @@ const world = document.querySelector('blood-xr');
 /** Tells the running world something. The buttons wait until there is one. */
 function ask(tool, args) {
   // Shift fires in a race and lowers a helicopter. Never show both labels for it.
-  if (args.from || args.name || args.shape || args.race || args.stop || args.remove) {
+  if (args.from || args.name || args.shape || args.stop || args.remove || args.undo) {
     document.body.classList.toggle('lifts', args.from === 'helicopter' || args.name === 'Ring flight');
-    document.body.classList.toggle('fires', Boolean(args.race));
+    document.body.classList.toggle('fires', args.name === 'Race');
   }
   world.app?.x.restore('@do', `${tool} ${JSON.stringify(args)}`);
   focus();
@@ -63,7 +63,7 @@ shelf.append(
   make('div', { className: 'grid two' }, button('Undo', () => ask('world', { undo: 1 })), button('Clear everything', shut(() => ask('world', { remove: 'all' })))),
 );
 const bar = make('nav', { id: 'bar', ariaLabel: 'Playground' },
-  button('Race', shut(() => ask('track', { race: true })), 'first'),
+  button('Race', shut(() => ask('play', { name: 'Race' })), 'first'),
   button('Drive', shut(() => ask('track', { shape: 'oval', car: 'comet hopper', ride: true }))), more,
   button('Get in or out', shut(() => tap('KeyE')), '', 'In / out'),
   button('View', shut(() => ask('world', { view: 'toggle' }))),

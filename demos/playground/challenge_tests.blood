@@ -1,0 +1,262 @@
+/// Transitions between a builder's plain and each of the medal courses.
+namespace playground
+
+test "the medal race borrows a track without saving a grid or moving a creation" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("track", "{\"shape\":\"oval\"}")
+    let _ = s.ask("build", "{\"from\":\"crane\",\"at\":[30,-20]}")
+    let _ = s.ask("build", "{\"from\":\"helicopter\",\"at\":[50,80],\"ride\":true}")
+    s.run(5.0)
+    let length = s.g.track.road.length
+    let before = s.g.kept(false)
+    let marks = s.g.undo.steps.len()
+    let _ = s.ask("play", "{\"name\":\"Race\"}")
+    s.run(2.2)
+    assert s.g.trial.on() && s.g.trial.which == RACE
+    assert s.g.find_thing("crane") is .None && s.g.find_thing("helicopter") is .None
+    assert s.g.contest.racers.len() == 6 && s.g.contest.stage == .Count
+    assert s.g.ride.thing == .Some(s.g.trial.mount) && s.g.track.road.length == length
+    let .Some(rival) = s.g.find_thing("rival 1") else { assert false; return }
+    assert !s.g.can_board(rival)
+    let _ = s.ask("world", "{\"ride\":\"rival 1\"}")
+    s.run(0.5)
+    assert s.g.ride.thing == .Some(s.g.trial.mount)
+    assert std.text.contains(s.ask("track", "{\"remove\":true}"), "Stop playing")
+    assert std.text.contains(s.ask("world", "{\"gravity\":0}"), "Stop playing")
+    assert s.g.track.shown && s.g.yard.phys.gravity.y < -9.0
+    assert s.g.kept(false) == before
+    let _ = s.ask("play", "{\"stop\":true}")
+    s.run(1.3)
+    assert !s.g.trial.on() && s.g.contest.stage == .Rest && s.g.undo.steps.len() == marks
+    assert s.g.yard.things.len() == 2 && s.g.find_thing("crane") is .Some(_) && s.g.find_thing("helicopter") is .Some(_)
+}
+
+test "a shortcut cannot finish a race and reset goes to the last stretch actually driven" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("play", "{\"name\":\"Race\"}")
+    s.run(6.0)
+    let .Some(id) = s.g.ride.thing else { assert false; return }
+    let .Some(i) = s.g.yard.find(id) else { assert false; return }
+    let .Some(r) = s.g.contest.racer(id) else { assert false; return }
+    let before = s.g.contest.racers[r].gone
+    assert s.g.contest.stage == .Race && before < 0.0
+    s.g.yard.set_on_road(i, 64.0)
+    s.run(0.6)
+    assert (s.g.contest.racers[r].gone - before).abs() < 0.5
+    s.f.desktop.keys = bxr.abi.KEY_R
+    s.run(0.8)
+    assert s.g.yard.things[i].pos.distance(s.g.track.road.at(before).pos) < 1.5
+    assert s.g.contest.racers[r].gone < 0.0 && s.g.contest.stage == .Race
+}
+
+test "touching four far apart points is no timed lap" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let _ = s.ask("track", "{\"shape\":\"oval\"}")
+    let road = s.g.track.road
+    let r = Race {}
+    for k in [0.999f32, 0.001, 0.26, 0.52, 0.78, 0.99, 0.001] {
+        let _ = r.follow(road, road.at(road.length * k).pos, math.Quat.IDENTITY, "kart", 0.04)
+    }
+    assert r.laps == 0 && r.best == 0.0
+}
+
+test "a flight is judged where it crossed the ring and not where the frame ended" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, AIR)
+    s.run(2.0)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    let at = s.g.trial.spots[0]
+    let way = s.g.trial.ways[0]
+    let edge = at.add(math.Vec3.Y.scale(HOOP_WIDE[1] * 1.05))
+    let mid = s.g.yard.things[i].middle
+    s.g.trial.phase = .Go
+    // The plane clips the inside of the rim on a climb, then ends the frame outside it.
+    s.g.trial.from = edge.sub(way).sub(math.Vec3.Y.scale(0.45))
+    s.g.yard.put(i, edge.add(way).add(math.Vec3.Y.scale(0.15)).sub(mid), 0.0)
+    s.g.run_trial(mut s.w, s.f, 0.05)
+    assert s.g.trial.ring == 1 && s.g.trial.clock < 0.1
+    // Clipping the outside and arriving inside costs the stated five seconds.
+    s.g.trial.ring = 0
+    s.g.trial.from = edge.sub(way).add(math.Vec3.Y.scale(0.45))
+    s.g.yard.put(i, edge.add(way).sub(math.Vec3.Y.scale(0.15)).sub(mid), 0.0)
+    s.g.run_trial(mut s.w, s.f, 0.05)
+    assert s.g.trial.ring == 1 && (s.g.trial.clock - MISSED - 0.1).abs() < 0.01
+    assert s.g.trial.score == s.g.trial.clock
+    // Staying on the plane is not another crossing.
+    s.g.trial.ring = 0
+    s.g.trial.from = at
+    s.g.yard.put(i, at.sub(mid), 0.0)
+    s.g.run_trial(mut s.w, s.f, 0.05)
+    assert s.g.trial.ring == 0
+}
+
+test "a jump needs a driver headed over the ramp and a retry clears the last result" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(2.0)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    s.g.trial.phase = .Go
+    s.g.trial.from = s.g.trial.spots[0].sub(math.Vec3.Z)
+    s.g.yard.put(i, s.g.trial.spots[0].add(math.Vec3.Y.scale(0.2)), 0.0)
+    s.g.run_trial(mut s.w, s.f, 0.04)
+    assert s.g.trial.ring == 0
+    s.g.trial.from = math.Vec3.new(14.0, 2.0, LIP_Z + 1.0)
+    s.g.yard.put(i, math.Vec3.new(14.0, 2.4, LIP_Z - 0.5), 0.0)
+    s.g.yard.things[i].grounded = false
+    s.g.run_trial(mut s.w, s.f, 0.04)
+    assert !s.g.trial.flying
+    s.g.trial.from = math.Vec3.new(0.0, 2.0, LIP_Z + 1.0)
+    s.g.ride.leave(mut s.w, mut s.g.yard, s.f.head)
+    s.g.yard.put(i, math.Vec3.new(0.0, 2.4, LIP_Z - 0.5), 0.0)
+    s.g.run_trial(mut s.w, s.f, 0.04)
+    assert !s.g.trial.flying
+    let _ = s.g.trial.award(mut s.w, JUMP, 128.0)
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(1.5)
+    assert s.g.trial.medal == 0 && !s.g.trial.record && s.g.trial.medals[JUMP] == 3
+}
+
+test "a result waits for the menu to close and reset runs the same challenge again" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(2.0)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    s.g.ride.look = .Behind
+    s.g.yard.put(i, math.Vec3.new(18.0, 0.2, LIP_Z - 20.0), 0.0)
+    s.run(0.3)
+    assert s.g.trial.phase == .Done && s.g.trial.score == 0.0
+    s.f.desktop.keys = bxr.abi.KEY_Q
+    s.run(0.1)
+    s.f.desktop.keys = 0
+    s.run(3.0)
+    assert s.g.menu.open && !s.g.results.open
+    s.f.desktop.keys = bxr.abi.KEY_Q
+    s.run(0.2)
+    assert !s.g.menu.open && s.g.results.open
+    s.f.desktop.keys = bxr.abi.KEY_R
+    s.run(1.6)
+    assert !s.g.results.open && s.g.trial.phase == .Ready && s.g.ride.look == .Behind
+    assert s.g.trial.ring == 0 && s.g.ride.riding()
+}
+
+test "demolition grows before the tank can fire and bonus seconds are not damage" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, SMASH)
+    s.run(1.25)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    assert s.g.trial.homes.is_empty() && s.g.yard.things[i].hold
+    s.run(1.0)
+    assert !s.g.yard.things[i].hold && s.g.trial.homes.len() == 150
+    s.g.trial.phase = .Done
+    s.g.trial.clock = 6.0
+    s.g.trial.score = 169.0
+    s.run(0.1)
+    assert s.g.trial.clock == 6.0 && std.text.contains(s.g.trial.words(), "100%")
+}
+
+test "a build during a challenge goes on the home plain and leaves no challenge debris" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"tower\",\"at\":[-22,-22]}")
+    let _ = s.ask("bow", "{\"on\":true}")
+    s.run(1.3)
+    let _ = s.g.play(mut s.w, SMASH)
+    s.run(2.3)
+    assert !s.g.bow.on
+    let .Some(k) = s.g.find_thing("powder barrel") else { assert false; return }
+    s.g.light_fuse(k, 1.0)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"at\":[8,-20]}")
+    assert !s.g.trial.on() && s.g.fuses.is_empty() && s.g.bow.on
+    assert s.g.yard.things.len() == 2 && s.g.find_thing("tower") is .Some(_) && s.g.find_thing("kart") is .Some(_)
+}
+
+test "coming home from a medal course leaves the first visit intact until the first edit" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(2.0)
+    let before = s.f.head
+    let _ = s.g.play(mut s.w, JUMP)
+    s.run(2.0)
+    let _ = s.ask("world", "{\"view\":\"behind\"}")
+    s.run(2.0)
+    let _ = s.ask("play", "{\"stop\":true}")
+    s.run(2.1)
+    assert s.w.saved(SHELF) is .None
+    assert s.g.hello.fresh() && s.g.blaster.on && s.g.yard.things.len() == WELCOME.len()
+    assert s.g.eye.pos.distance(before.pos) < 0.05
+    let _ = s.ask("track", "{\"shape\":\"oval\"}")
+    assert s.g.yard.things.is_empty() && s.g.track.shown
+}
+
+test "setting out many courses cannot displace the oldest step in a full undo history" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    for _ in 0..40u64 { s.g.undo.steps.push([Was { id: 700, source: "", pos: math.Vec3.ZERO, yaw: 0.0 }]) }
+    for which in [SMASH, JUMP, RACE, HOME] { s.g.set_out(mut s.w, which) }
+    assert s.g.undo.steps.len() == 40
+    for step in s.g.undo.steps { assert step.len() == 1 && step[0].id == 700 }
+}
+
+test "a race can be finished on the temporary grid and replayed without saving the grid" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.g.play(mut s.w, RACE)
+    s.run(5.5)
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    // Start this check on the last straight. The long driving test exercises the whole circuit.
+    let .Some(k) = s.g.contest.racer(s.g.trial.mount) else { assert false; return }
+    let length = s.g.track.road.length
+    s.g.yard.set_on_road(i, -9.0)
+    s.g.contest.racers[k].gone = length * 3.0 - 9.0
+    s.g.contest.racers[k].along = length - 9.0
+    s.g.contest.clock = 74.0
+    s.f.desktop.move_z = -1.0
+    s.run(2.4)
+    s.f.desktop.move_z = 0.0
+    let finish = s.g.contest.racers[k]
+    assert finish.gone >= s.g.track.road.length * 3.0 && finish.done > 45.0
+    assert s.g.trial.phase == .Done && s.g.trial.score == 1.0
+    assert s.g.trial.medal == medal_for(RACE, s.g.trial.score)
+    let kept = s.w.saved(MEDAL_SHELF) ?? ""
+    assert std.text.contains(kept, "Race")
+    let _ = s.g.play(mut s.w, RACE)
+    s.run(2.0)
+    assert s.g.contest.stage == .Count && s.g.trial.phase == .Ready
+    assert s.g.trial.medal == 0 && s.g.trial.score == 0.0 && s.g.trial.best[RACE] > 0.0
+    assert !std.text.contains(s.g.kept(false), "rival")
+}
+
+test "the first click or trigger on Again retries while the car still rolls" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        let s = start(mode)
+        s.run(0.1)
+        let _ = s.g.play(mut s.w, JUMP)
+        s.run(2.0)
+        let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+        s.g.yard.put(i, math.Vec3.new(18.0, 0.2, LIP_Z - 20.0), 0.0)
+        s.g.yard.push(i, math.Vec3.NEG_Z.scale(24.0))
+        s.run(3.2)
+        assert s.g.results.open
+        let r = s.g.results.panel.rect(s.g.results.again)
+        // The panel was drawn for the rig at the start of its frame.
+        let seen_from = s.w.rig
+        s.run(0.02)
+        let p = seen_from.to_room(s.g.results.panel.pose())
+        let from = math.Vec3.new(0.22, 1.27, -0.22)
+        let to = p.point(math.Vec3.new(r.x, r.y, 0.0))
+        if mode == bxr.abi.MODE_FLAT {
+            // The cursor is over Again, but the simulated hand still converges several metres away.
+            let ray = to.sub(s.f.head.pos)
+            s.f.desktop.cursor = math.Vec2.new(ray.x / -ray.z, ray.y / -ray.z)
+            to = s.f.head.pos.add(ray.scale(4.0))
+        }
+        for held in [false, true, false] { s.point(from, to, held); s.run(0.14) }
+        s.run(1.5)
+        assert !s.g.results.open && s.g.trial.phase == .Ready && s.g.ride.riding()
+    }
+}

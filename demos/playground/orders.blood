@@ -58,6 +58,9 @@ priv fn parse_order(args: str) -> std.json.Value {
 pub fn keep(g: Game) -> str { g.kept(true) }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    // Public orders build on the plain. Only the course itself can add things to a trial.
+    if name == "build" || name == "bow" || name == "@load" { g.end_trial(mut w) }
+    if name == "change" && g.trial.on() { return "Stop playing before changing a thing." }
     match name {
         "build" => g.build(mut w, parse_order(args))
         "change" => g.change(mut w, parse_order(args))
@@ -190,14 +193,15 @@ fn Game.build(mut g: Game, mut w: bxr.World, order: std.json.Value) -> str {
         // It settles into the water.
         if plan.drive == .Boat { if g.yard.find(id) is .Some(i) { g.yard.push(i, math.Vec3.new(0.0, -0.3, 0.0)) } }
         made += 1
-        undo.push(Was { id, source: "", pos, yaw })
-        if !g.quiet { w.sound(bxr.abi.SND_WHOOSH, pos, 0.35, 0.8) }
+        if !g.quiet { undo.push(Was { id, source: "", pos, yaw }); w.sound(bxr.abi.SND_WHOOSH, pos, 0.35, 0.8) }
     }
     if made == 0 { return "Nothing was built.${wrong_list(wrongs)}" }
-    g.undo.steps.push(undo)
-    if g.undo.steps.len() > 40 { let _ = g.undo.steps.remove(0) catch { _ => [] } }
+    if !g.quiet {
+        g.undo.steps.push(undo)
+        if g.undo.steps.len() > 40 { let _ = g.undo.steps.remove(0) catch { _ => [] } }
+        g.changed_at = g.clock
+    }
     g.newest = first
-    g.changed_at = g.clock
     let where = math.Vec3.ZERO
     if g.yard.find(first) is .Some(i) { where = foot_of(g.yard.things[i]); if g.draft.id == first { where = where.add(g.draft.goal.sub(g.yard.things[i].pos)) } }
     let ride = ""
@@ -445,6 +449,7 @@ fn Game.list(g: Game, v: std.json.Value) -> str {
 
 /// Sits the person in a thing by its number. Says so, or why not.
 fn Game.sit_in(mut g: Game, id: u32) -> str {
+    if g.trial.on() && g.trial.mount != id { return " Only their own vehicle is available in a challenge." }
     let .Some(i) = g.yard.find(id) else { return "" }
     if g.yard.things[i].seats.is_empty() && g.yard.things[i].plan.drive == .None { return " It has no seat to sit in; add {\"seat\":true,\"at\":[x,y,z]}." }
     g.ride.board(id)
@@ -455,6 +460,7 @@ fn Game.sit_in(mut g: Game, id: u32) -> str {
 @inline(never)
 fn Game.order_play(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
     if bxr.craft.flag_field(v, "stop") {
+        if !g.trial.on() && g.trial.next.is_some() { g.trial.next = .None; return "The challenge was cancelled." }
         if !g.trial.on() { return "They play nothing." }
         g.trial.next = .Some(HOME)
         return "It is over. What they had built comes back."
@@ -475,6 +481,10 @@ fn Game.settle(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
     for k in 0..keys.len() {
         let key: str = keys[k].clone()
         let to: std.json.Value = values[k].clone()
+        if g.trial.on() {
+            if key == "boom" || key == "wind" || key == "water" || key == "gravity" { out.push("Stop playing before using \"$key\"."); continue }
+            if key == "blaster" || key == "go" { g.end_trial(mut w) }
+        }
         let said = match key {
             "ride" => g.order_ride(mut w, to)
             "remove" => g.order_remove(mut w, to)
@@ -507,7 +517,7 @@ fn Game.settle(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
         }
         out.push(said)
     }
-    g.changed_at = g.clock
+    if !g.trial.on() || v.get_view("time").is_some() { g.changed_at = g.clock }
     if out.is_empty() { "Give at least one of ride, remove, undo, time, gravity, wind, water, go, boom, blaster and view." } else { std.text.join(out, " ") }
 }
 
@@ -522,9 +532,12 @@ priv fn Game.order_ride(mut g: Game, mut w: bxr.World, to: std.json.Value) -> st
     "\"$name\":${g.sit_in(id)}"
 }
 
+fn remember(t: bxr.craft.Thing) -> Was {
+    Was { id: t.id, source: t.source.clone(), pos: t.pos, yaw: bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)) }
+}
+
 fn Game.take_away(mut g: Game, mut w: bxr.World, i: u64) -> Was {
-    let t = g.yard.things[i]
-    let was = Was { id: t.id, source: t.source.clone(), pos: t.pos, yaw: bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)) }
+    let was = remember(g.yard.things[i])
     if g.ride.thing == .Some(was.id) { g.ride.leave(mut w, mut g.yard, g.eye) }
     g.dust.poof(g.yard.things[i].pos.add(math.Vec3.Y.scale(0.4)), g.yard.things[i].reach)
     g.yard.remove(mut w, i)
@@ -545,6 +558,7 @@ priv fn Game.order_remove(mut g: Game, mut w: bxr.World, to: std.json.Value) -> 
         g.undo.steps.push(gone)
         return "All $n are gone. Undo brings them back.$left"
     }
+    if g.trial.on() { return "Stop playing before removing a thing." }
     let names: Vec<str> = [name]
     if to.is_array() { names = []; for k in 0..to.len() { if to.at_view(k) is .Some(q) { names.push(q.as_str() ?? q.encode()) } } }
     let missing = ""
@@ -607,6 +621,7 @@ fn Game.put_back(mut g: Game, mut w: bxr.World, step: [Was]) {
 /// A toy on somebody's real floor can be picked up, but nobody fits into it.
 fn Game.can_board(g: Game, i: u64) -> bool {
     let t = g.yard.things[i]
+    if g.trial.on() && t.id != g.trial.mount { return false }
     !t.seats.is_empty() && g.ride.thing != .Some(t.id) && !(g.hello.small && g.hello.first.contains(t.id))
 }
 
@@ -633,8 +648,8 @@ fn Game.kept(g: Game, all: bool) -> str {
     let away = g.trial.on()
     o.field_f32("water", if away { g.trial.was.water } else { g.land.depth })
     if if away { g.trial.was.blaster } else { g.blaster.on } { o.field_f32("blaster", 1.0) }
-    if g.bow.on { o.field_f32("bow", 1.0) }
-    if g.track.shown && !(away && g.trial.which == LAP) {
+    if if away { g.trial.was.bow } else { g.bow.on } { o.field_f32("bow", 1.0) }
+    if g.track.shown && !away {
         o.key("track")
         o.value(parse_order(g.track.source))
         o.field_f32("best", g.track.race.best)
@@ -643,13 +658,10 @@ fn Game.kept(g: Game, all: bool) -> str {
     if away { for q in g.trial.away { if q.id == TRACK_ID { o.key("track"); o.value(parse_order(q.source)); o.field_f32("best", g.trial.was.best) } } }
     o.key("things")
     o.begin_array()
-    for t in g.yard.things {
+    if !away { for t in g.yard.things {
         if t.id == g.draft.id && !g.draft.whole { continue }
-        let theirs = true
-        if away { for id in g.trial.own { if id == t.id { theirs = false; break } } }
-        if theirs { write_kept(mut o, t.pos, bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)), t.source) }
-    }
-    if away { for q in g.trial.away { if q.id != TRACK_ID { write_kept(mut o, q.pos, q.yaw, q.source) } } }
+        write_kept(mut o, t.pos, bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)), t.source)
+    } } else { for q in g.trial.away { if q.id != TRACK_ID { write_kept(mut o, q.pos, q.yaw, q.source) } } }
     o.end_array()
     let _ = all
     o.end_object()
