@@ -33,7 +33,15 @@ pub const GOLD_TIME: f32 = 3.0
 
 /// A call, on its way.
 @derive(Copy)
-pub struct Echo { pub at: math.Vec3 = math.Vec3.ZERO, pub age: f32 = 9.0, pub reach: f32 = 0.0, answers: u32 = 0, way: math.Vec3 = math.Vec3.NEG_Z }
+pub struct Echo {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub age: f32 = 9.0
+    pub reach: f32 = 0.0
+    answers: u32 = 0
+    /// Which moving moths have already answered this call.
+    heard: u64 = 0
+    way: math.Vec3 = math.Vec3.NEG_Z
+}
 
 /// Metres a second a call goes, seconds for which it is seen, and seconds until the next.
 const CALL_SPEED: f32 = 74.0
@@ -238,7 +246,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let aloft = g.stage == .Flying && !g.paused && !g.perched
     if aloft { play(mut g, mut w, was, now, dt); roam(mut g, mut w, was, now, speed, dt) }
     ring_out(mut g, mut w, f.head.pos, dt)
-    brush_bells(mut g, mut w, f.head.pos, dt)
+    brush_bells(mut g, mut w, was, now, dt)
     leap_when_dark(mut g, mut w, f, flat, dt)
 
     let facing = wrap(f.rig.yaw + g.arms.body)
@@ -254,7 +262,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.owl_shape.step(mut w, g.owl, f.head.pos, if g.paused { 0.0 } else { dt })
     // Fewer of them for whoever asked for calm: they are what makes speed felt.
     g.feel.specks(mut w, f.head.pos, g.flight.velocity, if aloft { [0.35f32, 0.75, 1.0][g.set.comfort.to_u64()] * smaller(f.choices.plenty(), 1.0) } else { 0.12 })
-    draw(mut g, mut w, dt)
+    draw(mut g, mut w, f.head.pos, dt)
     talk(mut g, mut w, f, facing, dt)
     listen(mut g, mut w, speed, dt)
 }
@@ -350,7 +358,7 @@ fn launch(mut g: Game, mut w: bxr.World) {
     g.flight.lift = pace(g.set.comfort.to_u64()).climb * 0.8
     g.quiet = 0.0
     let first = !g.begun
-    if g.rested && (g.mode == .Bells || g.mode == .River) && g.run.flying { g.run.time += RESTED }
+    if g.rested && g.racing() && g.run.flying { g.run.record(g.flight.pos, g.flight.pos, RESTED) }
     g.rested = false
     if !first { return }
     g.begun = true
@@ -418,7 +426,12 @@ pub fn call(mut g: Game, mut w: bxr.World, from: math.Vec3) {
             break
         }
     }
-    if g.owl.dazzle(from) { say(mut g, mut w, S_SHRIEK, g.owl.at, 0.7, 0.8) }
+    if g.owl.dazzle(from) {
+        say(mut g, mut w, S_SHRIEK, g.owl.at, 0.7, 0.8)
+        g.words.hush(.Alarm)
+        g.words.tell(mut w, 87, "The owl turned away", .Find, 2.0)
+        deed(mut g, mut w, DEED_OWL)
+    }
 }
 
 /// The ring runs out over the town. What it reaches lights up, and answers.
@@ -442,9 +455,10 @@ priv fn ring_out(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     w.env.lamp = bxr.Lamp { pos: g.echo.at, reach: g.echo.reach, color: CALL_COLORS[g.book.wear].scale(bright) }
     for i in 0..MOTHS {
         let m = g.prey.moths[i]
-        if !m.live { continue }
-        let far = m.at.sub(g.echo.at).length()
-        if far <= was || far > g.echo.reach { continue }
+        let bit = 1u64 << i
+        if !m.live || g.echo.heard & bit != 0 { continue }
+        if m.at.sub(g.echo.at).length() > g.echo.reach { continue }
+        g.echo.heard = g.echo.heard | bit
         g.prey.moths[i].lit = 5.0
         // One of each string answers, and not all at once.
         if i % STRING == STRING - 1 && g.echo.answers < 5 {
@@ -479,15 +493,19 @@ priv fn answer(mut g: Game, mut w: bxr.World, which: u64, eye: math.Vec3, at: ma
     say(mut g, mut w, which, eye.add(d.normalize_or_zero().scale(smaller(d.length(), 14.0))), gain, pitch)
 }
 
-priv fn brush_bells(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+priv fn brush_bells(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) {
+    if dt <= 0.0 { return }
     for i in 0..g.plan.bells.len() {
         g.bell_rest[i] = larger(g.bell_rest[i] - dt, 0.0)
         let b = g.plan.bells[i]
-        if g.bell_rest[i] > 0.0 || g.stage != .Flying || g.perched || eye.sub(b).length() > 5.6 { continue }
+        // A bell that tolled by itself still counts on a first pass.
+        let bit = 1u32 << i.to_u32()
+        if g.bell_rest[i] > 0.0 && g.book.bells & bit != 0 { continue }
+        if g.stage != .Flying || g.perched || g.paused || g.leap is .Some(_) || !within(was.sub(b), now.sub(b), 5.6) { continue }
         toll(mut g, mut w, i, 0.9)
         both(mut w, 0.35, 140.0)
         let before = full(g)
-        g.book.bells = g.book.bells | (1u32 << i.to_u32())
+        g.book.bells = g.book.bells | bit
         jot(mut g, mut w, before, "Bell ${g.book.bells.popcount()} of $BELLS")
     }
     // Now and then one of them rings by itself, far off.
@@ -529,6 +547,7 @@ pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
     g.hawks = 0
     g.still = 0.0
     g.taught = 99
+    g.words.beside(mut w, 0, "")
     if mode == .Bells || mode == .River {
         g.run = Run.new(g.plan, if mode == .Bells { .Bells } else { .River })
         let own = g.ghosts[g.run.route.index()].len() > 1
@@ -545,24 +564,26 @@ pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
 
 /// One step of whatever is being played, between two places of the head.
 fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) {
+    if dt <= 0.0 { return }
     let way = forward(g.flight.heading)
+    let travel = now.sub(was)
     let mouth = now.add(v3(0.0, -0.15, 0.0))
     let got: [Catch; 4] = [Catch { at: math.Vec3.ZERO, gold: false, points: 0, run: 0 }; 4]
-    let n = g.prey.step(g.plan, mouth, way, dt, mut got)
+    let n = g.prey.step(g.plan, mouth, way, dt, mut got, travel)
     for i in 0..n { eat(mut g, mut w, got[i]) }
-    if g.prey.run >= 20 { deed(mut g, mut w, DEED_TWENTY) }
-    if g.prey.chase(g.plan, mouth, pace(g.set.comfort.to_u64()).cruise, dt) {
+    if g.prey.chase(g.plan, mouth, pace(g.set.comfort.to_u64()).cruise, dt, travel) {
         let at = mouth.add(way)
         eat(mut g, mut w, Catch { at, gold: true, points: HAWK, run: g.prey.run })
         if g.mode == .Hunt && !g.prey.rush { g.clock += HAWK_TIME - GOLD_TIME }
         g.words.tell(mut w, 70, "Caught it", .Find, 2.0)
         deed(mut g, mut w, DEED_HAWK)
     }
+    if g.prey.run >= 20 { deed(mut g, mut w, DEED_TWENTY) }
     // Who holds back behind it is told what wings are for.
     if g.prey.hawk.live && g.prey.hawk.age > 7.0 && g.flight.speed < pace(g.set.comfort.to_u64()).cruise * 0.9 && g.prey.hawk.at.sub(mouth).length() < 45.0 {
         g.words.tell(mut w, 73, "Beat your wings to catch up", .Lesson, 3.0)
     }
-    if g.bowls.step(g.plan, mouth, dt) is .Some(i) { sip(mut g, mut w, i) }
+    if g.bowls.step(g.plan, mouth, dt, travel) is .Some(i) { sip(mut g, mut w, i) }
     match g.mode {
         // Now and then one shows itself to somebody who only flies about.
         .Free => { if g.learnt >= ALL_LEARNT && g.quiet > 8.0 && (g.time * 60.0).to_u64() % 3000 < 2 { let _ = hawk_comes(mut g, mut w, now, way) } }
@@ -583,7 +604,7 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
         }
         .Owl => {
             g.clock += dt
-            let did = g.owl.step(g.plan, now, g.flight.velocity, pace(g.set.comfort.to_u64()).cruise, unit(g.clock / DAWN), dt)
+            let did = g.owl.step(g.plan, now, g.flight.velocity, pace(g.set.comfort.to_u64()).cruise, unit(g.clock / DAWN), dt, travel)
             match did {
                 .Nothing => {}
                 .Hoots => { say(mut g, mut w, S_HOOT, g.owl.at, 0.9, 1.0) }
@@ -631,21 +652,25 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
             if g.clock >= DAWN { deed(mut g, mut w, DEED_OWL); finish(mut g, mut w) }
         }
         .Bells | .River => {
+            let missed = g.run.missed
             let passed = g.run.step(was, now, dt)
             if passed == .No { return }
             let i = g.run.next - 1
             let ring = g.run.rings[i]
             note(mut g)
             // How far ahead of the ghost, or behind it.
-            if ghost_time(g.rival, now) is .Some(then) {
-                let d = g.run.time - then
+            let split: Option<f32> = if i == 0 { .Some(0.0f32) } else { ghost_time(g.rival, ring.at, ring.way) }
+            if split is .Some(then) {
+                let d = g.run.split - then
                 let tenths = (d.abs() * 10.0 + 0.5).to_u32()
                 g.told += 1
                 g.words.beside(mut w, 1000 + g.told, "${if d < 0.0 { "−" } else { "+" }}${tenths / 10}.${tenths % 10}")
             }
-            if passed == .Missed {
+            if g.run.missed > missed {
                 if g.set.sounds { w.sound_near(bxr.abi.SND_FAIL, 0.35, 0.8) }
-                g.words.tell(mut w, 90, "Missed: 3 seconds", .Find, 1.6)
+                let two = g.run.missed - missed == 2
+                g.words.tell(mut w, if two { 92 } else { 90 }, if two { "Two missed, 6 seconds" } else { "Missed, 3 seconds" }, .Find, 1.6)
+                if passed == .Home { finish(mut g, mut w) }
                 return
             }
             // Up the scale as the flight goes on.
@@ -782,7 +807,7 @@ priv fn sip(mut g: Game, mut w: bxr.World, i: u64) {
         keep_number(mut w, "bowls", g.bowls.found)
         let before = full(g) - 1
         jot(mut g, mut w, before, "Bowl $n of $BOWLS")
-    } else { g.words.tell(mut w, 73, "Warm blood: all counts twice", .Find, 2.4) }
+    } else { g.words.tell(mut w, 74, "Warm blood: all counts twice", .Find, 2.4) }
 }
 
 /// What this flight is worth, and whether more is better.
@@ -998,8 +1023,7 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 // ── What is seen ───────────────────────────────────────────────────────────────────────────────
 
-priv fn draw(mut g: Game, mut w: bxr.World, dt: f32) {
-    let eye = g.flight.pos
+priv fn draw(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     g.show.moths(mut w, g.plan, g.prey, eye, g.time)
     g.show.things(mut w, g.plan, g.bowls, g.time, dt)
     g.show.pulse(mut w, g.echo.at.sub(v3(0.0, 0.12, 0.0)).add(g.flight.velocity.scale(g.echo.age)), g.echo.way, g.echo.age, CALL_COLORS[g.book.wear])
@@ -1011,7 +1035,7 @@ priv fn draw(mut g: Game, mut w: bxr.World, dt: f32) {
         ghost = ghost_at(g.rival, g.run.time)
         if ghost is .Some(p) && ghost_at(g.rival, g.run.time + 0.2) is .Some(q) { ahead = q.sub(p) }
     }
-    g.show.ghost(mut w, ghost, ahead, g.time)
+    g.show.ghost(mut w, ghost, ahead, eye, g.time)
 }
 
 /// A pulse in both hands.

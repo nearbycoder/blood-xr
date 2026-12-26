@@ -65,6 +65,8 @@ pub struct Prey {
     /// How far a hunt has come, 0 to 1. Strings bend more, and hang lower between the roofs.
     pub hard: f32 = 0.0
     time: f32 = 0.0
+    checked: u64 = 0
+    marked: u64 = MOTHS
     seed: bxr.anim.Rng
 }
 
@@ -81,6 +83,7 @@ pub fn Prey.reset(mut p: Prey) {
     p.since = 9.0
     p.warm = 0.0
     p.hawk = Hawk {}
+    p.marked = MOTHS
     p.hard = 0.0
     if p.rush { for i in 0..MOTHS { p.moths[i].gold = i % STRING == STRING - 1 } }
     p.rush = false
@@ -102,8 +105,20 @@ pub fn Prey.wake_hawk(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3,
     true
 }
 
+/// How close two moving things came. Both offsets must be taken at the same ends of the frame.
+fn within(was: math.Vec3, now: math.Vec3, reach: f32) -> bool {
+    let limit = reach * reach
+    if now.dot(now) < limit || was.dot(was) < limit { return true }
+    let way = now.sub(was)
+    let along = -was.dot(way)
+    let long = way.dot(way)
+    if along <= 0.0 || along >= long { return false }
+    let near = was.add(way.scale(along / long))
+    near.dot(near) < limit
+}
+
 /// Moves it. `cruise` is how fast whoever hunts it glides. True when it is caught.
-pub fn Prey.chase(mut p: Prey, plan: Plan, mouth: math.Vec3, cruise: f32, dt: f32) -> bool {
+pub fn Prey.chase(mut p: Prey, plan: Plan, mouth: math.Vec3, cruise: f32, dt: f32, travel: math.Vec3 = math.Vec3.ZERO) -> bool {
     let h = p.hawk
     if !h.live || dt <= 0.0 { return false }
     h.age += dt
@@ -127,9 +142,10 @@ pub fn Prey.chase(mut p: Prey, plan: Plan, mouth: math.Vec3, cruise: f32, dt: f3
     h.at = h.at.add(h.vel.scale(dt))
     let _ = plan.solids.push_out(plan.land, mut h.at, 1.4)
     if h.age > HAWK_STAYS + 5.0 || far > 160.0 { h.live = false }
-    let got = far < SNAP + 0.5 + tired
+    let got = within(d.add(travel), h.at.sub(mouth), SNAP + 0.5 + tired)
     if got {
         h.live = false
+        p.caught += 1
         p.run += 1
         p.longest = std.num.max(p.longest, p.run)
         p.since = 0.0
@@ -149,7 +165,7 @@ pub fn Prey.lead(mut p: Prey, plan: Plan, t: u64, mouth: math.Vec3, way: math.Ve
 }
 
 /// Moves them and catches those that come near `mouth`. `way` is where the flight goes. New strings appear ahead of it.
-pub fn Prey.step(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, dt: f32, mut caught: [Catch; 4]) -> u64 {
+pub fn Prey.step(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, dt: f32, mut caught: [Catch; 4], travel: math.Vec3 = math.Vec3.ZERO) -> u64 {
     if dt <= 0.0 { return 0 }
     p.time += dt
     p.warm = larger(p.warm - dt, 0.0)
@@ -170,7 +186,7 @@ pub fn Prey.step(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, dt: 
             let far = d.length()
             if far < PULL { to = to.lerp(mouth, 1.0 - far / PULL * 0.75) }
             m.at = m.at.lerp(to, 1.0 - std.f32.exp(-(if far < PULL { 9.0 } else { 4.0f32 }) * dt))
-            if far < SNAP && n < 4 {
+            if n < 4 && within(d.sub(travel), mouth.sub(m.at), SNAP) {
                 m.live = false
                 p.trails[t].left -= 1
                 p.run += 1
@@ -185,13 +201,36 @@ pub fn Prey.step(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, dt: 
             p.moths[i] = m
         }
     }
-    // One string a frame is looked at again, and one place tried for it.
-    let t = (p.time * 60.0).to_u64() % TRAILS
-    let r = p.trails[t]
-    let far = p.moths[t * STRING + 3].home.sub(mouth)
-    let lost = far.length() > 150.0 || (far.length() > 45.0 && far.dot(way) < 0.0) || r.age > 60.0
-    if r.left == 0 || lost { p.string(plan, t, mouth, way) }
+    // Keep the 60 Hz cadence, including the turns between frames. At 20 Hz looking only at
+    // the last one would visit every third string, all at arches.
+    let tick = (p.time * 60.0).to_u64()
+    // A second look in the same tick may find room for a string that did not fit.
+    for turn in std.num.min(p.checked + 1, tick)..=tick {
+        let t = turn % TRAILS
+        let r = p.trails[t]
+        let far = p.moths[t * STRING + 3].home.sub(mouth)
+        let lost = far.length() > 150.0 || (far.length() > 45.0 && far.dot(way) < 0.0) || r.age > 60.0
+        if r.left == 0 || lost { p.string(plan, t, mouth, way) }
+    }
+    p.checked = tick
     n
+}
+
+/// Follow a moth lit by the call. Prefer one along the glide, keeping it while others flutter past.
+fn Prey.guide(mut p: Prey, eye: math.Vec3, way: math.Vec3) -> Option<math.Vec3> {
+    let best: f32 = 90.0
+    let next = MOTHS
+    for i in 0..MOTHS {
+        let m = p.moths[i]
+        if !m.live || m.lit <= 0.0 { continue }
+        let d = m.at.sub(eye)
+        let ahead = d.dot(way)
+        if ahead < 0.0 { continue }
+        let cost = (d.length() - 0.45 * ahead) * if i == p.marked { 0.72 } else { 1.0 }
+        if cost < best { best = cost; next = i }
+    }
+    p.marked = next
+    if next == MOTHS { .None } else { .Some(p.moths[next].at) }
 }
 
 /// Tries to put string `t` somewhere ahead.
@@ -261,12 +300,13 @@ pub fn Bowls.new(plan: Plan) -> Bowls { Bowls { empty: Vec.filled(plan.bowls.len
 pub fn Bowls.count(b: Bowls) -> u32 { b.found.popcount() }
 
 /// Which bowl was sipped from in this step, if any.
-pub fn Bowls.step(mut b: Bowls, plan: Plan, mouth: math.Vec3, dt: f32) -> Option<u64> {
+pub fn Bowls.step(mut b: Bowls, plan: Plan, mouth: math.Vec3, dt: f32, travel: math.Vec3 = math.Vec3.ZERO) -> Option<u64> {
     let got: Option<u64> = .None
     for i in 0..b.empty.len() {
         b.empty[i] = larger(b.empty[i] - dt, 0.0)
         if b.empty[i] > 0.0 || dt <= 0.0 { continue }
-        if plan.bowls[i].at.add(v3(0.0, 0.7, 0.0)).sub(mouth).length() < SIP {
+        let d = plan.bowls[i].at.add(v3(0.0, 0.7, 0.0)).sub(mouth)
+        if within(d.add(travel), d, SIP) {
             b.empty[i] = REFILL
             b.found = b.found | (1u32 << i.to_u32())
             got = .Some(i)
