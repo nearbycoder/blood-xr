@@ -25,11 +25,16 @@ async function drag(page, from, to, wait = 500) {
   const a = await onPage(page, from);
   const b = await onPage(page, to);
   await page.mouse.move(a.x, a.y);
-  await page.waitForTimeout(80);
+  await frames(page, 3);
   await page.mouse.down();
-  await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 8 });
-  await page.mouse.move(b.x, b.y, { steps: 8 });
+  await frames(page, 2);
+  // At a person's pace. Sent all at once, a page that stalls carries the block across in one leap, into its neighbours.
+  for (let i = 1; i <= 12; i++) {
+    await page.mouse.move(a.x + ((b.x - a.x) * i) / 12, a.y + ((b.y - a.y) * i) / 12);
+    await frames(page, 1);
+  }
   await page.waitForTimeout(wait);
+  await frames(page, 6);
   await page.mouse.up();
   await page.waitForTimeout(250);
 }
@@ -43,7 +48,7 @@ test('a visitor builds a tower with the mouse, and it is remembered', async (t) 
   for (const [x, z] of [[0.19, 0.036], [0.246, 0.036], [0.19, -0.02], [0.246, -0.02]]) {
     await drag(page, [x, 0.1, z], RING);
   }
-  await page.waitForTimeout(1500);
+  await until(async () => (await saved(page)) > 190, 'four cubes that stood for a second', wait(5000)).catch(() => {});
   await page.screenshot({ path: 'dist/shots/workbench-tower.png' });
   const best = await saved(page);
   assert.ok(best > 190 && best < 210, `four 5 cm cubes stand 20 cm tall, not ${best} mm`);

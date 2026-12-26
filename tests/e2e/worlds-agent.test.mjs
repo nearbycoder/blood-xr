@@ -3,11 +3,12 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
+import { wait as patient } from './browser.mjs';
+import { connected, copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-test('"make a new world", "save this", "what worlds do I have", "open": the headset and the talk go on', { timeout: 150_000 }, async (t) => {
+test('"make a new world", "save this", "what worlds do I have", "open": the headset and the talk go on', { timeout: patient(150_000) }, async (t) => {
   const repo = copyRepo();
   t.after(repo.remove);
   const agent = await startAgent(repo.dir);
@@ -19,12 +20,13 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   page.on('pageerror', (e) => errors.push(e.message));
   const { data } = await agent.call('live_status');
   await page.goto(data.to_connect.address);
-  await page.waitForFunction(() => window.app?.live?.state.connected && window.app.frames > 10, null, { timeout: 30_000 });
+  await connected(page);
+  await page.waitForFunction(() => window.app.frames > 10);
   await page.locator('blood-xr .enter[data-mode=vr]').click();
   await page.waitForFunction(() => app.xr);
   await page.evaluate(() => { window.session = app.session; window.line = 0; app.live.addEventListener('lost', () => { window.line++; }); });
 
-  const wait = agent.call('wait_for_user', { timeout_seconds: 120 });
+  const wait = agent.call('wait_for_user', { timeout_seconds: Math.min(patient(120), 600) });
   await page.waitForFunction(() => app.live.state.agentListening);
   const none = (await agent.call('worlds', { do: 'list' })).data;
   assert.deepEqual([none.open, none.worlds, none.note], [null, [], undefined]);
