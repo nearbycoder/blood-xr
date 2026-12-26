@@ -16,6 +16,7 @@ const RESET: u32 = 2
 const TOWER_CM: u64 = 0
 const BEST_CM: u64 = 1
 const HINT: u64 = 2
+const MIX_LABEL: u64 = 16
 
 /// A plane the headset found, as something solid.
 @derive(Copy)
@@ -90,14 +91,18 @@ pub struct Game {
     /// The person has put the bench somewhere, so it stays there.
     chosen: bool = false
     pub on_real: bool = false
+    /// Follow refinements of this table without following the player's head around it.
+    table_id: Option<u32> = .None
     root: bxr.Entity
     legs: Vec<bxr.Entity>
     apron: bxr.Entity
     slate: bxr.Entity
+    track: bxr.Entity
+    progress: bxr.Entity
     under: bxr.Entity
     handle: bxr.Entity
     grips: Vec<bxr.Entity>
-    caps: [bxr.Entity; 2]
+    caps: [bxr.Entity; 5]
     ring: bxr.Entity
     ring_glow: f32 = 0.0
     slider: bxr.Entity
@@ -108,6 +113,7 @@ pub struct Game {
 
     pub record: Record = Record {}
     spans: Vec<Span> = []
+    /// Keep the original wave participants until their paint is back to normal.
     stack: Vec<u32> = []
     cheer: f32 = 0.0
     /// An agent built what is on the ring, so it is nobody's best.
@@ -121,8 +127,7 @@ pub struct Game {
     shows: u32 = 0
     /// The bench armed itself, so a hand calls it off.
     alone: bool = false
-    /// Sounds that may still play: a falling pile is a rattle, not a roar.
-    voices: f32 = 6.0
+    audio: BenchSound
     buzz: [f32; 2] = [0.0; 2]
 
     mode: u32 = 99
@@ -145,19 +150,43 @@ const FIRST: Spot = Spot { pos: math.Vec3 { x: 0.0, y: 0.92, z: -0.72 }, yaw: 0.
 /// The strip with the buttons and the handle, in the bench's space.
 const STRIP: math.Vec3 = math.Vec3 { x: 0.0, y: -0.012, z: 0.392 }
 const STRIP_TILT: f32 = -0.95
+const STRIP_HALF: math.Vec3 = math.Vec3 { x: 0.65, y: 0.045, z: 0.009 }
 const HANDLE: math.Vec3 = math.Vec3 { x: 0.0, y: -0.02, z: 0.024 }
 
 fn strip_pose() -> bxr.input.Pose { bxr.input.Pose { pos: STRIP, rot: math.Quat.from_rotation_x(STRIP_TILT) } }
 
 fn button_pose(id: u32) -> bxr.input.Pose {
-    let x: f32 = if id == GO { 0.16 } else { -0.30 }
+    let x: f32 = if id == GO { 0.16 } else if id == RESET { -0.30 }
+        else if id == MUSIC { -0.58 } else if id == VOICE { 0.31 } else { 0.51 }
     strip_pose().compose(bxr.input.Pose { pos: v3(x, 0.0, 0.018), rot: math.Quat.IDENTITY })
+}
+
+/// The painted word and the cap press together, whether touched or pointed at.
+priv fn button_face(id: u32) -> bxr.interact.PokeButton {
+    let extra: f32 = if id == GO { 0.025 } else if id == RESET { 0.044 } else { 0.052 }
+    let at = button_pose(id).compose(still(v3(extra, 0.0, 0.0)))
+    let half = math.Vec2.new(extra + (if id < MUSIC { 0.028 } else { 0.021 }), 0.021)
+    bxr.interact.PokeButton { id, at, half, travel: 0.010 }
+}
+
+@inline(never)
+priv fn place_button(mut g: Game, to: bxr.input.Pose, id: u32) {
+    let face = button_face(id)
+    let at = to.compose(face.at)
+    g.poke.place(id, at)
+    let half = math.Vec2.new(face.half.x + (if id < MUSIC { 0.021 } else { 0.014 }), 0.043)
+    g.pointer.set(bxr.interact.PointTarget { id, shape: .Rect { half }, at })
 }
 
 // ── Building ───────────────────────────────────────────────────────────────────────────────────
 
 /// The board's middle, which everything fixed to it hangs from.
 const ROOT_DOWN: f32 = BOARD_THICK * 0.5
+const SLATE: math.Vec3 = math.Vec3 { x: -0.27, y: 0.32, z: -0.385 }
+const LINE: f32 = 0.35
+
+/// The chalk line underneath the hint, from the left end to the current time.
+priv fn line_at(length: f32) -> math.Vec3 { SLATE.add(v3(-0.02 + length * 0.5, -0.055, 0.009)) }
 
 /// Fixes something to the bench. `pos` is in the bench's space.
 priv fn fix(
@@ -256,19 +285,27 @@ pub fn setup(mut w: bxr.World) -> Game {
     fixed.push(FixedShade { block: Block { pos: at, half: math.Vec3.splat(BELL_RADIUS * 0.8) }, entity: shadow_entity(mut w, look) })
 
     // The ring to build on, let into the board, and the marks on the rule.
-    let ring = fix(
-        mut w, root, w.mesh(bxr.geo.ring(RING_RADIUS - 0.013, RING_RADIUS, 48)), look.plain
-        still(v3(RING.x, 0.0007, RING.z)), math.Vec3.ONE, ring_tint(0.0),
-    )
+    let band = w.mesh(bxr.geo.lathe([
+        math.Vec2.new(RING_RADIUS, 0.0003), math.Vec2.new(RING_RADIUS - 0.002, 0.0016)
+        math.Vec2.new(RING_RADIUS - 0.013, 0.0016), math.Vec2.new(RING_RADIUS - 0.015, 0.0003),
+    ], 48, 0.45))
+    let polished = w.material(bxr.Material { roughness: 0.27, metallic: 0.8, color: math.Vec3.splat(2.1) })
+    let ring = fix(mut w, root, band, polished, still(RING), math.Vec3.ONE, ring_tint(0.0))
+    for i in 0..4u64 {
+        let d: f32 = if i % 2 == 0 { -0.074 } else { 0.074 }
+        let at = RING.add(if i < 2 { v3(d, 0.001, 0.0) } else { v3(0.0, 0.001, d) })
+        let size = if i < 2 { v3(0.022, 0.001, 0.006) } else { v3(0.006, 0.001, 0.022) }
+        let _ = fix(mut w, root, look.unit, look.metal, still(at), size, brass)
+    }
     let r = rule()
     for i in 1..35u64 {
         let long = i % 5 == 0
-        let wide: f32 = if long { 0.017 } else { 0.010 }
+        let wide: f32 = if long { 0.013 } else { 0.008 }
         let mark = still(v3(r.pos.x - r.half.x + wide * 0.5, i.to_f32() * 0.02, r.pos.z + r.half.z + 0.0004))
         let _ = fix(mut w, root, look.unit, look.wood, mark, v3(wide, 0.0018, 0.0008), tint(0x3a2417, false, false, 1.0))
     }
-    let slider = fix(mut w, root, look.cube, look.metal, still(r.pos), v3(1.35, 0.13, 0.42), brass)
-    let marker = fix(mut w, root, look.cube, look.wood, still(r.pos), v3(1.45, 0.09, 0.36), tint(0xb93a22, false, false, 1.0))
+    let slider = fix(mut w, root, look.cube, look.metal, still(r.pos), v3(0.60, 0.14, 0.27), brass)
+    let marker = fix(mut w, root, look.cube, look.wood, still(r.pos), v3(0.54, 0.12, 0.24), tint(0xb93a22, false, false, 1.0))
 
     // Legs and apron, for a room without a table.
     let leg = w.mesh(timber(v3(0.055, 1.0, 0.055), 0.006, 1, 0.2))
@@ -282,22 +319,21 @@ pub fn setup(mut w: bxr.World) -> Game {
     let apron_mesh = w.mesh(timber(v3(1.3, 0.075, 0.60), 0.006, 0, 0.6))
     let apron = fix(mut w, root, apron_mesh, look.wood, still(v3(0.0, -0.068, 0.0)), math.Vec3.ONE, timber_dark)
 
-    // The strip in front, with two buttons and the handle that carries the bench.
+    // The front strip carries Go, Reset, the three sound switches and the handle.
     let strip = strip_pose()
-    let strip_half = v3(0.40, 0.045, 0.009)
-    let strip_mesh = w.mesh(timber(strip_half.scale(2.0), 0.005, 0, 0.35, 2))
+    let strip_mesh = w.mesh(timber(STRIP_HALF.scale(2.0), 0.005, 0, 0.35, 2))
     let _ = fix(mut w, root, strip_mesh, look.wood, strip, math.Vec3.ONE, tint(0x5e3720, false, false, 1.0))
-    let _ = p.add(bxr.phys.Body { shape: .Box { half: strip_half }, kind: .Static, pos: strip.pos, rot: strip.rot, layer: LAYER_FIXED })
+    let _ = p.add(bxr.phys.Body { shape: .Box { half: STRIP_HALF }, kind: .Static, pos: strip.pos, rot: strip.rot, layer: LAYER_FIXED })
     let cap = w.mesh(timber(v3(0.056, 0.034, 0.02), 0.005, 0, 0.9, 2))
-    let caps: [bxr.Entity; 2] = [root; 2]
+    let caps: [bxr.Entity; 5] = [root; 5]
     let poke = bxr.interact.Poke.new()
     let pointer = bxr.interact.Pointer.new(mut w, ui_look)
-    for i in 0..2u64 {
+    for i in 0..5u64 {
         let id = i.to_u32() + 1
-        let hex: u32 = if id == GO { 0x1f7a5c } else { 0xb93a22 }
-        caps[i] = fix(mut w, root, cap, look.wood, button_pose(id), math.Vec3.ONE, tint(hex, false, false, 1.25))
-        poke.set(bxr.interact.PokeButton { id, at: button_pose(id), half: math.Vec2.new(0.028, 0.017), travel: 0.010 })
-        pointer.set(bxr.interact.PointTarget { id, shape: .Rect { half: math.Vec2.new(0.036, 0.024) }, at: button_pose(id) })
+        let hex: u32 = if id == GO { 0x1f7a5c } else if id == RESET { 0xb93a22 } else { 0xe8b45a }
+        let scale = if id < MUSIC { math.Vec3.ONE } else { v3(0.60, 0.90, 1.0) }
+        caps[i] = fix(mut w, root, cap, look.wood, button_pose(id), scale, tint(hex, false, false, 1.25))
+        poke.set(button_face(id))
     }
     // The handle stands in the world by itself, because a grab works with world poses.
     let bar = w.mesh(bxr.geo.capsule(0.007, 0.15, 14))
@@ -311,8 +347,10 @@ pub fn setup(mut w: bxr.World) -> Game {
     }
 
     // The scoreboard.
-    let board = still(v3(-0.27, 0.32, -0.385))
+    let board = still(SLATE)
     let slate = fix(mut w, root, look.unit, look.plain, board, v3(0.80, 0.20, 0.012), tint(0x20292a, true, false, 1.0))
+    let track = fix(mut w, root, look.unit, look.plain, still(line_at(LINE)), v3(LINE, 0.005, 0.001), tint(0x8a816e, true, false, 1.0))
+    let progress = fix(mut w, root, look.unit, look.plain, still(line_at(LINE)), v3(LINE, 0.010, 0.003), tint(0xffd58a, true, false, 1.0))
     let frame = tint(0xa87a49, false, false, 1.0)
     for k in 0..2u64 {
         let side: f32 = if k == 0 { -1.0 } else { 1.0 }
@@ -323,19 +361,25 @@ pub fn setup(mut w: bxr.World) -> Game {
     let labels: Vec<Label> = []
     let chalk: u32 = 0xf6f1e4
     let z: f32 = 0.0085
-    label(mut labels, mut w, kit, "0", board.compose(still(v3(-0.30, -0.055, z))), 0.058, 0xffd58a, .Center, 0.0)
-    label(mut labels, mut w, kit, "0", board.compose(still(v3(-0.13, -0.055, z))), 0.058, chalk, .Center, 0.0)
+    label(mut labels, mut w, kit, "0", board.compose(still(v3(-0.272, -0.055, z))), 0.055, 0xffd58a, .Right, 0.0)
+    label(mut labels, mut w, kit, "0", board.compose(still(v3(-0.095, -0.055, z))), 0.055, chalk, .Right, 0.0)
     label(mut labels, mut w, kit, "", board.compose(still(v3(-0.02, 0.080, z))), 0.031, chalk, .Left, 0.405)
     label(mut labels, mut w, kit, "Tower", board.compose(still(v3(-0.30, 0.045, z))), 0.031, chalk, .Center, 0.0)
     label(mut labels, mut w, kit, "Best", board.compose(still(v3(-0.13, 0.045, z))), 0.031, chalk, .Center, 0.0)
     label(mut labels, mut w, kit, "Go", strip.compose(still(v3(0.20, -0.011, 0.0095))), 0.022, chalk, .Left, 0.0)
     label(mut labels, mut w, kit, "Reset", strip.compose(still(v3(-0.26, -0.011, 0.0095))), 0.022, chalk, .Left, 0.0)
     label(mut labels, mut w, kit, "Move", strip.compose(still(v3(0.0, 0.008, 0.0095))), 0.022, chalk, .Center, 0.0)
+    label(mut labels, mut w, kit, "cm", board.compose(still(v3(-0.265, -0.055, z))), 0.021, 0xffd58a, .Left, 0.0)
+    label(mut labels, mut w, kit, "cm", board.compose(still(v3(-0.088, -0.055, z))), 0.021, chalk, .Left, 0.0)
     for i in 1..7u64 {
         let at = still(v3(r.pos.x + 0.0245, i.to_f32() * 0.1 - 0.0105, r.pos.z + r.half.z + 0.001))
         label(mut labels, mut w, kit, "", at, 0.021, 0x3a2417, .Right, 0.0)
         let last = labels.len() - 1
         labels[last].text.set_int(mut w, "", i.to_i64() * 10)
+    }
+    for i in 0..3u32 {
+        let at = button_pose(i + MUSIC).compose(still(v3(0.026, -0.010, -0.0085)))
+        label(mut labels, mut w, kit, MIX_ON[i.to_u64()], at, 0.020, chalk, .Left, 0.0, 9)
     }
 
     // The loose pieces.
@@ -383,7 +427,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let g = Game {
         look, room, p, grabber, pointer, poke, loco, hands, parts, ids, entities, shadows, piece_at, restless
         floor, walls, gates, gate_entities, bell, bell_entity, stand: FIRST.pose(), root, legs, apron, slate, under
-        handle, grips, caps, ring, slider, marker, fixed, labels
+        handle, grips, caps, ring, slider, marker, fixed, labels, track, progress, audio: load_sounds(mut w)
     }
     g.spans.reserve(n)
     g.stack.reserve(n)
@@ -399,17 +443,18 @@ pub fn setup(mut w: bxr.World) -> Game {
     g
 }
 
-/// White paint, brighter while a block is on its way there.
-priv fn ring_tint(glow: f32) -> u32 { tint(0xfff3d6, true, false, 1.0 + glow * 0.8) }
+/// Polished brass catches the light when the block is over its landing place.
+priv fn ring_tint(glow: f32) -> u32 { tint(blend(0xffb638, 0xfff4bf, glow), true, false, 1.0) }
 
 priv fn stave_tint(i: u64) -> u32 { tint(blend(0x9c6a3f, 0x74482a, vary(i + 3)), false, false, 1.0) }
 
 priv fn label(
     mut out: Vec<Label>, mut w: bxr.World, kit: bxr.ui.Kit, s: str, at: bxr.input.Pose, size: f32, color: u32,
-    align: bxr.ui.Align, wrap: f32,
+    align: bxr.ui.Align, wrap: f32, space: u64 = 0,
 ) {
     let style = bxr.ui.TextStyle { size, color, align, wrap, line_height: 1.5, anchor: if wrap > 0.0 { .Top } else { .Baseline } }
-    out.push(Label { text: bxr.ui.Text.new(mut w, kit, s, at, style), at })
+    let room: u64 = if wrap > 0.0 { 48 } else if s == "0" { 3 } else { space }
+    out.push(Label { text: bxr.ui.Text.new(mut w, kit, s, at, style, room), at })
 }
 
 priv fn shadow_entity(mut w: bxr.World, l: Look) -> bxr.Entity {
@@ -445,6 +490,16 @@ priv fn paint(g: Game, mut w: bxr.World, i: u64, clear: bool, glow: f32) {
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode == 99 {
+        if w.saved("best") is .Some(s) { g.record.best = std.f32.max(g.record.best, read_best(s)) }
+        g.audio.mix = w.saved_number("mix", 7, 7)
+        show_mix(mut g, mut w)
+    }
+    g.audio.begin(f)
+    let sounds = g.audio.audible && g.audio.on(EFFECTS)
+    g.pointer.cues.sound = sounds
+    g.poke.cues.sound = sounds
+    g.loco.teleport.cues.sound = sounds
     follow_edits(mut g, w)
     if g.mode != f.mode || g.blend != f.blend { change_place(mut g, mut w, f) }
     settle_in(mut g, mut w, f)
@@ -454,7 +509,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     walk_about(mut g, mut w, f, hands)
     if f.mode == bxr.abi.MODE_FLAT { hands[1].aim = f.sight() }
 
-    if f.mode == bxr.abi.MODE_AR { find_surfaces(mut g, f) }
+    if f.mode == bxr.abi.MODE_AR { find_surfaces(mut g, mut w, f) }
     glide(mut g, mut w, f)
     press_buttons(mut g, mut w, f, hands)
     if f.mode == bxr.abi.MODE_FLAT {
@@ -471,6 +526,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.with_guest = g.guests.carry(mut w, mut g.p, hands, busy, f.dt)
     for i in 0..2u64 { holding[i] = holding[i] || g.with_guest[i] }
     //-agent
+    // The return flight pauses physics. A hand can cross the whole layout before it resumes.
+    if g.stage == .Tidying || g.stale || g.moving_stand { g.hands.rest() }
     g.hands.update(mut w, mut g.p, f, hands, g.stand, holding, f.mode != bxr.abi.MODE_FLAT)
 
     direct(mut g, mut w, f)
@@ -485,6 +542,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     draw(mut g, mut w, f)
     score(mut g, mut w, f)
+    g.audio.music(mut w, f, g.stage == .Armed || g.stage == .Running && g.clock < 5.0)
     g.stale = false
 }
 
@@ -513,6 +571,7 @@ priv fn walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bx
     // Whoever carries the bench would walk into it.
     if g.moving_stand { return }
     if g.loco.step(mut w, g.tracker, f).jumped {
+        g.hands.rest()
         g.grabber.jumped()
         g.poke.jumped()
     }
@@ -549,7 +608,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !g.resumed {
         g.since = 0
         g.shows = 0
-        g.touched = false
+        // Putting on or taking off a headset is still the same visit.
         g.chosen = false
         g.on_real = false
         w.rig = bxr.input.Rig {}
@@ -559,6 +618,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.moving_stand = false
     g.glide = .None
     g.floor_y = 0.0
+    g.table_id = .None
     for e in g.room { w.set_shown(e, !real) }
     for i in 0..g.found.len() { g.p.remove(g.found[i].body) }
     g.found.clear()
@@ -570,16 +630,34 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     set_stand(mut g, mut w, stand)
 }
 
+/// Keep the ruler, near corners and button strip in view. The page in index.html looks down
+/// one metre for every two forward. Pull back along that sightline just far enough for the
+/// limiting point, including some room above for the page controls.
+priv fn page_view(proj: math.Mat4) -> bxr.input.Rig {
+    let back = v3(0.0, 1.0, 2.0).normalize_or_zero()
+    let up = v3(0.0, back.z, -back.y)
+    let eye = v3(0.0, 1.64, 0.3).sub(FIRST.pos)
+    let r = rule()
+    let top = r.pos.add(r.half).sub(eye)
+    let edge = v3(BOARD.x, 0.022, BOARD.y).sub(eye)
+    let strip = strip_pose().point(v3(STRIP_HALF.x, -STRIP_HALF.y, 0.010)).sub(eye)
+    let across = proj.x_axis.x / 0.96
+    let side = std.f32.max(top.x * across + top.dot(back), edge.x * across + edge.dot(back))
+    let high = top.dot(up) * proj.y_axis.y / 0.79 + top.dot(back)
+    let low = -strip.dot(up) * proj.y_axis.y / 0.90 + strip.dot(back)
+    let distance = std.f32.max(std.f32.max(side, 0.0), std.f32.max(high, low))
+    bxr.input.Rig { pos: back.scale(distance) }
+}
+
 /// The first few frames in a headset, once the head is where it really is.
 priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.since < 1000 { g.since += 1 }
     if f.mode == bxr.abi.MODE_FLAT {
-        // A tall screen sees less to each side, so it stands further back.
-        let aspect = f.views[0].proj.y_axis.y / std.f32.max(f.views[0].proj.x_axis.x, 0.01)
-        if (aspect - g.aspect).abs() > 0.01 || g.since == 1 {
+        let proj = f.views[0].proj
+        let aspect = proj.y_axis.y / std.f32.max(proj.x_axis.x, 0.01)
+        if (aspect - g.aspect).abs() > 0.002 || g.since == 1 {
             g.aspect = aspect
-            let back = std.f32.clamp(1.25 - aspect, 0.0, 0.85)
-            w.rig = bxr.input.Rig { pos: v3(0.0, back * 0.45, back * 0.95) }
+            w.rig = page_view(proj)
         }
         return
     }
@@ -604,23 +682,59 @@ priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 }
 
+/// Take a place at the table once. If the room scan settles at a different height, ease to it
+/// without turning the bench or re-centring it on a player who has since walked around.
+priv fn at_table(mut g: Game, f: bxr.input.Frame) {
+    if g.since < 4 || g.moving_stand { return }
+    if !g.on_real {
+        if g.chosen { return }
+        if nearest_table(f) is .Some(i) {
+            let p = f.plane(i)
+            g.glide = .Some(on_table(p, f.head.pos))
+            g.table_id = .Some(p.id)
+            g.on_real = true
+        }
+        return
+    }
+    let to = g.glide ?? Spot { pos: g.stand.pos, yaw: bxr.input.heading(g.stand) }
+    // A room scan can also replace a plane. Only accept a replacement under the bench.
+    let at: Option<u64> = .None
+    for i in 0..f.plane_count {
+        if g.table_id == .Some(f.plane(i).id) && is_table(f.plane(i)) { at = .Some(i); break }
+    }
+    if at.is_none() { at = plane_under(f, to.pos) }
+    let .Some(i) = at else { return }
+    let p = f.plane(i)
+    g.table_id = .Some(p.id)
+    let y = table_height(p.pose, to.pos) + LIE
+    if (to.pos.y - y).abs() > 0.005 {
+        to.pos.y = y
+        g.glide = .Some(to)
+    }
+}
+
 /// Turns the headset's planes into solid ones, and lays the bench on the first table it finds.
-priv fn find_surfaces(mut g: Game, f: bxr.input.Frame) {
+priv fn find_surfaces(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    at_table(mut g, f)
+    let floor = g.floor_y
     for i in 0..f.plane_count {
         let q = f.plane(i)
         let level = is_level(q)
-        if level && q.label == LABEL_FLOOR { g.floor_y = q.pose.pos.y }
+        let support = level && g.on_real && g.table_id == .Some(q.id)
+        if g.since < 4 && is_table(q) { continue }
+        if level && q.label == LABEL_FLOOR && (q.pose.pos.y - floor).abs() >= 0.004 { g.floor_y = q.pose.pos.y }
         if !level && q.label != LABEL_WALL { continue }
         let at: Option<u64> = .None
         for k in 0..g.found.len() { if g.found[k].id == q.id { at = .Some(k) } }
         if at is .Some(k) {
             let was = g.found[k]
-            let same = was.half == q.half && was.pose.pos.distance(q.pose.pos) < 0.004 && was.pose.rot.dot(q.pose.rot).abs() > 0.99999
+            let same = was.half.sub(q.half).length() < 0.004 && was.pose.pos.distance(q.pose.pos) < 0.004
+                && was.pose.rot.dot(q.pose.rot).abs() > 0.99999
             if same { continue }
             g.p.remove(was.body)
-            g.found[k] = solid_plane(mut g.p, q, g.stand, level)
+            g.found[k] = solid_plane(mut g.p, q, g.stand, level, support)
         } else if g.found.len().to_u32() < bxr.abi.MAX_PLANES.to_u32() {
-            g.found.push(solid_plane(mut g.p, q, g.stand, level))
+            g.found.push(solid_plane(mut g.p, q, g.stand, level, support))
         }
     }
     let k: u64 = 0
@@ -633,15 +747,27 @@ priv fn find_surfaces(mut g: Game, f: bxr.input.Frame) {
         g.found[k] = g.found[last]
         g.found.truncate(last)
     }
-    if g.chosen || g.on_real || g.since < 5 || g.moving_stand { return }
-    if nearest_table(f) is .Some(i) {
-        g.glide = .Some(on_table(f.plane(i), f.head.pos))
-        g.on_real = true
+    // A late floor measurement also changes the fallback floor beyond the scanned polygon.
+    if g.floor_y != floor {
+        g.stale = true
+        let here = g.stand
+        set_stand(mut g, mut w, here)
     }
 }
 
-priv fn solid_plane(mut p: bxr.phys.Physics, q: bxr.input.Plane, stand: bxr.input.Pose, level: bool) -> Found {
-    let at = stand.relative(bxr.input.Pose { pos: q.pose.point(v3(0.0, -0.04, 0.0)), rot: q.pose.rot })
+/// While gliding up onto a table, its collider must stay under the board. A noisy tilt of the
+/// supporting plane should never put a corner through the level playing surface.
+priv fn plane_pose(pose: bxr.input.Pose, stand: bxr.input.Pose, support: bool) -> bxr.input.Pose {
+    let top = pose
+    if support {
+        top.pos.y = std.f32.min(table_height(pose, stand.pos), stand.pos.y - LIE)
+        top.rot = math.Quat.from_rotation_y(bxr.input.heading(pose))
+    }
+    stand.relative(bxr.input.Pose { pos: top.point(v3(0.0, -0.04, 0.0)), rot: top.rot })
+}
+
+priv fn solid_plane(mut p: bxr.phys.Physics, q: bxr.input.Plane, stand: bxr.input.Pose, level: bool, support: bool) -> Found {
+    let at = plane_pose(q.pose, stand, support)
     let half = v3(std.f32.max(q.half.x, 0.02), 0.04, std.f32.max(q.half.y, 0.02))
     let body = p.add(bxr.phys.Body { shape: .Box { half }, kind: .Static, pos: at.pos, rot: at.rot, layer: LAYER_FIXED, friction: 0.7 })
     Found { id: q.id, body, half: q.half, pose: q.pose, level }
@@ -668,11 +794,19 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     let same = was.pos == to.pos && was.rot == to.rot
     if same && !g.stale { return }
     if !same {
+        let turn = to.rot.conjugate().mul(was.rot)
         for i in 0..g.ids.len() {
-            let (pos, rot) = g.p.pose(g.ids[i])
-            if on_bench(pos) || g.p.held(g.ids[i]) { continue }
+            let id = g.ids[i]
+            let (pos, rot) = g.p.pose(id)
+            if on_bench(pos) || g.p.held(id) { continue }
             let at = to.relative(was.compose(bxr.input.Pose { pos, rot }))
-            g.p.teleport(g.ids[i], at.pos, at.rot)
+            // A teleport clears velocity. Change the coordinates of a throw as well as its pose.
+            let v = g.p.velocity(id)
+            let spin = g.p.angular_velocity(id)
+            g.p.teleport(id, at.pos, at.rot)
+            if v != math.Vec3.ZERO || spin != math.Vec3.ZERO {
+                g.p.set_velocity(id, turn.mul_vec3(v), turn.mul_vec3(spin))
+            }
         }
     }
     g.stand = to
@@ -688,7 +822,7 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     }
     for i in 0..g.found.len() {
         let q = g.found[i]
-        let at = to.relative(bxr.input.Pose { pos: q.pose.point(v3(0.0, -0.04, 0.0)), rot: q.pose.rot })
+        let at = plane_pose(q.pose, to, q.level && g.on_real && g.table_id == .Some(q.id))
         g.p.teleport(q.body, at.pos, at.rot)
     }
 
@@ -698,11 +832,7 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     w.set_pos(g.handle, bar.pos)
     w.set_rot(g.handle, bar.rot)
     for i in 0..g.labels.len() { g.labels[i].text.place(mut w, to.compose(g.labels[i].at)) }
-    for i in 1..3u32 {
-        let at = to.compose(button_pose(i))
-        g.poke.place(i, at)
-        g.pointer.place(i, bxr.input.Pose { pos: at.point(v3(0.0, 0.0, 0.0)), rot: at.rot })
-    }
+    for i in 1..6u32 { place_button(mut g, to, i) }
     let long = to.pos.y - g.floor_y - BOARD_THICK
     let legs = !g.on_real && long > 0.12
     w.set_shown(g.apron, legs)
@@ -729,20 +859,24 @@ priv fn press_buttons(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: 
     g.pointer.visible = !flat
     for i in 0..2u64 {
         let over = g.stand.relative(still(hands[i].pinch)).pos
-        let busy = g.held[i] != NOBODY || g.moving_stand || (flat && (i == 0 || g.mouse.piece != NOBODY))
+        let busy = g.held[i] != NOBODY || g.moving_stand || (flat && (i == 0 || g.mouse.piece != NOBODY && g.mouse.landing == 0.0))
         // Over the bench a hand works by touch, and a ray would only be in the way.
         g.pointer.mute[i] = busy || g.loco.busy[i] || (!flat && reaching(over))
         g.poke.mute[i] = busy || flat
     }
     let pointed = g.pointer.update(mut w, hands, f.head.pos)
     let poked = g.poke.update(mut w, hands)
+    let pressed: u32 = 0
     for i in 0..2u64 {
         let id = poked.pressed[i] ?? pointed[i].clicked ?? 0
-        if id == 0 { continue }
+        if id == 0 || id == pressed { continue }
+        pressed = id
+        if id >= MUSIC { toggle_sound(mut g, mut w, id); continue }
+        g.audio.action = true
         noticed(mut g)
         if id == GO { arm(mut g, mut w) } else { tidy(mut g, mut w) }
     }
-    for i in 0..2u64 {
+    for i in 0..5u64 {
         let id = i.to_u32() + 1
         let sink = g.poke.depth(id)
         for h in 0..2u64 { if pointed[h].dragging == .Some(id) { sink = 0.008 } }
@@ -764,26 +898,44 @@ priv fn piece_of(g: Game, e: Option<bxr.Entity>) -> u32 {
 }
 
 priv fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
-    let near = false
+    let near: [bool; 2] = [false; 2]
+    let far = false
     for i in 0..2u64 {
-        if hands[i].active && reaching(g.stand.relative(still(hands[i].pinch)).pos) { near = true }
+        near[i] = reaching(g.stand.relative(still(hands[i].pinch)).pos)
         g.grabber.mute[i] = g.pointer.busy(i.to_u32()) || g.poke.busy(i.to_u32()) || g.loco.busy[i] || g.stage == .Tidying
+        if hands[i].active && !near[i] && !g.grabber.mute[i] && g.grabber.held(i.to_u32()).is_none() { far = true }
     }
     let bare = hands[0].kind == bxr.abi.HAND_TRACKED_HAND || hands[1].kind == bxr.abi.HAND_TRACKED_HAND
     g.grabber.near = if bare { 0.022 } else { 0.03 }
-    // Things out of reach, such as whatever fell on the floor, come along the ray.
-    g.grabber.far = if near { 0.0 } else { 5.0 }
+    // One hand can retrieve a stray while the other works by touch. The grabber shares one ray
+    // length, so keep the near hand from pulling a piece across the board when it closes on air.
+    g.grabber.far = if far { 5.0 } else { 0.0 }
+    if far {
+        for i in 0..2u64 {
+            if !near[i] || !hands[i].active || g.grabber.mute[i] || g.grabber.held(i.to_u32()).is_some() { continue }
+            let bar = bxr.input.Pose { pos: w.pos(g.handle), rot: w.rot(g.handle) }
+            let shape = handle_item(g.handle).shape
+            let d = g.grabber.near
+            g.grabber.mute[i] = shape.distance(bar, math.Vec3.ONE, hands[i].pinch) > d
+                && shape.distance(bar, math.Vec3.ONE, hands[i].grip.pos) > d
+                && g.p.nearest(g.stand.relative(still(hands[i].pinch)).pos, d).is_none()
+                && g.p.nearest(g.stand.relative(hands[i].grip).pos, d).is_none()
+        }
+    }
     let what = g.grabber.update(mut w, hands, f.head.pos, f.dt)
     let turn = g.stand.rot.conjugate()
     for i in 0..2u64 {
-        if what.grabbed[i] is .Some(e) {
+        if what.grabbed[i] is .Some(e) && g.grabber.held(i.to_u32()) == .Some(e) {
             noticed(mut g)
+            g.audio.action = true
             let loud: f32 = if e == g.handle { 0.5 } else { 0.35 }
-            w.sound(bxr.abi.SND_GRAB, hands[i].pinch, loud, 1.1)
+            g.audio.effect(mut w, bxr.abi.SND_GRAB, hands[i].pinch, loud, 1.1)
             w.haptic(i.to_u32(), 0.4, 16.0)
             if e == g.handle { g.moving_stand = true; g.glide = .None; g.chosen = true; g.on_real = false; g.stale = true }
         }
         if what.released[i] is .Some(t) {
+            // A release and the other hand's grip can arrive in the same frame.
+            if g.grabber.held((1 - i).to_u32()) == .Some(t.entity) { continue }
             noticed(mut g)
             if t.entity == g.handle { put_down(mut g, mut w, f); continue }
             let k = piece_of(g, .Some(t.entity))
@@ -826,17 +978,29 @@ priv fn carry_stand(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let pos = t.pose.pos.sub(rot.mul_vec3(grip))
     pos.y = std.f32.clamp(pos.y, g.floor_y + BOARD_THICK + 0.01, g.floor_y + 1.4)
     let next = bxr.input.Pose { pos: g.stand.pos.lerp(pos, bxr.anim.damp_factor(18.0, f.dt)), rot }
+    if f.mode == bxr.abi.MODE_AR {
+        g.on_real = false
+        if plane_under(f, next.pos) is .Some(i) {
+            let p = f.plane(i)
+            next.pos.y = std.f32.max(next.pos.y, table_height(p.pose, next.pos) + LIE)
+            g.table_id = .Some(p.id)
+            g.on_real = true
+        }
+    }
     set_stand(mut g, mut w, next)
 }
 
 /// Lets go of the bench. Just above a real table, it drops onto it.
 priv fn put_down(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.moving_stand = false
-    w.sound(bxr.abi.SND_DROP, g.stand.pos, 0.6, 0.7)
+    g.audio.effect(mut w, bxr.abi.SND_DROP, g.stand.pos, 0.6, 0.7)
     if f.mode != bxr.abi.MODE_AR { return }
     if plane_under(f, g.stand.pos) is .Some(i) {
-        let ahead = g.stand.rot.mul_vec3(math.Vec3.Z)
-        g.glide = .Some(Spot { pos: v3(g.stand.pos.x, f.plane(i).pose.pos.y + LIE, g.stand.pos.z), yaw: std.f32.atan2(ahead.x, ahead.z) })
+        let p = f.plane(i)
+        let pos = g.stand.pos
+        pos.y = table_height(p.pose, pos) + LIE
+        g.glide = .Some(Spot { pos, yaw: bxr.input.heading(g.stand) })
+        g.table_id = .Some(p.id)
         g.on_real = true
         g.stale = true
     }
@@ -860,8 +1024,7 @@ priv fn drop_all(mut g: Game, w: bxr.World) {
     }
     if g.mouse.piece != NOBODY {
         if g.mouse.carrying { g.p.release(g.ids[g.mouse.piece.to_u64()], math.Vec3.ZERO, math.Vec3.ZERO) }
-        g.mouse.piece = NOBODY
-        g.mouse.carrying = false
+        g.mouse = Mouse {}
     }
 }
 
@@ -890,6 +1053,7 @@ priv fn is_home(g: Game, i: u64) -> bool {
 pub fn tidy(mut g: Game, mut w: bxr.World) {
     if g.stage == .Tidying { return }
     note_places(mut g, w)
+    g.helped = false
     for i in 0..g.ids.len() { g.to[i] = Home { pos: g.parts[i].pos, rot: g.parts[i].rot } }
     take_off(mut g, mut w)
 }
@@ -899,7 +1063,7 @@ fn take_off(mut g: Game, mut w: bxr.World) {
     g.stage = .Tidying
     g.clock = 0.0
     g.gate_open = [false; 2]
-    w.sound(bxr.abi.SND_WHOOSH, g.stand.pos, 0.5, 1.0)
+    g.audio.effect(mut w, bxr.abi.SND_WHOOSH, g.stand.pos, 0.5, 1.0)
 }
 
 /// Lets go of everything, and remembers where it all is as both ends of a flight.
@@ -952,7 +1116,7 @@ priv fn direct(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         for i in 0..g.ids.len() { g.p.teleport(g.ids[i], g.to[i].pos, g.to[i].rot) }
         g.stage = .Ready
         g.clock = 0.0
-        w.sound(bxr.abi.SND_DROP, g.stand.pos, 0.5, 1.1)
+        g.audio.effect(mut w, bxr.abi.SND_DROP, g.stand.pos, 0.5, 1.1)
         return
     }
     if g.stage == .Armed && g.clock > 0.5 {
@@ -983,7 +1147,7 @@ priv fn open_gate(mut g: Game, mut w: bxr.World, i: u64) {
     if g.gate_open[i] { return }
     g.gate_open[i] = true
     g.p.wake(g.ids[i])
-    w.sound(bxr.abi.SND_CLICK, g.stand.point(g.parts[i].pos), 0.5, 0.8)
+    g.audio.effect(mut w, g.audio.latch, g.stand.point(g.parts[i].pos), 0.56, if i == MARBLE { 1.1 } else { 0.9 })
 }
 
 /// Gates sink through the slope and rise again.
@@ -1018,16 +1182,10 @@ priv fn piece_at(g: Game, b: bxr.phys.BodyId) -> u32 {
     if i < g.piece_at.len() { g.piece_at[i] } else { NOBODY }
 }
 
-/// How high a piece sounds: small and metal ring, big and wooden knock.
-priv fn pitch_of(q: Part) -> f32 {
-    let h = q.half()
-    let k = std.f32.sqrt(std.f32.sqrt(0.0000156 / (h.x * h.y * h.z)))
-    std.f32.clamp(k, 0.7, 1.7) * (if q.metal { 1.9 } else { 1.0 })
-}
-
 /// Turns new contacts into knocks and buzzes as hard as the blow.
 priv fn hear(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    g.voices = std.f32.min(g.voices + f.dt * 38.0, 6.0)
+    let tap = Knock {}
+    let knock = Knock {}
     for i in 0..2u64 { g.buzz[i] = std.f32.max(g.buzz[i] - f.dt, 0.0) }
     let rang = false
     for i in 0..g.p.contacts_begun().len() {
@@ -1042,6 +1200,7 @@ priv fn hear(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             g.calm = 0.0
             g.touched = true
             if t.speed < 0.06 || g.buzz[h] > 0.0 { continue }
+            g.audio.action = true
             let hard = std.f32.clamp(t.speed * 0.45, 0.06, 0.9)
             w.haptic(h.to_u32(), hard, 8.0 + hard * 22.0)
             g.buzz[h] = 0.04
@@ -1050,20 +1209,20 @@ priv fn hear(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             if t.speed > 0.05 { rang = true; g.bell_swing.velocity += 6.0 }
             continue
         }
-        if t.speed < 0.12 || g.voices < 1.0 { continue }
-        g.voices -= 1.0
-        let q = g.parts[k.to_u64()]
-        let pitch = pitch_of(q)
-        if a != NOBODY && b != NOBODY { pitch = (pitch + pitch_of(g.parts[b.to_u64()])) * 0.5 }
-        let loud = std.f32.clamp(t.speed * 0.32, 0.05, 0.85)
-        // Light things tap. Heavy ones, and anything fast, knock.
-        let light = q.form == .Domino || t.speed < 0.5
-        w.sound(if light { bxr.abi.SND_CLICK } else { bxr.abi.SND_IMPACT }, g.stand.point(t.point), loud * (if light { 0.8 } else { 1.0 }), pitch)
+        if t.speed < 0.12 { continue }
+        let hit = Knock { piece: k.to_u64(), point: t.point, speed: t.speed }
+        if g.parts[hit.piece].form == .Domino {
+            if t.speed > tap.speed { tap = hit }
+        } else if t.speed > knock.speed { knock = hit }
     }
+    impacts(mut g, mut w, tap, knock)
     if rang {
-        w.sound(bxr.abi.SND_CHIME, g.stand.point(bell_at()), 0.55, 1.5)
+        if g.audio.ring_wait == 0.0 {
+            g.audio.effect(mut w, g.audio.brass, g.stand.point(bell_at()), 0.63, 1.0)
+            g.audio.ring_wait = 0.7
+        }
         // Not while someone is building: the tower of planks can fall their way.
-        let building = g.record.now > 0.04 || g.mouse.carrying || g.held[0] != NOBODY || g.held[1] != NOBODY
+        let building = g.record.now > 0.0 || g.mouse.carrying || g.held[0] != NOBODY || g.held[1] != NOBODY
         if is_home(g, HEAVY) && !building { open_gate(mut g, mut w, 1) }
     }
     let lean = g.bell_swing.step(0.0, f.dt)
@@ -1163,40 +1322,56 @@ priv fn shade(
 // ── The tower ──────────────────────────────────────────────────────────────────────────────────
 
 priv fn score(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    if g.since == 1 && g.record.best == 0.0 {
-        if w.saved("best") is .Some(s) { g.record.best = read_best(s) }
-    }
     g.spans.clear()
-    g.stack.clear()
     if g.stage != .Tidying {
+        let occupied = false
         for i in 0..g.ids.len() {
-            if g.p.held(g.ids[i]) { continue }
-            let (pos, rot) = g.p.pose(g.ids[i])
-            if math.Vec2.new(pos.x - RING.x, pos.z - RING.z).length() > RING_RADIUS + 0.01 || pos.y < 0.0 { continue }
-            if g.p.velocity(g.ids[i]).length() > 0.08 { continue }
-            let tall = height_of(g.parts[i], rot)
-            g.spans.push(Span { low: pos.y - tall, high: pos.y + tall })
-            g.stack.push(i.to_u32())
+            let id = g.ids[i]
+            let (pos, rot) = g.p.pose(id)
+            if pos.y < 0.0 || !over_ring(pos) { continue }
+            occupied = true
+            if g.p.held(id) || g.p.velocity(id).length_sq() > 0.08 * 0.08 || g.p.angular_velocity(id).length_sq() > 0.6 * 0.6 { continue }
+            g.spans.push(footprint(i, g.parts[i], pos, rot))
         }
+        // A wobble or lifting the base can take the height to zero without clearing the ring.
+        if !occupied { g.helped = false }
     }
-    let height = tower_height(g.spans)
-    if height == 0.0 && g.stage != .Tidying { g.helped = false }
-    if g.helped {
-        g.record.now = height
-    } else if g.record.step(height, f.dt) {
+    let (height, stacked) = measure(mut g.spans)
+    let before = g.record.stood
+    let won = g.record.step(height, f.dt, stacked && !g.helped)
+    if g.cheer > 0.0 && (won || height < g.record.best - 0.003 || !g.record.eligible) {
+        g.cheer = 0.0
+        wave(g, mut w)
+    }
+    if won {
+        g.stack.clear()
+        for a in g.spans { if a.grounded { g.stack.push(a.piece) } }
         w.save("best", write_best(g.record.best))
         g.cheer = 1.6
         noticed(mut g)
-        let top = g.stand.point(RING.add(v3(0.0, height, 0.0)))
-        w.sound(bxr.abi.SND_CHIME, top, 0.8, 1.0 + std.f32.min(height, 0.7) * 0.7)
         for i in 0..2u32 { w.haptic(i, 0.35, 40.0) }
     }
+    coach(mut g, mut w, f.dt, before, won)
     g.labels[TOWER_CM].text.set_int(mut w, "", cm(height))
     g.labels[BEST_CM].text.set_int(mut w, "", cm(g.record.best))
     g.labels[HINT].text.set(mut w, hint(g, f))
 
-    let carrying = g.mouse.carrying || g.held[0] != NOBODY || g.held[1] != NOBODY
-    let glow: f32 = if carrying { 1.0 } else { 0.0 }
+    let timing = g.record.eligible && height >= g.record.best + BETTER
+    w.set_shown(g.track, timing)
+    w.set_shown(g.progress, timing && g.record.stood > 0.0)
+    if timing {
+        let length = LINE * std.f32.min(g.record.stood / STAND, 1.0)
+        w.set_pos(g.progress, line_at(length).add(v3(0.0, ROOT_DOWN, 0.0)))
+        w.set_scale(g.progress, v3(length, 0.010, 0.003))
+    }
+
+    let glow: f32 = if g.mouse.carrying { if g.mouse.over_ring { 1.0 } else { 0.35 } } else { 0.0 }
+    for hand in 0..2u64 {
+        if g.held[hand] == NOBODY { continue }
+        let at = g.p.center(g.ids[g.held[hand].to_u64()])
+        if at.y > 0.0 && over_ring(at) { glow = 1.0; break }
+        glow = 0.35
+    }
     if g.ring_glow != glow {
         let step = f.dt * 4.0
         g.ring_glow += std.f32.clamp(glow - g.ring_glow, -step, step)
@@ -1206,20 +1381,27 @@ priv fn score(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let r = rule()
     let front = r.pos.z + 0.001
     let y = std.f32.clamp(g.slide.step(height, f.dt), 0.003, RULE_HEIGHT)
-    w.set_pos(g.slider, v3(r.pos.x, y + ROOT_DOWN, front))
+    // The two clips meet the scale from opposite edges, leaving the graduations readable.
+    w.set_pos(g.slider, v3(r.pos.x - 0.032, y + ROOT_DOWN, front))
     let mark = std.f32.clamp(g.record.best, 0.003, RULE_HEIGHT)
-    w.set_pos(g.marker, v3(r.pos.x, mark + ROOT_DOWN, front))
+    w.set_pos(g.marker, v3(r.pos.x + 0.038, mark + ROOT_DOWN, front))
     w.set_shown(g.marker, g.record.best > 0.0)
 
-    // A new best runs up the tower as a glow.
     if g.cheer > 0.0 {
         g.cheer = std.f32.max(g.cheer - f.dt, 0.0)
-        for i in 0..g.stack.len() {
-            let k = g.stack[i].to_u64()
-            let (pos, _) = g.p.pose(g.ids[k])
-            let wave = 1.0 - ((1.6 - g.cheer) * 0.9 - pos.y * 0.9 - 0.15).abs() * 3.0
-            paint(g, mut w, k, f.blend == bxr.abi.BLEND_ADDITIVE, if g.cheer == 0.0 { 1.0 } else { 1.0 + 0.6 * std.f32.max(wave, 0.0) })
-        }
+        wave(g, mut w)
+    }
+}
+
+/// A new best runs up the tower as a glow. A hovered block stays highlighted when it ends.
+priv fn wave(g: Game, mut w: bxr.World) {
+    for i in 0..g.stack.len() {
+        let k = g.stack[i]
+        let y = g.p.center(g.ids[k.to_u64()]).y
+        let normal: f32 = if k == g.lit[0] || k == g.lit[1] { 1.55 } else { 1.0 }
+        let glow = 1.6 - ((1.6 - g.cheer) * 0.9 - y * 0.9 - 0.15).abs() * 1.8
+        let light = if g.cheer == 0.0 { normal } else { std.f32.max(normal, glow) }
+        paint(g, mut w, k.to_u64(), g.blend == bxr.abi.BLEND_ADDITIVE, light)
     }
 }
 
@@ -1233,12 +1415,27 @@ fn height_of(q: Part, rot: math.Quat) -> f32 {
 }
 
 priv fn hint(g: Game, f: bxr.input.Frame) -> str {
-    if g.cheer > 0.0 { return "A new best." }
     if g.helped { return "Built for you, so it isn't a best." }
-    if g.record.now > 0.08 && g.record.now > g.record.best { return "Let it stand for a second." }
+    if g.stage == .Tidying { return "Returning the pieces." }
     if g.moving_stand { return "Set the bench down where you like." }
-    if g.touched { return "Build a tower on the white ring." }
-    if f.mode == bxr.abi.MODE_FLAT { return "Click a domino. Drag a block to the white ring." }
-    if f.has_joints(0) || f.has_joints(1) { return "Pinch a block to lift it. Push with a finger." }
-    "Squeeze to lift a block. Push with the mallet."
+    if g.audio.speaking > 0.0 {
+        if g.audio.line == START && g.mouse.carrying && g.mouse.over_ring && g.mouse.landing == 0.0 {
+            return "Start on the brass ring. Let go to stack it."
+        }
+        return LINES[g.audio.line].caption
+    }
+    if g.cheer > 0.0 { return "A new best." }
+    if g.mouse.carrying && g.mouse.landing == 0.0 {
+        if g.mouse.over_ring { return "Let go to stack it." }
+        return "Drag to the brass ring."
+    }
+    if g.record.eligible && g.record.now >= g.record.best + BETTER { return "Let it stand for a second." }
+    if g.record.now > 0.0 && !g.record.eligible { return "Add a block. Let it stand for a second." }
+    if g.touched { return "Stack blocks on the brass ring." }
+    if f.mode == bxr.abi.MODE_FLAT {
+        if f.device == bxr.abi.DEVICE_PHONE { return "Tap a domino. Drag a block to the brass ring." }
+        return "Click a domino. Drag a block to the brass ring."
+    }
+    if f.has_joints(0) || f.has_joints(1) { return "Pinch a block. Stack it on the brass ring." }
+    "Squeeze to lift. Stack blocks on the brass ring."
 }

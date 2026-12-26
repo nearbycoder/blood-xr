@@ -1,0 +1,220 @@
+/// A loaded bench in motion, on a page, in a headset and in a measured room.
+namespace workbench
+
+priv fn loaded(mode: u32) -> Sim {
+    let s = start(mode, if mode == bxr.abi.MODE_AR { bxr.abi.BLEND_ALPHA } else { bxr.abi.BLEND_OPAQUE })
+    run(mut s, 0.2)
+    s.g.touched = true
+    for k in 0..3u64 {
+        s.g.p.teleport(s.g.ids[TOP_CUBES + k], RING.add(v3(0.0, 0.025 + 0.05 * k.to_f32(), 0.0)), math.Quat.IDENTITY)
+    }
+    run(mut s, 1.4)
+    assert near(s.g.record.best, 0.15, 0.002)
+    s
+}
+
+priv fn table(mut s: Sim, y: f32, half: f32 = 1.1) {
+    put_plane(mut s, 0, v3(0.2, y, -1.1), math.Vec2.new(half, 0.6), LABEL_TABLE)
+}
+
+test "bench: stepping into VR with a tower and back to the page never restarts the opening show" {
+    let s = loaded(bxr.abi.MODE_FLAT)
+    s.f = bxr.stage.person(bxr.abi.MODE_VR)
+    run(mut s, 4.0)
+    assert s.g.touched && near(s.g.record.now, 0.15, 0.002) && is_standing(s)
+    stick(mut s, 0, -0.85, 0.0)
+    run(mut s, 0.8)
+    assert eye_of(s).x < -0.3 && near(s.g.record.now, 0.15, 0.002)
+    s.f = bxr.stage.person(bxr.abi.MODE_FLAT)
+    run(mut s, 2.5)
+    assert s.g.touched && near(s.g.record.now, 0.15, 0.002) && is_standing(s)
+    assert s.g.shows == 0 && s.g.stage == .Ready
+}
+
+test "bench: a late table appearing through a seated player's bench cannot strike the tower" {
+    let s = loaded(bxr.abi.MODE_AR)
+    bxr.stage.look(mut s.f, still(v3(0.0, 1.26, 0.0)))
+    s.g.glide = .Some(before(s.f.head))
+    run(mut s, 1.2)
+    assert near(s.g.stand.pos.y, 0.60, 0.002)
+    s.g.p.wake(s.g.ids[TOP_CUBES])
+    table(mut s, 0.72)
+    for _ in 0..160u64 {
+        tick(mut s)
+        assert near(s.g.record.now, 0.15, 0.002) && is_standing(s)
+    }
+    assert near(s.g.stand.pos.y, 0.72 + LIE, 0.001)
+}
+
+test "bench: millimetre noise leaves both the bench and its table collider alone" {
+    let s = loaded(bxr.abi.MODE_AR)
+    table(mut s, 0.72)
+    run(mut s, 1.5)
+    let at = s.g.stand
+    let id = s.g.found[0].body
+    for i in 0..90u64 {
+        let d: f32 = if i % 2 == 0 { 0.002 } else { -0.002 }
+        table(mut s, 0.72 + d, 1.1 + d)
+        tick(mut s)
+        assert s.g.stand.pos == at.pos && s.g.found[0].body == id
+    }
+}
+
+test "bench: remeasuring the table follows its height and keeps the tower level" {
+    let s = loaded(bxr.abi.MODE_AR)
+    table(mut s, 0.72)
+    run(mut s, 1.5)
+    let at = s.g.stand
+    bxr.stage.look(mut s.f, still(v3(0.36, 1.58, -0.11)))
+    s.g.p.wake(s.g.ids[TOP_CUBES])
+    table(mut s, 0.775)
+    let y = at.pos.y
+    for _ in 0..130u64 {
+        tick(mut s)
+        assert s.g.stand.pos.y >= y && s.g.stand.pos.y - y < 0.008
+        y = s.g.stand.pos.y
+        assert is_standing(s) && near(s.g.record.now, 0.15, 0.002)
+    }
+    assert near(y, 0.775 + LIE, 0.001)
+    assert near(at.pos.x, s.g.stand.pos.x, 0.001) && near(at.pos.z, s.g.stand.pos.z, 0.001)
+}
+
+test "bench: a flying block outside the bench keeps its world momentum when the bench moves" {
+    let s = loaded(bxr.abi.MODE_VR)
+    let k = TOP_CUBES + 3
+    let id = s.g.ids[k]
+    s.g.p.teleport(id, v3(0.86, 0.25, 0.0), math.Quat.IDENTITY)
+    s.g.p.set_velocity(id, v3(1.0, 1.1, 0.0), v3(2.0, 0.0, 0.0))
+    let start = world_of(s, k)
+    s.g.glide = .Some(Spot { pos: s.g.stand.pos.add(v3(-0.2, -0.2, 0.05)), yaw: 0.5 })
+    run(mut s, 0.2)
+    let delta = world_of(s, k).sub(start)
+    assert delta.x > 0.17 && delta.x < 0.22 && delta.z.abs() < 0.01
+    assert delta.y > 0.0 && delta.y < 0.05
+    let spin = s.g.stand.rot.mul_vec3(s.g.p.angular_velocity(id))
+    assert spin.x > 1.7 && spin.z.abs() < 0.01 && near(s.g.record.now, 0.15, 0.002)
+}
+
+test "bench: changing input leaves no invisible mallet or fingertips among the blocks" {
+    let s = loaded(bxr.abi.MODE_VR)
+    mallet(mut s, 0, s.g.stand.point(v3(-0.1, 0.10, 0.25)), false)
+    run(mut s, 0.1)
+    assert s.g.hands.pushing[0] && s.g.p.center(s.g.hands.bodies[HEAD]).y > 0.0
+    open_hand(mut s, 0, s.g.stand.point(v3(-0.3, 0.16, 0.25)), false)
+    run(mut s, 0.2)
+    assert s.g.hands.pushing[0] && s.g.p.center(s.g.hands.bodies[HEAD]).y < -50.0
+    assert s.g.p.center(s.g.hands.bodies[1]).y > 0.0
+    mallet(mut s, 0, s.g.stand.point(v3(-0.35, 0.20, 0.25)), false)
+    run(mut s, 0.2)
+    assert s.g.p.center(s.g.hands.bodies[1]).y < -50.0 && near(s.g.record.now, 0.15, 0.002)
+}
+
+test "bench: resetting while a hand crosses the pieces does not sweep through the fresh layout" {
+    let s = loaded(bxr.abi.MODE_VR)
+    let a = s.g.stand.point(v3(0.09, 0.075, 0.036))
+    let b = s.g.stand.point(v3(0.34, 0.075, 0.036))
+    mallet(mut s, 0, a, false)
+    run(mut s, 0.2)
+    tidy(mut s.g, mut s.w)
+    glide_mallet(mut s, 0, a, b, 0.7, false)
+    for _ in 0..12u64 { tidy(mut s.g, mut s.w); tick(mut s) }
+    run(mut s, 1.0)
+    assert s.g.stage == .Ready && all_home(s) && near(s.g.record.best, 0.15, 0.002)
+}
+
+test "bench: the two ruler marks leave the numerals clear at a whole ten" {
+    let s = loaded(bxr.abi.MODE_FLAT)
+    s.g.p.teleport(s.g.ids[TOP_CUBES + 3], RING.add(v3(0.0, 0.175, 0.0)), math.Quat.IDENTITY)
+    run(mut s, 1.5)
+    let r = rule()
+    assert near(s.w.pos(s.g.slider).y - ROOT_DOWN, 0.20, 0.001)
+    assert near(s.w.pos(s.g.marker).y - ROOT_DOWN, 0.20, 0.001)
+    // Leaning in from either side at 45 degrees, each millimetre in front of the text
+    // covers another millimetre of the face.
+    let front = r.pos.z + r.half.z + 0.001
+    let left = s.w.pos(s.g.slider)
+    let a = s.w.scale(s.g.slider).scale(0.025)
+    let right = s.w.pos(s.g.marker)
+    let b = s.w.scale(s.g.marker).scale(0.025)
+    assert left.x + a.x + (left.z + a.z - front) < r.pos.x - 0.011
+    assert right.x - b.x - (right.z + b.z - front) > r.pos.x + 0.023
+}
+
+test "bench: carrying a loaded bench onto a table stops at the surface before letting go" {
+    let s = loaded(bxr.abi.MODE_AR)
+    table(mut s, 0.72)
+    run(mut s, 1.5)
+    let bar = s.w.pos(s.g.handle)
+    glide_mallet(mut s, 0, bar.add(v3(0.0, 0.2, 0.15)), bar, 0.4, false)
+    glide_mallet(mut s, 0, bar, bar, 0.1, true)
+    assert s.g.moving_stand
+    let lifted = bar.add(v3(-0.09, 0.10, -0.04))
+    glide_mallet(mut s, 0, bar, lifted, 0.5, true)
+    let down = bar.add(v3(-0.125, -0.055, -0.06))
+    for i in 1..=60u64 {
+        mallet(mut s, 0, lifted.lerp(down, i.to_f32() / 60.0), true)
+        s.g.p.wake(s.g.ids[TOP_CUBES])
+        tick(mut s)
+        assert s.g.stand.pos.y >= 0.72 + LIE - 0.001 && near(s.g.record.now, 0.15, 0.002)
+    }
+    glide_mallet(mut s, 0, down, down, 0.2, false)
+    run(mut s, 1.2)
+    assert !s.g.moving_stand && s.g.on_real && near(s.g.stand.pos.y, 0.72 + LIE, 0.001)
+    assert is_standing(s) && near(s.g.record.now, 0.15, 0.002)
+}
+
+test "bench: exchanging the handle in one frame keeps a loaded bench in the receiving hand" {
+    for give in 0..2u64 {
+        let s = loaded(bxr.abi.MODE_VR)
+        let bar = s.w.pos(s.g.handle)
+        let at = [bar.add(v3(-0.04, 0.0, 0.0)), bar.add(v3(0.04, 0.0, 0.0))]
+        let take = 1 - give
+        mallet(mut s, take, at[take], false)
+        mallet(mut s, give, at[give], true)
+        run(mut s, 0.15)
+        assert s.g.moving_stand && s.g.grabber.held(give.to_u32()) == .Some(s.g.handle)
+        mallet(mut s, take, at[take], true)
+        mallet(mut s, give, at[give], false)
+        tick(mut s)
+        assert s.g.grabber.held(take.to_u32()) == .Some(s.g.handle)
+        assert s.g.moving_stand && s.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_DROP) == 0
+        let up = at[take].add(v3(0.0, 0.10, 0.0))
+        glide_mallet(mut s, take, at[take], up, 0.45, true)
+        assert s.w.pos(s.g.handle).y > bar.y + 0.07 && near(s.g.record.now, 0.15, 0.002)
+        mallet(mut s, take, up, false)
+        tick(mut s)
+        assert !s.g.moving_stand && s.s.heard(bxr.abi.EVENT_SOUND, bxr.abi.SND_DROP) == 1
+    }
+}
+
+test "bench: a missed block lands on the measured floor even if it arrives after the table" {
+    let s = loaded(bxr.abi.MODE_AR)
+    table(mut s, 0.72)
+    run(mut s, 1.5)
+    put_plane(mut s, 1, v3(0.0, -0.12, 0.0), math.Vec2.new(3.0, 3.0), LABEL_FLOOR)
+    s.g.p.teleport(s.g.ids[TOP_CUBES + 3], v3(0.0, 0.1, 1.2), math.Quat.IDENTITY)
+    run(mut s, 1.4)
+    assert near(world_of(s, TOP_CUBES + 3).y, -0.12 + 0.025, 0.002)
+    assert near(s.g.record.now, 0.15, 0.002)
+}
+
+test "bench: a loaded table remains steady through a new plane id and noisy scans without allocating" {
+    let s = loaded(bxr.abi.MODE_AR)
+    table(mut s, 0.72)
+    run(mut s, 1.5)
+    s.f.plane_count = 0
+    run(mut s, 0.2)
+    table(mut s, 0.73)
+    s.f.plane_words[10] = 42.0
+    run(mut s, 1.3)
+    assert s.g.table_id == .Some(42) && near(s.g.stand.pos.y, 0.73 + LIE, 0.001)
+    let warm = std.perf.heap_allocs()
+    for k in 0..180u64 {
+        let t = k.to_f32() * 0.2
+        s.f.plane_words[1] = 0.73 + std.f32.sin(t) * 0.002
+        s.f.plane_words[7] = 1.1 + std.f32.cos(t) * 0.002
+        tick(mut s)
+    }
+    assert std.perf.heap_allocs() == warm
+    assert is_standing(s) && near(s.g.record.now, 0.15, 0.002)
+}

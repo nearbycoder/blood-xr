@@ -1,0 +1,209 @@
+/// A partner at the bench, spatial knocks and the music that leaves room for both.
+namespace workbench
+
+const MUSIC: u32 = 3
+const VOICE: u32 = 4
+const EFFECTS: u32 = 5
+const MIX_ON: [str; 3] = ["Music on", "Voice on", "FX on"]
+const MIX_OFF: [str; 3] = ["Music off", "Voice off", "FX off"]
+
+const START: u64 = 0
+const TOP: u64 = 1
+const HELD: u64 = 2
+const BEST: u64 = 3
+const WIDE: u64 = 4
+const TALLEST: u64 = 5
+struct Line { file: str, caption: str, seconds: f32 }
+const LINES: [Line; 6] = [
+    Line { file: "sounds/ring.mp3", caption: "Start on the brass ring.", seconds: 2.10 }
+    Line { file: "sounds/top.mp3", caption: "One more on top.", seconds: 1.44 }
+    Line { file: "sounds/held.mp3", caption: "There. It held.", seconds: 1.26 }
+    Line { file: "sounds/best.mp3", caption: "Oh, a new best!", seconds: 1.71 }
+    Line { file: "sounds/wide.mp3", caption: "Try a wider base.", seconds: 2.29 }
+    Line { file: "sounds/tallest.mp3", caption: "That's your tallest yet.", seconds: 2.22 }
+]
+
+struct BenchSound {
+    mix: u32 = 7
+    audible: bool = false
+    action: bool = false
+    started: bool = false
+    song: bool = false
+    playing: bool = false
+    rest: f32 = 0.0
+    volume: f32 = 0.0
+
+    lines: [u32; 6]
+    line: u64 = 0
+    speaking: f32 = 0.0
+    quiet: f32 = 0.0
+    taught: bool = false
+    next: bool = false
+    base: f32 = 0.0
+    collapse: f32 = 0.0
+    praise: f32 = 0.0
+    alternate: bool = false
+
+    latch: u32
+    domino: u32
+    block: u32
+    brick: u32
+    brass: u32
+    stand: u32
+    tap_wait: f32 = 0.0
+    knock_wait: f32 = 0.0
+    ring_wait: f32 = 0.0
+}
+
+fn load_sounds(mut w: bxr.World) -> BenchSound {
+    let lines: [u32; 6] = [0; 6]
+    for i in 0..6u64 { lines[i] = w.load_sound(LINES[i].file) }
+    BenchSound {
+        lines
+        latch: w.load_sound("sounds/latch.mp3"), domino: w.load_sound("sounds/domino.mp3")
+        block: w.load_sound("sounds/block.mp3"), brick: w.load_sound("sounds/brick.mp3")
+        brass: w.load_sound("sounds/brass.mp3"), stand: w.load_sound("sounds/stand.mp3")
+    }
+}
+
+fn BenchSound.on(s: BenchSound, id: u32) -> bool { s.mix & (1u32 << (id - MUSIC)) != 0 }
+
+fn show_mix(mut g: Game, mut w: bxr.World) {
+    for i in 0..3u64 {
+        let enabled = g.audio.on(i.to_u32() + MUSIC)
+        g.labels[MIX_LABEL + i].text.set(mut w, if enabled { MIX_ON[i] } else { MIX_OFF[i] })
+        w.set_color(g.caps[i + 2], tint(if enabled { 0xe8b45a } else { 0x665f58 }, false, false, 1.2))
+    }
+}
+
+fn toggle_sound(mut g: Game, mut w: bxr.World, id: u32) {
+    g.audio.mix = g.audio.mix ^ (1u32 << (id - MUSIC))
+    w.save("mix", "${g.audio.mix}")
+    if id == MUSIC { g.audio.rest = 0.0; g.audio.action = g.audio.on(MUSIC) }
+    show_mix(mut g, mut w)
+}
+
+fn BenchSound.begin(mut s: BenchSound, f: bxr.input.Frame) {
+    s.audible = !f.menu_open && f.dt > 0.0 && f.choices.volume > 0.0
+    s.action = false
+    if f.menu_open || f.dt <= 0.0 { return }
+    s.speaking = std.f32.max(0.0, s.speaking - f.dt)
+    s.quiet = std.f32.max(0.0, s.quiet - f.dt)
+    s.tap_wait = std.f32.max(0.0, s.tap_wait - f.dt)
+    s.knock_wait = std.f32.max(0.0, s.knock_wait - f.dt)
+    s.ring_wait = std.f32.max(0.0, s.ring_wait - f.dt)
+}
+
+@inline(never)
+fn BenchSound.effect(s: BenchSound, mut w: bxr.World, id: u32, at: math.Vec3, gain: f32, pitch: f32) {
+    if s.audible && s.on(EFFECTS) && (s.started || s.action) { w.sound(id, at, gain, pitch, 1.8) }
+}
+
+/// Offcuts has a played ending. Leave a gap and wait for another move, even on a busy bench.
+/// The host takes care of pausing at the right beat and applying the listener's master volume.
+fn BenchSound.music(mut s: BenchSound, mut w: bxr.World, f: bxr.input.Frame, chain: bool) {
+    if f.menu_open || f.dt <= 0.0 { return }
+    s.started = s.started || s.action
+    s.rest = std.f32.max(0.0, s.rest - f.dt)
+    let level: f32 = if s.speaking > 0.0 && s.on(VOICE) { 0.16 } else if chain { 0.27 } else { 0.42 }
+    if s.song {
+        if f.beat != bxr.abi.NO_BEAT { s.playing = true }
+        let ended = s.playing && f.beat == bxr.abi.NO_BEAT
+        // A missing or slow file mustn't start playing long after somebody has walked away.
+        if !s.on(MUSIC) || ended || (!s.playing && s.rest == 0.0) {
+            if !ended { w.stop_music() }
+            s.song = false
+            s.playing = false
+            s.rest = 10.0
+        } else if s.volume != level {
+            s.volume = level
+            w.music_volume(level)
+        }
+    } else if s.audible && s.action && s.on(MUSIC) && s.rest == 0.0 {
+        s.song = true
+        s.rest = 6.0
+        s.volume = level
+        w.song("sounds/offcuts.mp3", 96.0, 0.0, level)
+    }
+}
+
+priv fn BenchSound.say(mut s: BenchSound, mut w: bxr.World, line: u64) {
+    // Hold the same words on the slate even if the voice is off or the file hasn't arrived.
+    s.line = line
+    s.speaking = LINES[line].seconds + 0.22
+    s.quiet = if line == START { 4.0 } else { 9.0 }
+    if s.audible && s.on(VOICE) { w.sound_near(s.lines[line], 0.68, 1.0) }
+}
+
+/// Keep prompts tied to what is still on the ring. A short rest lets the chime speak first.
+fn coach(mut g: Game, mut w: bxr.World, dt: f32, before: f32, won: bool) {
+    if g.helped || g.stage == .Tidying || g.moving_stand {
+        g.audio.praise = 0.0
+        g.audio.collapse = 0.0
+        g.audio.base = 0.0
+        return
+    }
+    if dt == 0.0 || !(g.audio.started || g.audio.action) { return }
+    let r = g.record
+    let carrying = g.mouse.carrying || g.held[0] != NOBODY || g.held[1] != NOBODY
+    if !g.audio.taught && !g.audio.next && carrying && r.now == 0.0 && r.best == 0.0 && g.audio.quiet == 0.0 {
+        let i = if g.mouse.carrying { g.mouse.piece } else if g.held[0] != NOBODY { g.held[0] } else { g.held[1] }
+        let form = g.parts[i.to_u64()].form
+        if form == .Cube || form == .Brick || form == .Plank {
+            g.audio.taught = true
+            g.audio.say(mut w, START)
+        }
+    }
+    if !g.audio.next && r.best == 0.0 && r.now > 0.0 && !r.eligible && !carrying {
+        g.audio.base += dt
+        if g.audio.base >= 3.0 && g.audio.quiet == 0.0 {
+            g.audio.next = true
+            g.audio.say(mut w, TOP)
+        }
+    } else { g.audio.base = 0.0 }
+    if r.eligible || carrying { g.audio.collapse = 0.0 }
+    else if before >= 0.35 { g.audio.collapse = 0.5 }
+    if g.audio.collapse > 0.0 {
+        g.audio.collapse -= dt
+        if g.audio.collapse <= 0.0 && g.audio.quiet == 0.0 { g.audio.say(mut w, WIDE) }
+    }
+    if !r.eligible || r.stood < STAND { g.audio.praise = 0.0; return }
+    if won {
+        let top = g.stand.point(RING.add(v3(0.0, r.now, 0.0)))
+        g.audio.effect(mut w, g.audio.stand, top, 0.47, 0.96 + std.f32.min(r.now, 0.7) * 0.22)
+        if g.audio.quiet == 0.0 || g.audio.line == START || g.audio.line == TOP {
+            g.audio.praise = 0.52
+        }
+    } else if before < STAND && g.audio.quiet == 0.0 { g.audio.say(mut w, HELD) }
+    if g.audio.praise > 0.0 {
+        g.audio.praise -= dt
+        if g.audio.praise <= 0.0 && g.audio.speaking == 0.0 {
+            g.audio.say(mut w, if g.audio.alternate { TALLEST } else { BEST })
+            g.audio.alternate = !g.audio.alternate
+        }
+    }
+}
+
+struct Knock { piece: u64 = 0, point: math.Vec3 = math.Vec3.ZERO, speed: f32 = 0.0 }
+
+/// A domino can strike the board and its neighbour almost together. Keep one clear tick,
+/// separate from the strongest block landing, so a collapsing arch can't drown out the chain.
+@inline(never)
+fn impacts(mut g: Game, mut w: bxr.World, tap: Knock, knock: Knock) {
+    if !g.audio.audible || !g.audio.on(EFFECTS) || !(g.audio.started || g.audio.action) { return }
+    if tap.speed > 0.0 && g.audio.tap_wait == 0.0 {
+        let loud = std.f32.min(0.16 + 0.26 * tap.speed, 0.48)
+        let pitch = 0.91 + vary(tap.piece) * 0.18
+        g.audio.effect(mut w, g.audio.domino, g.stand.point(tap.point), loud, pitch)
+        g.audio.tap_wait = 0.025
+    }
+    if knock.speed > 0.0 && g.audio.knock_wait == 0.0 {
+        let q = g.parts[knock.piece]
+        let heavy = q.form == .Brick || q.form == .Plank || knock.piece == HEAVY
+        let id = if heavy { g.audio.brick } else { g.audio.block }
+        let pitch = 0.93 + vary(knock.piece) * 0.14 + (if q.metal { 0.22 } else { 0.0 })
+        let loud = std.f32.min(0.22 + 0.22 * knock.speed, 0.55)
+        g.audio.effect(mut w, id, g.stand.point(knock.point), loud, pitch)
+        g.audio.knock_wait = 0.045
+    }
+}
