@@ -49,12 +49,16 @@ pub struct Thing {
     pub fly: f32 = -1.0
     pub from: bxr.input.Pose = bxr.input.Pose.IDENTITY
     pub lean: f32 = 0.0
+    /// Extra doses requested from this bottle while it is pouring or on its way home.
+    more: f32 = 0.0
+    again: bool = false
     /// Which corked vessel it sits in, or `NONE`.
     pub plugs: u64 = 99
 }
 
 pub struct Things {
     pub all: Vec<Thing>
+    seals: [Option<bxr.phys.LinkId>; 2] = [.None; 2]
     /// Which thing a body's slot is.
     at: Vec<u32>
     pub vessels: Vec<Vessel>
@@ -173,7 +177,10 @@ pub fn Things.of_entity(t: Things, e: Option<bxr.Entity>) -> u64 {
 
 /// What a hand can take hold of.
 pub fn Thing.grabbable(t: Thing) -> bxr.interact.Grabbable {
-    bxr.interact.Grabbable { entity: t.entity, shape: .Box { half: t.half }, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 }
+    // The grabber applies the entity's scale. Solid bodies already include BIG.
+    let half = if t.what == .Solid { t.half.scale(1.0 / BIG) } else { t.half }
+    let shape: bxr.interact.Shape = if t.what == .Solid && round(t.index) { .Sphere { radius: half.x } } else { .Box { half } }
+    bxr.interact.Grabbable { entity: t.entity, shape, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 }
 }
 
 priv fn show(mut w: bxr.World, t: Thing, on: bool) {
@@ -181,16 +188,47 @@ priv fn show(mut w: bxr.World, t: Thing, on: bool) {
     for e in t.parts { w.set_shown(e, on) }
 }
 
+// The solver reuses links and keeps a count per body. Reserve both after the last body is in.
+fn Things.prepare_seals(mut t: Things, mut p: bxr.phys.Physics) {
+    for i in 0..t.all.len() {
+        if t.all[i].what == .Cork { t.seal(mut p, i, t.all[i].index, CORKS) }
+    }
+    for i in 0..t.all.len() { if t.all[i].what == .Cork { t.unseal(mut p, i) } }
+}
+
+fn Things.seal(mut t: Things, mut p: bxr.phys.Physics, i: u64, v: u64, at: math.Vec3) {
+    let k = t.all[i].index
+    t.seals[k] = .Some(p.link(bxr.phys.Link { a: t.all[v].body, b: t.all[i].body, at }))
+    t.all[i].plugs = v
+    t.vessels[v].cork = true
+}
+
+fn Things.unseal(mut t: Things, mut p: bxr.phys.Physics, i: u64) {
+    let v = t.all[i].plugs
+    if v == NONE { return }
+    let k = t.all[i].index
+    if t.seals[k] is .Some(id) { p.unlink(id) }
+    t.seals[k] = .None
+    t.all[i].plugs = NONE
+    t.vessels[v].cork = false
+}
+
 /// Takes thing `i` out of the world. It comes back to its home in `wait` seconds, or never if that is below 0.
 pub fn Things.vanish(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i: u64, wait: f32) {
     if !t.all[i].here { return }
+    if t.all[i].what == .Glass && t.vessels[i].cork {
+        for k in 0..t.all.len() { if t.all[k].plugs == i { t.unseal(mut p, k) } }
+    }
+    if t.all[i].what == .Cork { t.unseal(mut p, i) }
     t.all[i].here = false
     t.all[i].wait = wait
     t.all[i].hand = 9
     t.all[i].fly = -1.0
-    t.all[i].plugs = NONE
     p.release(t.all[i].body, math.Vec3.ZERO, math.Vec3.ZERO)
-    p.teleport(t.all[i].body, v3((i % 40).to_f32() * 0.4 - 8.0, PARK + 0.2, (i / 40).to_f32() * 0.5 - 1.0), math.Quat.IDENTITY)
+    // Grabs use the entity's pose even while hidden. Park it with the body.
+    let away = v3((i % 40).to_f32() * 0.4 - 8.0, PARK + 0.2, (i / 40).to_f32() * 0.5 - 1.0)
+    p.teleport(t.all[i].body, away, math.Quat.IDENTITY)
+    w.set_pos(t.all[i].entity, away)
     show(mut w, t.all[i], false)
 }
 
@@ -208,6 +246,9 @@ pub fn Things.appear(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i
     t.all[i].hand = 9
     t.all[i].fly = -1.0
     t.all[i].pose = home
+    w.set_pos(t.all[i].entity, home.pos)
+    w.set_rot(t.all[i].entity, home.rot)
+    w.set_scale(t.all[i].entity, math.Vec3.splat(0.1))
     p.teleport(t.all[i].body, home.pos, home.rot)
     p.set_velocity(t.all[i].body, math.Vec3.ZERO, math.Vec3.ZERO)
     let glass = t.all[i].what == .Glass

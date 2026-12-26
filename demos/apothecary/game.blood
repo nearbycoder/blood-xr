@@ -24,6 +24,7 @@ pub struct Game {
     tag: Tag
     pub menu: Menu
     snd: Sounds
+    audio: Audio
     hands: Vec<Hand>
     gloves: [bxr.MaterialId; 3]
     paws: Vec<bxr.Entity>
@@ -36,7 +37,6 @@ pub struct Game {
     /// What each hand holds: a thing's number, one of `HOLD_*`, or `NOBODY`.
     pub held: [u64; 2] = [9999; 2]
     tip_was: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
-    dropped: Option<bxr.Entity> = .None
 
     pub found: Found = Found {}
     pub wishes: Wishes = Wishes {}
@@ -79,8 +79,8 @@ pub struct Game {
     rig_was: bxr.input.Rig = bxr.input.Rig {}
     /// Seconds left of the day that the book was full.
     pub finale: f32 = 0.0
-    /// There is one thing in the pot, and it has been remarked on.
-    one_in: bool = false
+    /// How many doses the slate has acknowledged on the first brew.
+    first_doses: u64 = 0
 
     pub mode: u32 = 99
     since: u32 = 0
@@ -99,6 +99,7 @@ const WISHED: str = "apothecary.wishes"
 const SOLD: str = "apothecary.sold"
 
 pub fn setup(mut w: bxr.World) -> Game {
+    let audio = Audio.new(mut w)
     let look = Look.new(mut w)
     let ray = bxr.interact.Look.new(mut w)
     ray.idle = 0xffa0_d8ff
@@ -141,6 +142,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     for i in 0..4u64 {
         push.push(p.add(bxr.phys.Body { shape: .Sphere { radius: if i % 2 == 0 { 0.010 } else { 0.030 } }, kind: .Kinematic, pos: parked(i), friction: 0.7, layer: HAND, hits: LOOSE }))
     }
+    things.prepare_seals(mut p)
 
     let grabber = bxr.interact.Grabber.new(mut w, ray)
     grabber.cues = bxr.interact.Cues.OFF
@@ -155,7 +157,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         room, bench, things, tools, cat, rush, pot, p, hands, paws, push, grabber, loco, gloves: [ox, gold, black]
         fx: Fx.new(mut w, look), streams: Streams.new(mut w, look), puddles: Puddles.new(mut w, look), shards: Shards.new(mut w)
         wonders: Wonders.new(mut w, look, s), book: Book.new(mut w, kit, look), slate: Slate.new(mut w, kit, look), lamps: Lamps.new(mut w, look), tag: Tag.new(mut w, kit, look)
-        menu: Menu.new(mut w, kit, ray), snd: Sounds.new(mut w), look
+        menu: Menu.new(mut w, kit, ray), snd: Sounds.new(mut w), audio, look
     }
     add_grips(mut g, w)
     // Buzzes that nobody feels make room for a busy frame's worth of sounds.
@@ -176,10 +178,12 @@ pub fn setup(mut w: bxr.World) -> Game {
 priv fn remember(mut g: Game, w: bxr.World) {
     g.remembered = true
     if w.saved(MEMORY) is .Some(s) { g.found = found_from(s) }
+    if g.found.bits != 0 { g.first_done = true }
     if w.saved(WISHED) is .Some(s) {
         let b: [u8] = s
         if b.len() == 3 { g.wishes = Wishes { sizes: b[0] == 49, flashes: b[1] == 49, naughty: b[2] == 49 } }
     }
+    if w.saved(SOUND_WISHES) is .Some(s) { g.wishes.sound = sound_wishes(s) }
     if w.saved(SOLD) is .Some(s) { g.rush.best = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
     g.lamps.settle(g.found)
     g.book.refresh()
@@ -192,19 +196,21 @@ priv fn parked(i: u64) -> math.Vec3 { v3(i.to_f32() * 0.5 + 9.0, PARK + 3.0, 3.0
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !g.remembered { remember(mut g, w) }
-    if g.mode != f.mode { change_place(mut g, mut w, f) }
+    if g.mode != f.mode { g.audio.pending = QUIET; change_place(mut g, mut w, f) }
     settle_in(mut g, mut w, f)
     g.tracker.update(f)
     let hands = bxr.interact.actors(g.tracker, f)
     let flat = f.mode == bxr.abi.MODE_FLAT
     if flat { hands[1].aim = f.sight() }
     use_menu(mut g, mut w, f, hands)
+    g.audio.arrive(f, hands[1], g.since)
     for i in 0..2u64 { hands[i] = able(hands[i]) }
-    move_about(mut g, mut w, f, hands)
 
     let dt = std.f32.min(f.dt, 0.05)
     let paused = g.menu.up() || f.dt <= 0.0
     let step = if paused { 0.0f32 } else { dt }
+    listen(mut g, mut w, f)
+    move_about(mut g, mut w, f, hands)
     let t = f
     t.dt = step
     g.calm += step
@@ -222,7 +228,6 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         hear(mut g, mut w, t)
     }
     g.things.draw(mut w, g.p, t.time, step, f.blend != bxr.abi.BLEND_ADDITIVE)
-    keep_corks(mut g)
     swallow(mut g, mut w, t)
     g.things.supply(mut w, mut g.p, step)
     live(mut g, mut w, t)
@@ -230,8 +235,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let there = [now.touch[0], now.touch[1]]
     use_tools(mut g, mut w, t, there, [now.touching[0], now.touching[1]])
     brew(mut g, mut w, t)
-    after_grips(mut g, mut w, t)
+    after_grips(mut g, mut w)
 
+    g.wonders.mind_order(f.head.pos, g.slate, g.rush.on, step)
     g.wonders.step(mut w, mut g.fx, g.snd, mut g.pot, now)
     g.pot.step(mut w, mut g.fx, g.snd, f.head.pos, g.voice, t.time, step)
     tremble(mut g, mut w, t, hands)
@@ -244,10 +250,10 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let air = g.tools.step(mut w, mut g.fx, g.snd, g.wonders, g.held[0] == HOLD_BELLOWS || g.held[1] == HOLD_BELLOWS, weigh(mut g), g.voice, now)
     if air > 0.0 {
         g.pot.heat = std.f32.min(g.pot.heat + air * 0.24, 1.0)
-        if g.pour_wait <= 0.0 && air > 0.02 { g.pour_wait = 0.45; w.sound(g.snd.breath, BELLOWS, 0.6, (0.9 + 0.3 * g.pot.heat) * g.voice) }
+        if g.pour_wait <= 0.0 && air > 0.02 { g.pour_wait = 0.45; g.snd.play(mut w, g.snd.breath, BELLOWS, 0.6, (0.9 + 0.3 * g.pot.heat) * g.voice) }
     }
     g.pot.heat = std.f32.max(g.pot.heat - step * 0.022, 0.12)
-    g.fx.step(mut w, f.head.pos, step)
+    g.fx.step(mut w, f.head.pos, step, g.wishes.flashes)
     g.shards.step(mut w, g.gravity, step * g.slow)
     watch(mut g, mut w, now)
     read(mut g, mut w, t, hands, step)
@@ -296,18 +302,22 @@ priv fn shop(mut g: Game, mut w: bxr.World, dt: f32) {
     if !g.rush.on && g.rush.best == 0 && dt > 0.0 && g.fx.rng.unit() < dt * 5.0 && on_sale(g.found) >= ENOUGH {
         g.fx.glint(hourglass().add(v3(0.0, 0.02, 0.0)), v3(1.4, 0.95, 0.35), 2, 0.05, 0.010, 0.12, 0.9)
     }
+    // Keep each record as it is earned, even if the player leaves mid-shift.
+    if g.rush.on && g.rush.served > g.rush.best {
+        g.rush.best = g.rush.served
+        g.rush.record = true
+        w.save(SOLD, "${g.rush.best}")
+    }
     // It stops when time does.
     if g.rush.step(mut w, mut g.slate, g.snd, g.voice, if g.size < 0.5 { 0.0 } else { dt * std.f32.max(g.slow, 0.0) }) {
         let n = g.rush.served
-        let best = n > g.rush.best
-        if best { g.rush.best = n; w.save(SOLD, "$n") }
         let head = if n == 1 { "One order served" } else { "$n orders served" }
-        g.slate.say(mut w, head, if best { "The most yet. ${verdict(n)}" } else { verdict(n) }, 14.0)
+        g.slate.say(mut w, head, if g.rush.record { "The most yet. ${verdict(n)}" } else { verdict(n) }, 14.0)
         g.slate.bump = 1.0
         g.counted = 99
         g.chime = std.num.min(n, 8)
         g.chime_wait = 0.25
-        w.sound(g.snd.bell, hourglass(), 1.0, 0.8 * g.voice)
+        g.snd.play(mut w, g.snd.bell, hourglass(), 1.0, 0.8 * g.voice)
         if n > 0 { g.fx.spark(hourglass(), v3(1.3, 0.85, 0.25), 20 + 5 * std.num.min(n, 12), 2.2, 1.1, 2.5, 0.007); g.lamps.dance = 4.0 }
         for h in 0..2u32 { w.haptic(h, 0.6, 120.0) }
     }
@@ -317,10 +327,12 @@ priv fn shop(mut g: Game, mut w: bxr.World, dt: f32) {
 fn turn_over(mut g: Game, mut w: bxr.World) {
     g.calm = 0.0
     if g.rush.on || g.rush.turn >= 0.0 { return }
-    w.sound(g.snd.grind, hourglass(), 0.8, 1.5 * g.voice)
+    g.snd.play(mut w, g.snd.grind, hourglass(), 0.8, 1.5 * g.voice)
     let luck = g.fx.rng.below(1_000_000).to_u64()
     if g.rush.open(g.found, luck) {
-        w.sound(g.snd.bell, hourglass(), 0.7, 1.5 * g.voice)
+        g.audio.pending = QUIET
+        if g.audio.song.done && g.audio.song.heard { g.audio.song = Song {} }
+        g.snd.play(mut w, g.snd.bell, hourglass(), 0.7, 1.5 * g.voice)
         g.slate.bump = 1.0
         g.first_done = true
         return
@@ -331,8 +343,9 @@ fn turn_over(mut g: Game, mut w: bxr.World) {
 
 /// What was ordered has come out of the pot.
 priv fn hand_over(mut g: Game, mut w: bxr.World, at: math.Vec3) {
-    w.sound(g.snd.ding, at, 0.9, 2.0 * g.voice)
-    w.sound(g.snd.wonder, hourglass(), 0.9, 1.5 * g.voice)
+    g.snd.play(mut w, g.snd.ding, at, 0.9, 2.0 * g.voice)
+    g.snd.play(mut w, g.snd.wonder, hourglass(), 0.9, 1.5 * g.voice)
+    if g.rush.served == 1 { g.audio.offer(SALE, 0.92) }
     // Paid, in gold, and in sand.
     g.fx.spark(at, v3(1.4, 0.9, 0.2), 40, 2.4, 1.0, 3.5, 0.0075)
     g.fx.glint(hourglass(), v3(1.3, 0.85, 0.3), 16, 0.05, 0.012, 0.4, 1.2)
@@ -352,7 +365,7 @@ priv fn rejoice(mut g: Game, mut w: bxr.World, dt: f32) {
             g.chime_wait = 0.095
             g.chime -= 1
             let scale = [1.0f32, 1.25, 1.5, 2.0, 2.5]
-            w.sound(g.snd.ding, g.pot.surface(), 0.5, scale[4 - g.chime % 5] * 0.75 * g.voice)
+            g.snd.play(mut w, g.snd.ding, g.pot.surface(), 0.5, scale[4 - g.chime % 5] * 0.75 * g.voice)
         }
     }
     if g.finale <= 0.0 || dt <= 0.0 { return }
@@ -361,15 +374,15 @@ priv fn rejoice(mut g: Game, mut w: bxr.World, dt: f32) {
     if was > 17.0 && g.finale <= 17.0 {
         for i in [FIREWORKS, ARIA, BUTTERFLIES, RAINBOW] { g.wonders.begin(i, 1.4, g.pot.surface()) }
         g.lamps.dance = 17.0
-        w.sound(g.snd.boom, POT, 0.7, 0.8)
-        w.sound(g.snd.bell, POT, 1.0, 1.0)
+        g.snd.play(mut w, g.snd.boom, POT, 0.7, 0.8)
+        g.snd.play(mut w, g.snd.bell, POT, 1.0, 1.0)
     }
-    if was > 12.0 && g.finale <= 12.0 { g.slate.say(mut w, "The book is full", "The tower is yours. Even the cat has nodded.", 16.0); g.slate.bump = 1.0 }
+    if !g.rush.on && was > 12.0 && g.finale <= 12.0 { g.slate.say(mut w, "The book is full", "The tower is yours. Even the cat has nodded.", 16.0); g.slate.bump = 1.0 }
     if g.fx.rng.unit() < dt * 3.0 {
         let q = v3(g.fx.rng.range(-1.2, 1.2), g.fx.rng.range(1.5, 2.4), g.fx.rng.range(-0.8, 0.5))
         let c = lamp_color(g.fx.rng.below(37).to_u64())
         g.fx.spark(q, c.scale(1.6), 22, 1.1, 1.0, 0.8, 0.007)
-        w.sound(g.snd.pop, q, 0.6, 0.5 + 0.4 * g.fx.rng.unit())
+        g.snd.play(mut w, g.snd.pop, q, 0.6, 0.5 + 0.4 * g.fx.rng.unit())
     }
 }
 
@@ -387,7 +400,7 @@ priv fn feel(mut g: Game, dt: f32) {
 
 priv fn the_moment(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) -> Now {
     let n = Now {
-        time: f.time, dt: f.dt, head: f.head.pos, plenty: f.choices.plenty()
+        time: f.time, dt: f.dt, head: f.head.pos, plenty: f.choices.plenty(), talking: g.audio.breath > 0.0
         touch: [math.Vec3.splat(-40.0); 4], touching: [false; 4]
     }
     let vr = f.mode == bxr.abi.MODE_VR
@@ -420,7 +433,7 @@ priv fn the_moment(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bx
             w.set_rot(e, palm.rot)
             w.set_scale(e, v3(2.25 * gulp, 2.25 / gulp, 2.35).scale(f.rig.size))
         }
-        if frogs && a.grab.down { w.sound(g.snd.croak, a.pinch, 0.9, (0.9 + 0.3 * i.to_f32()) * g.voice) }
+        if frogs && a.grab.down { g.snd.play(mut w, g.snd.croak, a.pinch, 0.9, (0.9 + 0.3 * i.to_f32()) * g.voice) }
     }
     n
 }
@@ -444,7 +457,13 @@ priv fn pull_and_shove(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands:
         let a = hands[i]
         // Only a swipe, or it would knock over the very thing it reaches for.
         if g.shoving[i] > 0.0 { g.shoving[i] -= f.dt }
-        if a.linear_vel.length() > 0.85 { g.shoving[i] = 0.12 }
+        let speed = a.linear_vel.length()
+        if speed > 0.85 {
+            // On a straight reach the fingertip arrives before the gripping fingers. Keep
+            // lateral swipes and deliberate jabs, without batting the ingredient off its dish.
+            let reaching = speed < 1.9 && a.aim.forward().dot(a.linear_vel) > speed * 0.8
+            g.shoving[i] = if reaching { 0.0 } else { 0.12 }
+        }
         let shoves = g.shoving[i] > 0.0 && a.active && f.mode != bxr.abi.MODE_FLAT && g.held[i] == NOBODY && std.f32.max(a.grab.value, a.select.value) < 0.35 && w.rig.size > 0.5 && g.grabber.hovered(i.to_u32()) is .None
         for k in 0..2u64 {
             let id = g.push[i * 2 + k]
@@ -485,13 +504,13 @@ priv fn pull_and_shove(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands:
             let home = g.things.all[i].home.pos.sub(at)
             let away = if k < 0.72 { capped(v3(home.x, 0.0, home.z).scale(1.5), 0.3) } else { v3(g.fx.rng.range(-0.22, 0.22), 0.0, g.fx.rng.range(-0.05, 0.24)) }
             g.p.set_velocity(id, away.add(v3(0.0, (1.0 + 0.7 * g.fx.rng.unit()) * k, 0.0)), g.fx.rng.unit_vec3().scale(if k < 0.72 { 0.4 } else { 1.6 }))
-            if g.fx.rng.unit() < 0.4 { w.sound(g.snd.pop, at, 0.4, (0.8 + g.fx.rng.unit()) * g.voice) }
+            if g.fx.rng.unit() < 0.4 { g.snd.play(mut w, g.snd.pop, at, 0.4, (0.8 + g.fx.rng.unit()) * g.voice) }
         }
     }
     if pull > 0.3 && f.mode != bxr.abi.MODE_FLAT && g.fx.rng.unit() < f.dt * 6.0 && hands[0].active && hands[1].active {
         let a = hands[0].pinch
         let b = hands[1].pinch
-        if a.distance(b) < 0.7 { g.fx.bolt(a, b); w.sound(g.snd.crackle, a, 0.25, 1.2) }
+        if a.distance(b) < 0.7 { g.fx.bolt(a, b); g.snd.play(mut w, g.snd.crackle, a, 0.25, 1.2) }
     }
 }
 
@@ -524,19 +543,33 @@ priv fn brew(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     let near = if g.pot.mix.spent || g.pot.mix.strength() < 0.5 { 0.0 } else { match g.pot.mix.does() { .Wonder { .. } => g.pot.mix.ready, .Bits { .. } => g.pot.mix.ready * 0.35, .Nothing => 0.0 } }
     g.pot.eager = bxr.anim.damp(g.pot.eager, near, if near > g.pot.eager { 14.0 } else { 6.0 }, dt)
-    // Whoever hasn't found anything yet is told that there is more to it.
-    let one = !g.pot.mix.spent && g.pot.mix.strength() > 0.8 && g.pot.mix.strength() < 1.5
-    if one != g.one_in {
-        g.one_in = one
-        if one && g.found.bits == 0 && !g.rush.on { g.slate.say(mut w, "That is one", "Now another, the same or not.", 7.0) }
+    if g.found.bits == 0 && !g.rush.on {
+        let strength = if g.pot.mix.spent { 0.0f32 } else { g.pot.mix.strength() }
+        let doses = if strength >= 1.5 { 2u64 } else if strength > 0.8 { 1 } else { 0 }
+        if doses != g.first_doses {
+            g.first_doses = doses
+            if doses == 1 && g.pot.mix.strongest() is .Some(q) {
+                let kind = bearer(q)
+                g.slate.say(mut w, STUFFS[kind].name, "One in the pot. Add more ${SHORT_NAMES[kind]} or something new.", 7.0)
+            } else if doses == 2 {
+                g.slate.say(mut w, "The pot is thinking", "Let it bubble, or give it a stir.", 7.0)
+            }
+        }
+    }
+    // One rolling boil, even if both hands drop something on the same frame.
+    if g.pot.mix.spent { g.audio.bubbling = false }
+    if !g.audio.bubbling && g.pot.eager > 0.12 && !g.pot.mix.spent && g.pot.mix.strength() >= 1.5 {
+        g.audio.bubbling = true
+        g.snd.play(mut w, g.audio.simmer, g.pot.surface(), 0.84, 1.0 + 0.35 * g.pot.heat, 1.6)
     }
     if g.pot.mix.brew(g.pot.heat, std.f32.min(g.pot.swirl.abs() * 0.7, 1.2), slow) {
         let d = g.pot.mix.does()
         let at = g.pot.surface()
         g.last = g.pot.mix
         g.pot.mix.spend(d)
+        g.audio.bubbling = false
         g.pot.hop_speed = 0.55
-        happen(mut g, mut w, d, at, 1.0)
+        happen(mut g, mut w, d, at, 1.0, true)
     }
     for v in 0..VESSELS {
         if !g.things.all[v].here || g.things.vessels[v].mix.volume < 0.003 { continue }
@@ -573,23 +606,28 @@ priv fn brew(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 }
 
 /// A mixture has made up its mind.
-pub fn happen(mut g: Game, mut w: bxr.World, d: Does, at: math.Vec3, k: f32) {
+pub fn happen(mut g: Game, mut w: bxr.World, d: Does, at: math.Vec3, k: f32, in_pot: bool = false) {
     let c = g.last.color
     g.calm = 0.0
     match d {
-        .Nothing => { g.fx.puff(at, v3(0.5, 0.5, 0.48), 3, 0.06); w.sound(g.snd.plop, at, 0.5, 0.6 * g.voice) }
+        .Nothing => { g.fx.puff(at, v3(0.5, 0.5, 0.48), 3, 0.06); g.snd.play(mut w, g.snd.plop, at, 0.5, 0.6 * g.voice) }
         .Bits { a, b, strength } => {
             g.fx.puff(at, c.scale(1.2).add(math.Vec3.splat(0.1)), 7, 0.10, 0.6)
             g.fx.glint(at, c.scale(1.5).add(math.Vec3.splat(0.2)), 10, 0.06)
-            w.sound(g.snd.fizz, at, 0.7, 1.1 * g.voice)
-            w.sound(g.snd.pop, at, 0.7, 0.7 * g.voice)
+            g.snd.play(mut w, g.snd.fizz, at, 0.7, 1.1 * g.voice)
+            g.snd.play(mut w, g.snd.pop, at, 0.7, 0.7 * g.voice)
             g.wonders.hint_of(a, 0.40 * k, at)
             if b != a { g.wonders.hint_of(b, 0.34 * k, at) }
             let one = QUALITY_NAMES[a]
             let two = QUALITY_NAMES[b]
             // Say what it nearly was.
-            let near = nearly(g.last, a, b)
-            if !g.rush.on { g.slate.say(mut w, if a == b { "A little $one" } else { "A little $one, a little $two" }, near, 9.0) }
+            if !g.rush.on {
+                // One unpaired ingredient can still take its partner after the pot goes quiet.
+                let hint = in_pot && a == b && (a == GOLD || a == GROWTH) && !g.found.has(MONEY)
+                if hint { g.audio.offer(SECRET, 0.76) }
+                let near = if hint { ALL[MONEY].hint.clone() } else { nearly(g.last, a, b) }
+                g.slate.say(mut w, if a == b { "A little $one" } else { "A little $one, a little $two" }, near, 9.0)
+            }
             let _ = strength
         }
         .Wonder { which, strength } => { wonder(mut g, mut w, which, strength * k, at) }
@@ -610,48 +648,51 @@ priv fn nearly(m: Mix, a: u64, b: u64) -> str {
     if best == FINDINGS { return "It wants something else." }
     let x = ALL[best].a
     let y = ALL[best].b
-    if x == y { let n = QUALITY_NAMES[x]; return "More of what is $n, and it might mean it." }
-    let n = QUALITY_NAMES[if m.doses[x] < m.doses[y] { x } else { y }]
-    "It could do with something more $n."
+    let need = if m.doses[x] < m.doses[y] { x } else { y }
+    "Try another dose of ${SHORT_NAMES[bearer(need)]}."
 }
 
 /// Starts a wonder: what it does at once. What goes on afterwards is in `Wonders`.
-pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) {
+pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3, preview: bool = false) {
     let c = g.last.color
     let v = g.voice
     g.wonders.begin(which, k, at)
     g.fx.splash(at, c, 14, 1.6)
     flourish(mut g, mut w, which, at)
-    w.sound(g.snd.wonder, at, 0.8, v)
+    if !preview && which != MISTAKE && g.audio.fizz_wait <= 0.0 {
+        g.audio.fizz_wait = 1.4
+        g.snd.play(mut w, g.audio.fizz, at, 0.94, 1.0, 1.6)
+    }
+    g.snd.play(mut w, g.snd.wonder, at, 0.62, v)
     for h in 0..2u32 { w.haptic(h, 0.5, 60.0) }
     let loud: f32 = 0.35
     match which {
         MISTAKE => { explode(mut g, mut w, at, k); loud = 1.0 }
-        CHIMNEY => { w.sound(g.snd.breath, at, 1.0, 0.5 * v); w.sound(g.snd.boom, at, 0.5, 1.6 * v); loud = 0.8 }
-        WINTER => { w.sound(g.snd.ding, at, 0.6, 2.0 * v); w.sound(g.snd.crackle, at, 0.5, 1.6 * v) }
-        VINES => { w.sound(g.snd.grow, at, 1.0, 0.9 * v) }
-        LAMPS => { w.sound(g.snd.grow, at, 0.9, 1.2 * v) }
-        MONEY => { w.sound(g.snd.grow, at, 0.8, 1.1 * v); w.sound(g.snd.ding, at, 0.5, 1.5 * v) }
-        WEIGHTLESS => { w.sound(g.snd.hum, at, 0.8, 0.7 * v) }
-        CEILING => { w.sound(g.snd.hum, at, 0.8, 0.5 * v) }
-        THUNDER => { w.sound(g.snd.thunder, at, 1.0, 0.8 * v); loud = 0.7 }
-        VOLCANO => { w.sound(g.snd.boom, at, 0.6, 1.3 * v); w.sound(g.snd.fizz, at, 1.0, 0.7 * v); loud = 0.7 }
-        DARK => { w.sound(g.snd.hum, at, 0.9, 0.4 * v) }
-        GHOST => { w.sound(g.snd.aah, v3(1.6, 1.4, -1.4), 0.6, 0.6 * v) }
-        FROG_HANDS => { w.sound(g.snd.croak, at, 1.0, 0.9 * v) }
-        MIDAS => { for i in 0..4u64 { w.sound(g.snd.ding, at, 0.4, [1.0f32, 1.25, 1.5, 2.0][i] * v) } }
-        SQUEAK => { w.sound(g.snd.pop, at, 1.0, 2.6); w.sound(g.snd.meow, CAT, 0.8, 2.2) }
-        BUTTERFLIES => { w.sound(g.snd.ding, at, 0.5, 1.5 * v) }
-        GREAT_WORK => { w.sound(g.snd.boom, POT, 1.0, 0.6); w.sound(g.snd.bell, at, 1.0, 0.75); g.pot.mix = fresh_pot(); loud = 0.5 }
-        AMBER => { w.sound(g.snd.bell, at, 0.8, 0.4) }
+        CHIMNEY => { g.snd.play(mut w, g.snd.breath, at, 1.0, 0.5 * v); g.snd.play(mut w, g.snd.boom, at, 0.5, 1.6 * v); loud = 0.8 }
+        WINTER => { g.snd.play(mut w, g.snd.ding, at, 0.6, 2.0 * v); g.snd.play(mut w, g.snd.crackle, at, 0.5, 1.6 * v) }
+        VINES => { g.snd.play(mut w, g.snd.grow, at, 1.0, 0.9 * v) }
+        LAMPS => { g.snd.play(mut w, g.snd.grow, at, 0.9, 1.2 * v) }
+        MONEY => { g.snd.play(mut w, g.snd.grow, at, 0.8, 1.1 * v); g.snd.play(mut w, g.snd.ding, at, 0.5, 1.5 * v) }
+        WEIGHTLESS => { g.snd.play(mut w, g.snd.hum, at, 0.8, 0.7 * v) }
+        CEILING => { g.snd.play(mut w, g.snd.hum, at, 0.8, 0.5 * v) }
+        THUNDER => { g.snd.play(mut w, g.snd.thunder, at, 1.0, 0.8 * v); loud = 0.7 }
+        VOLCANO => { g.snd.play(mut w, g.snd.boom, at, 0.6, 1.3 * v); g.snd.play(mut w, g.snd.fizz, at, 1.0, 0.7 * v); loud = 0.7 }
+        DARK => { g.snd.play(mut w, g.snd.hum, at, 0.9, 0.4 * v) }
+        GHOST => { g.snd.play(mut w, g.snd.aah, v3(1.6, 1.4, -1.4), 0.6, 0.6 * v) }
+        FROG_HANDS => { g.snd.play(mut w, g.snd.croak, at, 1.0, 0.9 * v) }
+        MIDAS => { for i in 0..4u64 { g.snd.play(mut w, g.snd.ding, at, 0.4, [1.0f32, 1.25, 1.5, 2.0][i] * v) } }
+        SQUEAK => { g.snd.play(mut w, g.snd.pop, at, 1.0, 2.6); g.snd.play(mut w, g.snd.meow, CAT, 0.8, 2.2) }
+        BUTTERFLIES => { g.snd.play(mut w, g.snd.ding, at, 0.5, 1.5 * v) }
+        GREAT_WORK => { g.snd.play(mut w, g.snd.boom, POT, 1.0, 0.6); g.snd.play(mut w, g.snd.bell, at, 1.0, 0.75); g.pot.mix = fresh_pot(); loud = 0.5 }
+        AMBER => { g.snd.play(mut w, g.snd.bell, at, 0.8, 0.4) }
         _ => {}
     }
     g.cat.startle(mut w, g.snd, loud, v)
     g.pot.eager = 0.0
     g.pot.ripple(g.pot.surface(), 1.6)
-    let new = g.found.add(which)
+    let new = if preview { !g.found.has(which) } else { g.found.add(which) }
     let luck = g.fx.rng.below(1_000_000).to_u64()
-    if g.rush.serve(which, g.found, luck) { hand_over(mut g, mut w, at) } else if !g.rush.on { g.slate.say(mut w, ALL[which].name, ALL[which].says, if new { 13.0 } else { 9.0 }) }
+    if !preview && g.rush.serve(which, g.found, luck) { hand_over(mut g, mut w, at) } else if !g.rush.on { g.slate.say(mut w, ALL[which].name, ALL[which].says, if new { 13.0 } else { 9.0 }) }
     g.slate.bump = 1.0
     if !new { return }
     // Something nobody has seen before: a fountain in its own colours, a run of notes, and a light for its lamp.
@@ -660,13 +701,16 @@ pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) 
     g.fx.spark(at.add(v3(0.0, 0.04, 0.0)), own.scale(0.9).add(math.Vec3.splat(0.10)), 44, 2.7, 1.25, 3.4, 0.0085)
     g.fx.glint(at, own.add(math.Vec3.splat(0.1)), 20, 0.12, 0.014, 0.9, 1.9)
     g.fx.puff(at, own.scale(0.6).add(math.Vec3.splat(0.03)), 5, 0.07, 0.9, 1.5, 0.5, 0.45)
-    if which != MISTAKE { w.sound(g.snd.boom, at, 0.32, 1.9 * v) }
+    if which != MISTAKE { g.snd.play(mut w, g.snd.boom, at, 0.32, 1.9 * v) }
     g.pot.hop_speed = 0.95
     g.chime = 5
     g.chime_wait = 0.30
     for h in 0..2u32 { w.haptic(h, 0.8, 140.0) }
+    if preview { return }
+    if !g.rush.on && which != MISTAKE { g.audio.offer(if which == MONEY { HARVEST } else { DISCOVERY }, 0.98) }
+    g.tag.what = NOBODY
     g.lamps.send(which, at)
-    w.sound(g.snd.ding, BOOK, 0.6, 1.5)
+    g.snd.play(mut w, g.snd.ding, BOOK, 0.6, 1.5)
     g.book.glow = 1.0
     g.book.find(mut w, g.snd, which)
     w.save(MEMORY, g.found.text())
@@ -711,8 +755,8 @@ priv fn flourish(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3) {
 }
 
 priv fn explode(mut g: Game, mut w: bxr.World, at: math.Vec3, k: f32) {
-    w.sound(g.snd.boom, at, 1.0, 0.85)
-    w.sound(g.snd.thunder, at, 0.6, 1.3)
+    g.snd.play(mut w, g.snd.boom, at, 1.0, 0.85)
+    g.snd.play(mut w, g.snd.thunder, at, 0.6, 1.3)
     g.fx.light(mut w, at, v3(1.5, 0.8, 0.3), 1.4)
     g.fx.spark(at, v3(1.6, 0.7, 0.15), 90, 3.2 * k, 1.2, 3.0, 0.008)
     // Smoke first and the fire on top of it, white in the middle and red as it goes out.
@@ -818,7 +862,7 @@ priv fn haul(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
         // Where the hand is in the room, which walking doesn't change.
         let at = f.rig.point_to_room(a.pinch)
         let holds = a.active && !g.menu.up() && (if g.hauling[i] { a.grab.held } else { a.grab.down })
-        if holds && !g.hauling[i] { g.hauling[1 - i] = false; w.haptic(i.to_u32(), 0.3, 14.0); w.sound(g.snd.clack, a.pinch, 0.25, 1.8) }
+        if holds && !g.hauling[i] { g.hauling[1 - i] = false; w.haptic(i.to_u32(), 0.3, 14.0); g.snd.play(mut w, g.snd.clack, a.pinch, 0.25, 1.8) }
         if holds && g.hauling[i] {
             // An arm's length is a few steps, or it would take all day.
             let by = f.rig.rot().mul_vec3(g.haul_from[i].sub(at)).scale(f.rig.size * 2.5)
@@ -863,8 +907,8 @@ priv fn resize(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, size: f32) {
     w.rig = rig
     g.size = size
     g.grabber.jumped()
-    if size < 0.5 && !g.rush.on { g.slate.say(mut w, "The size of a mouse", if f.mode == bxr.abi.MODE_FLAT { "The bell undoes it. The cat has seen you." } else { "Grip the air and pull to walk. The bell undoes it." }, 60.0); w.sound(g.snd.meow, CAT, 0.8, 0.6) }
-    w.sound_near(g.snd.wonder, 0.6, if size < 0.5 { 1.9 } else if size > 1.2 { 0.55 } else { 1.2 })
+    if size < 0.5 && !g.rush.on { g.slate.say(mut w, "The size of a mouse", if f.mode == bxr.abi.MODE_FLAT { "The bell undoes it. The cat has seen you." } else { "Grip the air and pull to walk. The bell undoes it." }, 60.0); g.snd.play(mut w, g.snd.meow, CAT, 0.8, 0.6) }
+    if g.snd.gain > 0.0 { w.sound_near(g.snd.wonder, 0.6 * g.snd.gain, if size < 0.5 { 1.9 } else if size > 1.2 { 0.55 } else { 1.2 }) }
 }
 
 // ── What there is to read, and who watches ─────────────────────────────────────────────────────
@@ -906,13 +950,34 @@ priv fn use_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.
         .Tidy => { g.menu.open(mut w, .None); g.bell_wait = 0.0; ring(mut g, mut w, 1.0) }
         .Help => { g.menu.open(mut w, .Help) }
         .Settings => { g.menu.open(mut w, .Settings) }
-        .Back => { g.menu.open(mut w, if g.menu.screens.screen == .Confirm { .Settings } else { .Main }) }
+        .Sound => { g.menu.open(mut w, .Sound) }
+        .Music => { g.wishes.sound.music = !g.wishes.sound.music }
+        .Master => { g.wishes.sound.master = !g.wishes.sound.master }
+        .Bench => { g.wishes.sound.bench = !g.wishes.sound.bench }
+        .Captions => { g.wishes.sound.captions = !g.wishes.sound.captions }
+        .Back => { g.menu.open(mut w, if g.menu.screens.screen == .Confirm || g.menu.screens.screen == .Sound { .Settings } else { .Main }) }
         .AskEmpty => { g.menu.open(mut w, .Confirm) }
-        .Empty => { g.found = Found {}; g.lamps.settle(g.found); w.save(MEMORY, "0"); g.book.refresh(); g.counted = 99; g.menu.open(mut w, .Main) }
+        .Empty => {
+            g.found = Found {}
+            g.lamps.settle(g.found)
+            w.save(MEMORY, "0")
+            g.book.refresh()
+            g.tag.what = NOBODY
+            g.counted = 99
+            // There is no longer a single recipe the shop can order.
+            g.rush.on = false
+            g.rush.left = 0.0
+            g.rush.turn = -1.0
+            g.slate.fresh = 0.0
+            g.menu.open(mut w, .Main)
+        }
         .Bring => { g.menu.open(mut w, .None); if !flat && g.size == 1.0 { stand_at_bench(mut g, mut w, f) } }
         .Sizes => { g.wishes.sizes = !g.wishes.sizes }
         .Flashes => { g.wishes.flashes = !g.wishes.flashes }
         .Naughty => { g.wishes.naughty = !g.wishes.naughty }
+    }
+    if act == .Music || act == .Master || act == .Bench || act == .Captions {
+        w.save(SOUND_WISHES, g.wishes.sound.text())
     }
     if act == .Sizes || act == .Flashes || act == .Naughty {
         let a = if g.wishes.sizes { "1" } else { "0" }
@@ -956,25 +1021,16 @@ priv fn watch(mut g: Game, mut w: bxr.World, n: Now) {
         // Off it goes.
         g.p.set_velocity(g.things.all[3].body, v3(0.05, 0.35, 0.95), v3(3.0, 0.0, 0.5))
         g.things.all[3].thrown = 0.0
-        w.sound(bxr.abi.SND_CLICK, at, 0.5, 1.8)
+        g.snd.play(mut w, bxr.abi.SND_CLICK, at, 0.5, 1.8)
     }
 }
 
-/// Things that golden hands have touched, and what the grabber still has to be told.
-priv fn after_grips(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
-    let _ = f
+/// Things that golden hands have touched.
+priv fn after_grips(mut g: Game, mut w: bxr.World) {
     for i in 0..g.things.all.len() {
         let on = g.things.all[i].gilded && g.wonders.on(MIDAS)
         if on == g.things.all[i].gold_shown { continue }
         g.things.gild(mut w, i, on, g.gloves[1])
-    }
-    if g.dropped is .Some(e) {
-        // A cork that has gone into a bottle is no longer in the hand.
-        g.grabber.remove(e)
-        let k = g.things.of_entity(.Some(e))
-        if k != NOBODY { g.grabber.add(w, g.things.all[k].grabbable()) }
-        if g.mouse.thing == k { g.mouse.thing = NOBODY; g.mouse.carrying = false }
-        g.dropped = .None
     }
 }
 
@@ -1006,10 +1062,11 @@ priv fn read(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
     let n = g.found.count()
     if n != g.counted && !g.rush.on { g.counted = n; g.slate.tally(mut w, g.found, g.rush.best) }
     if g.slate.fresh <= -24.0 { g.seed += 7 }
-    g.slate.step(mut w, g.found, on_sale(g.found) >= ENOUGH, g.seed, dt)
+    g.slate.step(mut w, g.found, on_sale(g.found) >= ENOUGH, g.seed, f)
     g.slate.bump = std.f32.max(g.slate.bump - dt * 0.8, 0.0)
     let sway = math.Quat.from_rotation_x(std.f32.sin(f.time * 11.0) * 0.07 * g.slate.bump * g.slate.bump)
     let hung = slate_home()
+    let p = f.views[0].proj
     if g.size < 0.5 {
         // Whoever is small has a small one, that comes along.
         let s = g.size
@@ -1017,12 +1074,31 @@ priv fn read(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.inte
         let to = f.head.pos.add(up.mul_vec3(v3(0.0, 0.36, -1.15).scale(s)))
         let there = if g.slate.zoom == s { g.slate.pose.pos.lerp(to, bxr.anim.damp_factor(3.0, dt)) } else { to }
         g.slate.hang(mut w, bxr.input.Pose { pos: there, rot: bxr.ui.facing(there, f.head.pos).mul(sway) }, s)
+    } else if f.mode == bxr.abi.MODE_FLAT && g.aspect < 0.95 && g.size == 1.0 {
+        // The page has stood back to fit the whole bench. Use the space over
+        // the shelves for the order, with room on its left for the customer.
+        let depth = 1.28 + std.f32.min(1.4 - g.aspect, 0.95) * 0.92
+        let half = if g.rush.on { 0.60f32 } else { 0.44 }
+        let zoom = std.f32.clamp(0.87 * depth / (half * p.x_axis.x), 0.65, 2.0)
+        let x = if g.rush.on { 0.17 * zoom } else { 0.0 }
+        g.slate.hang(mut w, bxr.input.Pose { pos: v3(x, 2.08, -0.56), rot: hung.rot.mul(sway) }, zoom)
+    } else if f.mode == bxr.abi.MODE_FLAT && f.device == bxr.abi.DEVICE_PHONE && g.aspect >= 1.6 && g.size == 1.0 {
+        // In landscape the browser controls sit over the top right of the slate.
+        g.slate.hang(mut w, bxr.input.Pose { pos: hung.pos.add(v3(-0.50, 0.0, 0.0)), rot: hung.rot.mul(sway) }, 1.21)
     } else { g.slate.hang(mut w, bxr.input.Pose { pos: hung.pos, rot: hung.rot.mul(sway) }, 1.0) }
-    let p = f.views[0].proj
+    g.slate.subtitle(mut w, if g.wishes.sound.captions { g.audio.line } else { QUIET })
+    g.rush.portrait.show(mut w, g.slate, if g.rush.on { g.rush.who } else { 99 }, g.rush.left)
     if f.mode != bxr.abi.MODE_FLAT || g.menu.up() || g.size != 1.0 { g.book.lifted = false }
-    let far = std.f32.max(0.185 * p.y_axis.y, 0.250 * p.x_axis.x)
+    // In landscape the phone's top row of controls can cover the first title.
+    let low = g.aspect > 1.0 && (f.device == bxr.abi.DEVICE_PHONE || g.aspect >= 2.0)
+    let height = if low { 0.205 * p.y_axis.y + PAPER_UP } else { 0.185 * p.y_axis.y }
+    let far = std.f32.max(height, 0.250 * p.x_axis.x)
     let tilt = f.head.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
-    g.book.step(mut w, g.found, bxr.input.Pose { pos: f.head.point(v3(0.0, 0.0, -std.f32.clamp(far, 0.25, 0.9))), rot: tilt }, dt)
+    // In portrait there's enough room to consult the book and still see the order.
+    let up = if low { -0.024f32 } else if g.rush.on && g.aspect < 0.95 {
+        -std.f32.clamp(0.168 - 0.16 * g.aspect, 0.043, 0.093)
+    } else { 0.0 }
+    g.book.step(mut w, g.found, bxr.input.Pose { pos: f.head.point(v3(0.0, up, -std.f32.clamp(far, 0.25, 1.6))), rot: tilt }, dt)
 }
 
 /// A number that changes when the words about a glass should.

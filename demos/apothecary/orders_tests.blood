@@ -1,0 +1,202 @@
+/// A discovery, the pages it fills and the orders it unlocks.
+namespace apothecary
+
+fn opened_shop() -> Sim {
+    let s = knows(bxr.abi.MODE_FLAT, [VINES, SNOWFALL, BUBBLES, RAINBOW, MIDAS])
+    s.f.dt = 1.0 / 45.0
+    click(mut s, hourglass())
+    run(mut s, 0.8)
+    assert s.g.rush.on
+    s
+}
+
+test "two quick turns count, even at the instant the new pages show" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.3)
+    for delay in [0.08f32, 0.19] {
+        let was = s.g.book.spread
+        s.g.book.turn(mut s.w, s.g.snd, true)
+        run(mut s, delay)
+        s.g.book.turn(mut s.w, s.g.snd, true)
+        run(mut s, 0.5)
+        assert s.g.book.spread == was + 2
+    }
+    s.g.book.turn(mut s.w, s.g.snd, false)
+    run(mut s, 0.19)
+    wonder(mut s.g, mut s.w, MONEY, 1.0, POT)
+    run(mut s, 0.6)
+    assert s.g.book.spread == MONEY / PER_SPREAD
+    s.g.book.turn(mut s.w, s.g.snd, true)
+    run(mut s, 0.6)
+    wonder(mut s.g, mut s.w, MONEY, 1.0, POT)
+    run(mut s, 0.6)
+    assert s.g.book.spread == MONEY / PER_SPREAD + 1 && s.g.found.count() == 1
+}
+
+test "one fingertip resting on the book turns just one page" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.3)
+    let at = book_pose().point(v3(0.12, PAPER_UP, 0.0))
+    pinch(mut s, 1, at, false)
+    run(mut s, 2.5)
+    assert s.g.book.spread == 1
+    pinch(mut s, 1, at.add(v3(0.0, 0.18, 0.0)), false)
+    run(mut s, 0.3)
+    pinch(mut s, 1, at, false)
+    run(mut s, 0.6)
+    assert s.g.book.spread == 2
+}
+
+test "a discovery updates the tag even if the cursor stays over the same ingredient" {
+    let s = knows(bxr.abi.MODE_FLAT, [SNOWFALL])
+    let k = ready(s, MOSS)
+    cursor(mut s, place_of(s, k))
+    run(mut s, 0.3)
+    let before = s.g.tag.written
+    assert before > 0
+    wonder(mut s.g, mut s.w, VINES, 1.0, POT)
+    tick(mut s)
+    assert s.g.tag.written == before + 1
+    run(mut s, 0.1)
+    assert s.g.tag.written == before + 1
+}
+
+test "the bell cancels a pour and a queued toss but keeps the customer waiting" {
+    let s = opened_shop()
+    let want = s.g.rush.want
+    let left = s.g.rush.left
+    let moss = place_of(s, ready(s, MOSS))
+    click(mut s, place_of(s, ready(s, HONEY)))
+    click(mut s, moss)
+    click(mut s, moss)
+    click(mut s, BELL.add(v3(0.0, 0.14, 0.0)))
+    run(mut s, 3.5)
+    assert s.g.rush.on && s.g.rush.want == want && s.g.rush.left < left && s.g.rush.served == 0
+    assert s.g.pot.mix.strength() == 0.0
+    assert s.g.things.vessels[ready(s, HONEY)].mix.doses[STICKY] == DOSES
+    click(mut s, moss)
+    click(mut s, moss)
+    run(mut s, 1.6)
+    assert s.g.pot.mix.doses[GROWTH] == 2.0
+}
+
+test "a bell rung while holding the first tuft keeps a fresh one on the shelf" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.3)
+    let k = ready(s, MOSS)
+    let from = place_of(s, k)
+    let to = v3(-0.35, 1.44, -0.48)
+    hold(mut s, 0, from, math.Quat.IDENTITY, false)
+    tick(mut s)
+    glide(mut s, 0, from, to, 0.55, true)
+    run(mut s, 1.0)
+    assert s.g.held[0] == k
+    ring(mut s.g, mut s.w, 1.0)
+    run(mut s, 1.0)
+    assert s.g.held[0] == k
+    let fresh = 0u64
+    for t in s.g.things.all {
+        if t.what == .Solid && t.index == MOSS && t.here && t.fresh && t.pose.pos.distance(from) < 0.04 { fresh += 1 }
+    }
+    assert fresh == 1
+}
+
+test "the bell works on a page at the size of a mouse" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.dt = 1.0 / 45.0
+    run(mut s, 0.3)
+    wonder(mut s.g, mut s.w, MOUSE, 1.0, POT)
+    run(mut s, 1.4)
+    assert s.g.size < 0.2
+    click(mut s, BELL.add(v3(0.0, 0.14, 0.0)))
+    run(mut s, 1.5)
+    assert s.g.size == 1.0 && s.g.found.has(MOUSE)
+}
+
+test "an order ready on the last tick earns time and a record before closing" {
+    let s = opened_shop()
+    let want = s.g.rush.want
+    let bonus = s.g.rush.worth()
+    s.g.rush.left = s.f.dt
+    s.g.pot.mix = brewed([bearer(ALL[want].a), bearer(ALL[want].b)], 1.0)
+    s.g.pot.mix.ready = 1.0
+    tick(mut s)
+    assert s.g.rush.on && s.g.rush.served == 1 && s.g.rush.want != want
+    assert (s.g.rush.left - bonus).abs() < 0.001
+    assert s.w.saved(SOLD) == .Some("1") && s.g.rush.best == 1
+    let late = s.g.rush.want
+    s.g.rush.left = s.f.dt
+    tick(mut s)
+    assert !s.g.rush.on && s.g.rush.left == 0.0
+    wonder(mut s.g, mut s.w, late, 1.0, POT)
+    assert !s.g.rush.on && s.g.rush.served == 1 && s.w.saved(SOLD) == .Some("1")
+}
+
+test "a new order at the sand limit updates both the order and the count" {
+    let s = opened_shop()
+    for i in 0..3u64 {
+        let before = s.g.slate.written
+        wonder(mut s.g, mut s.w, s.g.rush.want, 1.0, POT)
+        tick(mut s)
+        assert s.g.rush.served == i + 1
+        assert s.g.slate.written == before + 2
+    }
+    let page = s.g.rush.want / ROWS + 1
+    assert s.g.rush.words().contains("page $page.")
+}
+
+test "the end of the book never covers up an outstanding order" {
+    let s = opened_shop()
+    let before = s.g.slate.written
+    s.g.finale = 12.01
+    tick(mut s)
+    assert s.g.slate.written == before
+}
+
+test "the bell can stop a feast before the fireworks begin" {
+    let s = opened_shop()
+    feast(mut s.g)
+    ring(mut s.g, mut s.w, 1.0)
+    run(mut s, 0.8)
+    assert !s.g.wonders.on(FIREWORKS) && s.g.lamps.feast == 0.0 && s.g.finale == 0.0
+}
+
+test "a rebuild keeps the same customer, recent orders and a spent brew" {
+    let s = opened_shop()
+    wonder(mut s.g, mut s.w, s.g.rush.want, 1.0, POT)
+    tick(mut s)
+    s.g.pot.mix.season(MOSS, 1.0)
+    s.g.pot.mix.spend(s.g.pot.mix.does())
+    let n = start(bxr.abi.MODE_FLAT)
+    let _ = tool(mut n.g, mut n.w, "@load", keep(s.g))
+    tick(mut n)
+    assert n.g.rush.on && n.g.rush.served == 1 && n.g.rush.want == s.g.rush.want
+    assert n.g.rush.words() == s.g.rush.words()
+    for i in 0..4u64 { assert n.g.rush.lately[i] == s.g.rush.lately[i] }
+    assert n.g.pot.mix.spent && n.g.pot.mix.ready == 0.0
+}
+
+test "a running brew and its page survive a rebuild, including older saves" {
+    let s = opened_shop()
+    s.g.book.spread = 5
+    s.g.pot.mix = brewed([MOSS, COIN], 1.0)
+    s.g.pot.mix.ready = 0.98
+    let n = start(bxr.abi.MODE_FLAT)
+    let _ = tool(mut n.g, mut n.w, "@load", keep(s.g))
+    assert n.g.book.spread == 5 && !n.g.pot.mix.spent
+    run(mut n, 0.4)
+    assert n.g.found.has(MONEY) && n.w.saved(MEMORY) == .Some(n.g.found.text())
+    let old = start(bxr.abi.MODE_FLAT)
+    let _ = tool(mut old.g, mut old.w, "@load", "{\"found\":\"126\",\"best\":4,\"shop\":22,\"served\":3,\"q6\":1}")
+    tick(mut old)
+    assert old.g.rush.on && old.g.rush.served == 3 && old.g.rush.best == 4
+    assert old.g.found.has(old.g.rush.want) && !old.g.pot.mix.spent
+}
+
+test "previewing the requested wonder cannot pay for an order" {
+    let s = opened_shop()
+    let want = s.g.rush.want
+    let _ = tool(mut s.g, mut s.w, "wonder", "{\"number\":$want}")
+    tick(mut s)
+    assert s.g.rush.served == 0 && s.g.rush.want == want && s.w.saved(SOLD) is .None
+}

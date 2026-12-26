@@ -195,6 +195,8 @@ bakeText(import.meta.url, 'apothecary', SOUNDS, {
   thinner: thin,
   after: (names) => `
 pub struct Sounds {
+    /// Zero silences the whole bench, including the built-in clicks and impacts.
+    gain: f32 = 1.0
 ${names.map((n) => `    /// ${SOUNDS[n].says}\n    pub ${low(n)}: u32`).join('\n')}
 }
 

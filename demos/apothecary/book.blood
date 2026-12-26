@@ -15,14 +15,20 @@ const NAME_WIDE: f32 = 0.138
 const NOTE_WIDE: f32 = 0.198
 const NAME_SIZE: f32 = 0.0157
 const NOTE_SIZE: f32 = 0.0155
+const ROW_HEIGHT: f32 = 0.148
+const NOTE_BASE: f32 = 0.073
+const NOTE_GAP: f32 = 0.001
+const PAPER_LEADING: f32 = 1.46
 pub const SPREADS: u64 = 10
 /// How far the paper is above the lectern's board.
 const PAPER_UP: f32 = 0.018
 const TURN_TIME: f32 = 0.42
+const NEW_PAGE: f32 = TURN_TIME * 0.4
 
 pub struct Book {
     pub spread: u64 = 0
     names: Vec<bxr.ui.Text>
+    formulas: Vec<bxr.ui.Text>
     notes: Vec<bxr.ui.Text>
     numbers: Vec<bxr.ui.Text>
     pen: Pen
@@ -40,6 +46,7 @@ pub struct Book {
     pub glow: f32 = 0.0
     lamp: bxr.Entity
     pub wait: f32 = 0.0
+    touching: [bool; 2] = [false; 2]
     /// Held up to be read, on a page, where nobody can lean over it. And how far it has come.
     pub lifted: bool = false
     up: f32 = 0.0
@@ -101,10 +108,14 @@ pub fn Book.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Book {
     w.set_rot(drawn, at_desk.rot)
     w.set_pickable(drawn, false)
     let names: Vec<bxr.ui.Text> = []
+    let formulas: Vec<bxr.ui.Text> = []
     let notes: Vec<bxr.ui.Text> = []
     for i in 0..PER_SPREAD {
-        names.push(bxr.ui.Text.new(mut w, kit, " ", place_of_name(at_desk, i), bxr.ui.TextStyle { size: NAME_SIZE, color: 0x7a1a14, wrap: NAME_WIDE, line_height: 1.12 }))
-        notes.push(bxr.ui.Text.new(mut w, kit, " ", place_of_note(at_desk, i), bxr.ui.TextStyle { size: NOTE_SIZE, color: 0x52383e, wrap: NOTE_WIDE, line_height: 1.22 }))
+        names.push(bxr.ui.Text.new(mut w, kit, " ", place_of_name(at_desk, i), bxr.ui.TextStyle { size: NAME_SIZE, color: 0x7a1a14, wrap: NAME_WIDE, line_height: PAPER_LEADING }))
+        let ink = bxr.ui.TextStyle { size: NOTE_SIZE, color: 0x00524c, wrap: NOTE_WIDE, line_height: PAPER_LEADING }
+        formulas.push(bxr.ui.Text.new(mut w, kit, "", place_of_note(at_desk, i), ink, 26))
+        ink.color = 0x52383e
+        notes.push(bxr.ui.Text.new(mut w, kit, " ", place_of_note(at_desk, i), ink))
     }
     let numbers: Vec<bxr.ui.Text> = []
     for i in 0..2u64 {
@@ -116,14 +127,14 @@ pub fn Book.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Book {
     let pen = Pen {}
     pen.verts.reserve(PEN_VERTS * 8)
     pen.indices.reserve(PEN_VERTS * 3)
-    Book { names, notes, numbers, pen, ink, drawn, sheet, pages, parts, lamp, paper: l.paper, pose: at_desk }
+    Book { names, formulas, notes, numbers, pen, ink, drawn, sheet, pages, parts, lamp, paper: l.paper, pose: at_desk }
 }
 
 priv fn on_paper(p: bxr.input.Pose, x: f32, y: f32) -> bxr.input.Pose {
     bxr.input.Pose { pos: p.point(v3(x, PAPER_UP + 0.0006, y)), rot: p.rot.mul(math.Quat.from_rotation_x(-std.f32.HALF_PI)) }
 }
-priv fn place_of_name(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.068, q.y + 0.026) }
-priv fn place_of_note(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.006, q.y + 0.077) }
+priv fn place_of_name(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.068, q.y + 0.022) }
+priv fn place_of_note(p: bxr.input.Pose, i: u64, down: f32 = 0.0) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.006, q.y + NOTE_BASE + down) }
 priv fn place_of_number(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { on_paper(p, (if i == 0 { -1.0f32 } else { 1.0 }) * (PAGE_WIDE - 0.020), PAGE_TALL * 0.5 - 0.012) }
 
 /// Moves the whole book.
@@ -138,34 +149,46 @@ priv fn Book.carry(mut b: Book, mut w: bxr.World, to: bxr.input.Pose) {
     }
     w.set_pos(b.drawn, to.point(v3(0.0, PAPER_UP + 0.0004, 0.0)))
     w.set_rot(b.drawn, to.rot)
-    for i in 0..PER_SPREAD { b.names[i].place_at(mut w, place_of_name(to, i), 1.0); b.notes[i].place_at(mut w, place_of_note(to, i), 1.0) }
+    for i in 0..PER_SPREAD {
+        b.names[i].place_at(mut w, place_of_name(to, i), 1.0)
+        b.formulas[i].place_at(mut w, place_of_note(to, i), 1.0)
+        b.place_note(mut w, i)
+    }
+}
+
+/// A recipe in green ink can take two lines. Leave a little air before the entry in brown.
+priv fn Book.place_note(mut b: Book, mut w: bxr.World, i: u64) {
+    let line = b.formulas[i].block
+    let down = if line.width > 0.0 { line.lines.to_f32() * NOTE_SIZE * PAPER_LEADING + NOTE_GAP } else { 0.0 }
+    b.notes[i].place_at(mut w, place_of_note(b.pose, i, down), 1.0)
 }
 
 /// The top left corner of an entry, on the spread.
 priv fn corner_of(i: u64) -> math.Vec2 {
     let page = i / ROWS
-    v2(if page == 0 { -PAGE_WIDE + 0.004 } else { 0.010 }, -PAGE_TALL * 0.5 + 0.010 + (i % ROWS).to_f32() * 0.143)
+    v2(if page == 0 { -PAGE_WIDE + 0.004 } else { 0.010 }, if i % ROWS == 0 { -ROW_HEIGHT } else { 0.0 })
 }
 
 /// Starts turning a page, `on` for forwards.
 pub fn Book.turn(mut b: Book, mut w: bxr.World, snd: Sounds, on: bool) {
-    let n = if on { (b.spread + 1) % SPREADS } else { (b.spread + SPREADS - 1) % SPREADS }
+    let from = if b.turning >= 0.0 { b.to } else { b.spread }
+    let n = if on { (from + 1) % SPREADS } else { (from + SPREADS - 1) % SPREADS }
     b.go(mut w, snd, n)
 }
 
 /// Turns to the spread that finding `i` is on.
 pub fn Book.find(mut b: Book, mut w: bxr.World, snd: Sounds, i: u64) {
     let n = i / PER_SPREAD
-    if n == b.spread { b.stale = true } else { b.go(mut w, snd, n) }
+    if n == b.spread { b.to = n; b.stale = true } else { b.go(mut w, snd, n) }
 }
 
 priv fn Book.go(mut b: Book, mut w: bxr.World, snd: Sounds, n: u64) {
-    if b.turning >= 0.0 && b.turning < TURN_TIME * 0.5 { b.to = n; return }
+    if b.turning >= 0.0 && b.turning < NEW_PAGE { b.to = n; return }
     b.back = n < b.spread && !(b.spread == SPREADS - 1 && n == 0)
     if b.spread == 0 && n == SPREADS - 1 { b.back = true }
     b.to = n
     b.turning = 0.0
-    w.sound(snd.page, BOOK, 0.6, 0.95)
+    snd.play(mut w, snd.page, BOOK, 0.6, 0.95)
 }
 
 pub fn Book.refresh(mut b: Book) { b.stale = true }
@@ -188,7 +211,7 @@ pub fn Book.step(mut b: Book, mut w: bxr.World, found: Found, reading: bxr.input
     if b.turning >= 0.0 {
         let was = b.turning
         b.turning += dt
-        if was < TURN_TIME * 0.4 && b.turning >= TURN_TIME * 0.4 { b.spread = b.to; b.stale = true }
+        if was < NEW_PAGE && b.turning >= NEW_PAGE { b.spread = b.to; b.stale = true }
         let t = std.f32.smoothstep(0.0, 1.0, std.f32.clamp(b.turning / TURN_TIME, 0.0, 1.0))
         let a = if b.back { 1.0 - t } else { t }
         w.set_shown(b.sheet, true)
@@ -213,10 +236,12 @@ priv fn Book.write(mut b: Book, mut w: bxr.World, found: Found) {
     for i in 0..PER_SPREAD {
         let k = b.spread * PER_SPREAD + i
         let q = corner_of(i)
-        b.pen.mid = v2(q.x + 0.034, q.y + 0.032)
-        b.pen.unit = 0.0058
+        b.pen.mid = v2(q.x + 0.034, q.y + 0.0275)
+        b.pen.unit = 0.0048
         b.pen.width = 0.00125
         b.pen.seed = k * 100
+        b.formulas[i].set(mut w, if k < FINDINGS && found.has(k) { recipe(k) } else { "" })
+        b.place_note(mut w, i)
         if k >= FINDINGS {
             b.names[i].set(mut w, if k == FINDINGS { "Room for more" } else { " " })
             b.notes[i].set(mut w, if k == FINDINGS { "Everything mixes with everything. Not all of it is written down." } else { " " })
@@ -225,7 +250,7 @@ priv fn Book.write(mut b: Book, mut w: bxr.World, found: Found) {
         if found.has(k) {
             b.pen.draw(k)
             b.names[i].set(mut w, ALL[k].name)
-            b.notes[i].set(mut w, "${recipe(k)}\n${ALL[k].says}")
+            b.notes[i].set(mut w, ALL[k].says)
         } else {
             b.pen.width = 0.0010
             b.pen.unit = 0.0050
@@ -273,6 +298,9 @@ pub struct Slate {
     head: bxr.ui.Text
     says: bxr.ui.Text
     count: bxr.ui.Text
+    caption: bxr.ui.Text
+    strip: bxr.Entity
+    line: u64 = QUIET
     pub parts: Vec<bxr.Entity>
     /// Seconds until it goes back to a hint.
     pub fresh: f32 = 0.0
@@ -288,6 +316,7 @@ pub struct Slate {
 const BLACK: f32 = 0.10
 const SLATE_WIDE: f32 = 0.78
 const SLATE_TALL: f32 = 0.224
+const ORDER_INK: bxr.ui.TextStyle = bxr.ui.TextStyle { size: 0.024, color: 0xf8efd8, align: .Center, anchor: .Middle, wrap: 0.74, line_height: 1.32 }
 
 /// Where it hangs for somebody of an ordinary size.
 pub fn slate_home() -> bxr.input.Pose { bxr.input.Pose { pos: SLATE, rot: math.Quat.from_rotation_x(SLATE_LEAN) } }
@@ -307,9 +336,17 @@ pub fn Slate.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Slate {
     let chalk = bxr.ui.TextStyle { size: 0.036, color: 0xf8f0dc, align: .Center }
     let home = still(math.Vec3.ZERO)
     let head = bxr.ui.Text.new(mut w, kit, " ", home, chalk)
-    let says = bxr.ui.Text.new(mut w, kit, " ", home, bxr.ui.TextStyle { size: 0.0215, color: 0xe8e0c8, align: .Center, wrap: 0.74, line_height: 1.28 })
-    let count = bxr.ui.Text.new(mut w, kit, "0", home, bxr.ui.TextStyle { size: 0.0180, color: 0xf0b058, align: .Center })
-    let s = Slate { head, says, count, parts }
+    let says = bxr.ui.Text.new(mut w, kit, " ", home, ORDER_INK)
+    let count = bxr.ui.Text.new(mut w, kit, "0", home, bxr.ui.TextStyle { size: 0.0215, color: 0xf0b058, align: .Center })
+    // A little board below the tally leaves both the recipe and the sand in view.
+    let strip = Pile {}
+    strip.add(bxr.geo.rounded_box(v3(0.76, 0.058, 0.012), 0.005, 2), at(math.Vec3.ZERO), 1.0, 0.14, 0.20)
+    for side in [-1.0f32, 1.0] { strip.block(v3(0.354 * side, 0.0, 0.005), v3(0.012, 0.012, 0.006), 0.0, 0.9, math.Quat.from_rotation_z(0.785)) }
+    let board = strip.done(mut w, l.oak, tint(0xb6864a))
+    let caption = bxr.ui.Text.new(mut w, kit, " ", home, bxr.ui.TextStyle { size: 0.027, color: 0xffdb95, align: .Center, anchor: .Middle }, 40)
+    caption.show(mut w, false)
+    w.set_shown(board, false)
+    let s = Slate { head, says, count, parts, strip: board, caption }
     s.hang(mut w, slate_home(), 1.0)
     s
 }
@@ -322,8 +359,29 @@ pub fn Slate.hang(mut s: Slate, mut w: bxr.World, to: bxr.input.Pose, zoom: f32)
     for e in s.parts { w.set_pos(e, to.pos); w.set_rot(e, to.rot); w.set_scale(e, math.Vec3.splat(zoom)) }
     let z: f32 = 0.0085
     s.head.place_at(mut w, bxr.input.Pose { pos: to.point(v3(0.0, 0.050, z).scale(zoom)), rot: to.rot }, zoom)
-    s.says.place_at(mut w, bxr.input.Pose { pos: to.point(v3(0.0, -0.006, z).scale(zoom)), rot: to.rot }, zoom)
-    s.count.place_at(mut w, bxr.input.Pose { pos: to.point(v3(0.0, -0.088, z).scale(zoom)), rot: to.rot }, zoom)
+    s.says.place_at(mut w, bxr.input.Pose { pos: to.point(v3(0.0, -0.014, z).scale(zoom)), rot: to.rot }, zoom)
+    s.count.place_at(mut w, bxr.input.Pose { pos: to.point(v3(0.0, -0.090, z).scale(zoom)), rot: to.rot }, zoom)
+    if s.line != QUIET { s.place_caption(mut w) }
+}
+
+priv fn Slate.place_caption(mut s: Slate, mut w: bxr.World) {
+    // At home the skull tips forward as he talks. Put the strip just in front
+    // of his forehead. The travelling slate already hangs clear of the shelves.
+    let off = if s.pose.pos == SLATE { v3(0.0, -0.131, 0.145) } else { v3(0.0, -0.155, 0.004) }
+    let at = s.pose.point(off.scale(s.zoom))
+    w.set_pos(s.strip, at)
+    w.set_rot(s.strip, s.pose.rot)
+    w.set_scale(s.strip, math.Vec3.splat(s.zoom))
+    let face = s.pose.point(off.add(v3(0.0, 0.0, 0.008)).scale(s.zoom))
+    s.caption.place_at(mut w, bxr.input.Pose { pos: face, rot: s.pose.rot }, s.zoom)
+}
+
+fn Slate.subtitle(mut s: Slate, mut w: bxr.World, line: u64) {
+    if s.line == line { return }
+    s.line = line
+    if line != QUIET { s.caption.set(mut w, LINES[line]); s.place_caption(mut w) }
+    s.caption.show(mut w, line != QUIET)
+    w.set_shown(s.strip, line != QUIET)
 }
 
 pub fn Slate.say(mut s: Slate, mut w: bxr.World, head: str, says: str, seconds: f32) {
@@ -350,17 +408,20 @@ pub fn Slate.tally(mut s: Slate, mut w: bxr.World, found: Found, best: u64) {
 
 /// Goes back to hinting at what is missing when there is nothing newer to say. `shop` is whether people would
 /// order something if the hourglass were turned.
-pub fn Slate.step(mut s: Slate, mut w: bxr.World, found: Found, shop: bool, seed: u64, dt: f32) {
-    s.fresh -= dt
+pub fn Slate.step(mut s: Slate, mut w: bxr.World, found: Found, shop: bool, seed: u64, f: bxr.input.Frame) {
+    s.fresh -= f.dt
     if s.fresh > 0.0 { return }
-    if s.hinting != 999 && s.fresh > -24.0 { return }
-    s.fresh = 0.0
-    if found.count() == 0 {
-        s.hinting = 0
-        s.say(mut w, "Two of anything in the pot", "Throw them in or pour them in, and give it a stir.", 0.0)
-        s.hinting = 0
+    if found.bits == 0 {
+        // The first frame may be on a page even when the player is entering VR.
+        let how = if f.mode != bxr.abi.MODE_FLAT { 0u64 } else if f.device == bxr.abi.DEVICE_PHONE { 1 } else { 2 }
+        if s.hinting == how && s.fresh > -24.0 { return }
+        let hint = if how == 0 { "Drop or pour two doses. Stir to hurry the brew." } else if how == 1 { "Tap an ingredient twice. Stir to hurry the brew." } else { "Click an ingredient twice. Stir to hurry the brew." }
+        s.say(mut w, "Two of anything in the pot", hint, 0.0)
+        s.hinting = how
         return
     }
+    if s.hinting != 999 && s.fresh > -24.0 { return }
+    s.fresh = 0.0
     let next = found.missing(seed % FINDINGS)
     if shop && ((seed / 7) % 3 == 0 || next is .None) {
         s.say(mut w, "Somebody is at the door", "Turn the hourglass over, and they will start to order.", 0.0)
@@ -377,6 +438,8 @@ pub fn Slate.show(mut s: Slate, mut w: bxr.World, on: bool) {
     s.head.show(mut w, on)
     s.says.show(mut w, on)
     s.count.show(mut w, on)
+    s.caption.show(mut w, on && s.line != QUIET)
+    w.set_shown(s.strip, on && s.line != QUIET)
 }
 
 // ── The tag ────────────────────────────────────────────────────────────────────────────────────
@@ -435,7 +498,7 @@ pub fn Tag.step(mut t: Tag, mut w: bxr.World, on: bool, at: math.Vec3, eye: math
     if !there { t.what = 9999; return }
     if on { t.at = at }
     // Text far off is written larger, so that it is as easy to read.
-    let k = t.seen * std.f32.clamp(t.at.distance(eye) / 0.62, 0.8, 2.2)
+    let k = t.seen * std.f32.clamp(t.at.distance(eye) / 0.62, 0.02, 2.2)
     // It grows upwards, away from what it hangs on.
     let tall = 0.0185 + 0.0145 * t.lines
     let mid = t.at.add(rot.mul_vec3(v3(0.0, (tall - 0.0475) * 0.5 * k, 0.0)))

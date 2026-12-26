@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { ask, onPage, until as wait, visit } from './play-kit.mjs';
+import { aim, ask, button, enter, frames, onPage, press, saved, until as wait, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -114,8 +114,25 @@ test('somebody who has found a few things turns the hourglass over, and makes wh
   const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
   await ask(page, 'mix', { ingredients: `${one}, ${other}` });
   await until(page, async () => / 1 served/.test(await ask(page, 'shop')), 'the order is served');
+  await until(page, async () => await saved(page, 'apothecary.sold') === '1', 'the sale is kept before the shift ends');
   await page.screenshot({ path: 'dist/shots/apothecary-served.png' });
   light(await small(page));
+  assert.deepEqual(errors, []);
+});
+
+test('the bell still answers a click when the player is the size of a mouse', { timeout: 60_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary');
+  t.after(close);
+  const height = () => page.evaluate((at) => window.app.x.input[at + 1], abi.IN_HEAD);
+  const normal = await height();
+  const whisker = await onPage(page, [-0.82, 1.233, -0.97]);
+  await press(page, whisker);
+  await press(page, whisker);
+  await until(page, async () => await height() < 1.2, 'small on the bench');
+  await frames(page, 25);
+  await press(page, await onPage(page, BELL));
+  await until(page, async () => Math.abs(await height() - normal) < 0.05, 'back to normal size');
+  assert.equal(await saved(page, 'apothecary.found'), String(2 ** 13));
   assert.deepEqual(errors, []);
 });
 
@@ -133,9 +150,11 @@ test('on a phone the whole bench is in view, and a finger tosses things in', { t
     await touch('touchStart', await onPage(page, MOSS));
     await page.waitForTimeout(90);
     await touch('touchEnd');
-    await page.waitForTimeout(2400);
+    // Tap the dish a second time before the first tuft lands.
+    await frames(page, 4);
   }
   await until(page, async () => await found(page) >= 1, 'the moss does something');
+  assert.equal(await saved(page, 'apothecary.found'), String(2 ** 6));
   assert.deepEqual(errors, []);
 });
 
@@ -262,10 +281,10 @@ test('with bare hands: the hourglass turned over, what is ordered made, and a wa
   assert.deepEqual(errors, []);
 });
 
-/** Moves the right controller so that its fingers go to `to`, in `ms`, squeezing or not. */
-async function reach(page, to, grip, ms = 350) {
-  await page.evaluate(async ([to, grip, ms]) => {
-    const c = window.headset.controllers.right;
+/** Moves a controller so that its fingers go to `to`, in `ms`, squeezing or not. */
+async function reach(page, to, grip, ms = 350, side = 'right') {
+  await page.evaluate(async ([to, grip, ms, side]) => {
+    const c = window.headset.controllers[side];
     c.quaternion.set(0, 0, 0, 1);
     c.updateButtonValue('squeeze', grip ? 1 : 0);
     const from = [c.position.x, c.position.y, c.position.z];
@@ -275,31 +294,93 @@ async function reach(page, to, grip, ms = 350) {
       k = Math.min((performance.now() - start) / ms, 1);
       c.position.set(...from.map((v, i) => v + (to[i] - v) * k));
     }
-  }, [to, grip, ms]);
+  }, [to, grip, ms, side]);
 }
 
-/** Where the emulated controller must be for its fingers to be at a point of the bench. */
-async function handAt(page, at) {
-  return page.evaluate(([at, IN]) => {
+/** From the bench's space to the seated or standing player's room. */
+async function toRoom(page) {
+  const offset = await page.evaluate((IN) => {
     // The camera's place in the world, less the headset's in the room, is where the room is.
     const { input } = window.app.x;
     const head = window.headset.position;
     const eyes = [0, 1, 2].map((i) => input[IN + i]);
-    return [at[0] - eyes[0] + head.x, at[1] - eyes[1] + head.y + 0.044, at[2] - eyes[2] + head.z + 0.052];
-  }, [at, abi.IN_HEAD]);
+    return [head.x - eyes[0], head.y - eyes[1], head.z - eyes[2]];
+  }, abi.IN_HEAD);
+  return (at) => at.map((v, i) => v + offset[i]);
 }
 
-async function toss(page, from) {
-  const up = (p, y) => [p[0], y, p[2]];
-  const near = await handAt(page, [from[0], from[1], from[2] + 0.12]);
-  await reach(page, near, false, 400);
-  await reach(page, await handAt(page, from), false, 500);
-  await reach(page, await handAt(page, from), true, 200);
-  await reach(page, await handAt(page, up(from, 1.36)), true, 400);
-  await reach(page, await handAt(page, OVER_POT), true, 500);
-  await reach(page, await handAt(page, OVER_POT), true, 350);
-  await reach(page, await handAt(page, OVER_POT), false, 300);
+/** Where the emulated controller must be for its fingers to be at a point of the bench. */
+async function handAt(page, [x, y, z]) {
+  const room = await toRoom(page);
+  return room([x, y + 0.044, z + 0.052]);
 }
+
+async function toss(page, from, side = 'right', over = OVER_POT) {
+  const go = async (at, grip, ms) => reach(page, await handAt(page, at), grip, ms, side);
+  await go([from[0], from[1], from[2] + 0.12], false, 400);
+  await go(from, false, 500);
+  await go(from, true, 200);
+  await go([from[0], Math.max(from[1], 1.36), Math.max(from[2], -0.72)], true, 400);
+  await go(over, true, 500);
+  await go(over, true, 350);
+  await go(over, false, 300);
+}
+
+test('both controllers drop moss and a coin into the same brew', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary', { headset: true });
+  t.after(close);
+  await page.evaluate(() => window.headset.quaternion.set(-0.2, 0, 0, 0.98));
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
+  await frames(page, 12);
+  await Promise.all([
+    toss(page, MOSS, 'left', [-0.052, 1.36, -0.62]),
+    toss(page, COIN, 'right', [0.052, 1.36, -0.62]),
+  ]);
+  await until(page, async () => await saved(page, 'apothecary.found') === String(2 ** 27), 'the money shrub');
+  light(await small(page));
+  assert.deepEqual(errors, []);
+});
+
+test('a seated player can point past the other arm to open shop and pull from both shelves', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit('apothecary', { headset: true, saves: { 'apothecary.found': String(KNOWN), 'apothecary.wishes': '110' } });
+  t.after(close);
+  await page.evaluate(() => {
+    const h = window.headset;
+    h.position.set(0, 1.17, 0);
+    h.quaternion.set(-0.155, 0, 0, 0.9879);
+    h.controllers.left.position.set(-0.23, 0.95, -0.23);
+    h.controllers.right.position.set(0.23, 0.95, -0.23);
+  });
+  await enter(page);
+  const room = await toRoom(page);
+  const point = (side, from, at) => aim(page, 'controllers.' + side, room(from), room(at));
+  const grip = (side, value) => button(page, 'controllers.' + side, value, 'squeeze');
+  await point('left', [-0.15, 1.18, -0.28], [-0.05, 1.18, -0.65]);
+  await point('right', [0.18, 1.27, -0.21], HOURGLASS);
+  await frames(page, 18);
+  await grip('right', 1);
+  await frames(page, 18);
+  await grip('right', 0);
+  await point('left', [-0.2, 1.3, -0.25], MOSS);
+  await point('right', [0.2, 1.3, -0.27], COIN);
+  await frames(page, 22);
+  await Promise.all([grip('left', 1), grip('right', 1)]);
+  await frames(page, 45);
+  await Promise.all(['left', 'right'].map(async (side, i) => {
+    const over = await handAt(page, [i ? 0.052 : -0.052, 1.36, -0.62]);
+    await reach(page, over, true, 590, side);
+  }));
+  await frames(page, 16);
+  await Promise.all([grip('left', 0), grip('right', 0)]);
+  await until(page, async () => await saved(page, 'apothecary.found') === String(KNOWN + 2 ** 27), 'the money shrub while seated');
+  // Asking opens a closed shop. The sand must already have been running.
+  const order = await ask(page, 'shop');
+  const seconds = Number(/(\d+) seconds left, 0 served/.exec(order)?.[1]);
+  assert.ok(seconds > 0 && seconds < 60, order);
+  light(await small(page));
+  assert.deepEqual(errors, []);
+});
 
 test('in VR a controller drops two frogs in, and a bottle that is thrown breaks', { timeout: 110_000 }, async (t) => {
   const { page, errors, close } = await visit('apothecary', { headset: true });

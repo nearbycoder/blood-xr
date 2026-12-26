@@ -21,8 +21,16 @@ pub const TOOLS: str = r#"[
 /// What a rebuild needs to go on from here. `@load` reads it.
 pub fn keep(g: Game) -> str {
     let m = g.pot.mix
-    let q = ""
+    let spent = if m.spent { 1u32 } else { 0u32 }
+    let q = ",\"spent\":$spent,\"ready\":${m.ready},\"spread\":${g.book.spread}"
     for i in 0..QUALITIES { let d = m.doses[i]; q = "$q,\"q$i\":$d" }
+    if g.rush.on {
+        let record = if g.rush.record { 1u32 } else { 0u32 }
+        q = "$q,\"who\":${g.rush.who},\"want\":${g.rush.want},\"turn\":${g.rush.turn},\"record\":$record"
+        for i in 1..4u64 { q = "$q,\"last$i\":${g.rush.lately[i]}" }
+    }
+    let entered = if g.audio.started { 1u32 } else { 0u32 }
+    q = "$q,\"sound\":\"${g.wishes.sound.text()}\",\"entered\":$entered,\"said\":${g.audio.said}"
     let sizes = if g.wishes.sizes { 1u32 } else { 0u32 }
     let flashes = if g.wishes.flashes { 1u32 } else { 0u32 }
     let naughty = if g.wishes.naughty { 1u32 } else { 0u32 }
@@ -46,21 +54,15 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         }
         if n == 0 { return "None of those is on the shelves. There are blood, ink, honey, soap, lightning, pepper, snow, feather, shell, moss, glowcap, knucklebone, coin, whisker, eye and frog." }
         g.pot.swirl = 1.4
-        w.sound(g.snd.plop, g.pot.surface(), 0.9, 1.0)
+        g.snd.play(mut w, g.snd.plop, g.pot.surface(), 0.9, 1.0)
         return "In went $said. It will make up its mind in a moment."
     }
     if name == "wonder" {
         let n = bxr.live.number_arg(args, "number") ?? return "\"number\" goes from 0 to 37."
         if n < 0.0 || n > 37.0 { return "\"number\" goes from 0 to 37." }
         let i = n.to_u64()
-        let had = g.found
         g.last = g.pot.mix
-        wonder(mut g, mut w, i, 1.0, g.pot.surface())
-        g.found = had
-        g.lamps.settle(had)
-        g.finale = 0.0
-        w.save(MEMORY, g.found.text())
-        g.book.refresh()
+        wonder(mut g, mut w, i, 1.0, g.pot.surface(), true)
         return ALL[i].name
     }
     if name == "tidy" { g.bell_wait = 0.0; ring(mut g, mut w, 1.0); return "The room is in order." }
@@ -95,15 +97,39 @@ priv fn load(mut g: Game, args: str) {
     m.color = v3(bxr.live.number_arg(args, "r") ?? WATER.x, bxr.live.number_arg(args, "g") ?? WATER.y, bxr.live.number_arg(args, "b") ?? WATER.z)
     m.dye = bxr.live.number_arg(args, "dye") ?? 0.0
     for i in 0..QUALITIES { m.doses[i] = bxr.live.number_arg(args, "q$i") ?? 0.0 }
-    m.spent = m.strength() < 0.5
+    m.spent = if bxr.live.number_arg(args, "spent") is .Some(x) { x > 0.0 } else { m.strength() < 0.5 }
+    m.ready = std.f32.clamp(bxr.live.number_arg(args, "ready") ?? 0.0, 0.0, 1.0)
     g.pot.mix = m
+    g.first_done = g.found.bits != 0 || m.strength() > 0.0
     g.wishes = Wishes { sizes: (bxr.live.number_arg(args, "sizes") ?? 1.0) > 0.0, flashes: (bxr.live.number_arg(args, "flashes") ?? 1.0) > 0.0, naughty: (bxr.live.number_arg(args, "naughty") ?? 1.0) > 0.0 }
+    if bxr.live.text_arg(args, "sound") is .Some(sound) { g.wishes.sound = sound_wishes(sound) }
+    g.audio.started = (bxr.live.number_arg(args, "entered") ?? 0.0) > 0.0
+    g.audio.said = std.f32.clamp(bxr.live.number_arg(args, "said") ?? 0.0, 0.0, 31.0).to_u32()
+    // The host keeps its song across a rebuild.
+    g.audio.song.asked = g.audio.started && g.wishes.sound.music
     // Only where one stands is carried over by itself, so somebody who was small is made small again.
     g.resumed = true
     if size != 1.0 { g.size = 1.0; g.resumed = false }
     g.lamps.settle(g.found)
     g.rush.best = (bxr.live.number_arg(args, "best") ?? 0.0).to_u64()
-    g.rush.left = bxr.live.number_arg(args, "shop") ?? 0.0
-    if g.rush.left > 0.0 && on_sale(g.found) >= ENOUGH { g.rush.on = true; g.rush.served = (bxr.live.number_arg(args, "served") ?? 0.0).to_u64(); g.rush.next(g.found, 7) }
+    g.rush.left = std.f32.clamp(bxr.live.number_arg(args, "shop") ?? 0.0, 0.0, MOST)
+    g.rush.on = g.rush.left > 0.0 && on_sale(g.found) >= ENOUGH
+    if g.rush.on {
+        g.rush.served = (bxr.live.number_arg(args, "served") ?? 0.0).to_u64()
+        g.rush.record = (bxr.live.number_arg(args, "record") ?? 0.0) > 0.0
+        g.rush.turn = std.f32.clamp(bxr.live.number_arg(args, "turn") ?? -1.0, -1.0, TURNING)
+        let want = std.f32.clamp(bxr.live.number_arg(args, "want") ?? 99.0, 0.0, 99.0).to_u64()
+        if sells(want) && g.found.has(want) {
+            g.rush.want = want
+            g.rush.who = std.f32.clamp(bxr.live.number_arg(args, "who") ?? 0.0, 0.0, 11.0).to_u64()
+            g.rush.lately[0] = want
+            for i in 1..4u64 { g.rush.lately[i] = std.f32.clamp(bxr.live.number_arg(args, "last$i") ?? 99.0, 0.0, 99.0).to_u64() }
+            g.rush.stale = true
+        } else {
+            // Older snapshots kept the sand and score but no order.
+            g.rush.next(g.found, 7)
+        }
+    } else { g.rush.left = 0.0 }
+    g.book.spread = std.f32.clamp(bxr.live.number_arg(args, "spread") ?? 0.0, 0.0, (SPREADS - 1).to_f32()).to_u64()
     g.book.refresh()
 }
