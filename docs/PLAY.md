@@ -42,6 +42,10 @@ if g.pause.asked(g.tracker, f) is .Some(on) { if on { g.pause.stop() } else { g.
 if g.pause.step(f.dt) is .Some(n) { /* 3, 2, 1, and 0 when it goes on */ }
 ```
 
+Use `w.stop_sound(id)` to fade a line when someone switches voices off or a new speaker interrupts.
+Use `w.stop_sounds()` once when entering a pause or restarting to clear short sounds. Send any intended
+menu click afterwards. Music has its own playback controls, so pause it separately to hold the beat.
+
 ## Sparks, glows and chips
 
 Pools with a size you choose, one draw call each. A pool that is full takes back its oldest.

@@ -280,6 +280,7 @@ the next frame. What it bounces onto its neighbours, and its reflection, change 
 const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onOpening, onError, onLeave, onNavigate });
 app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
 app.leave()
+app.enableAudio()                               // in a click handler for a control outside the canvas
 await app.see(true)                             // the person's own room, with the menu; false brings the world back
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
 app.expect(url)                                 // gets the world on that page ready, while in a headset
@@ -303,7 +304,7 @@ createQuality(xr, renderer)                     // { update(now, pose), use(leve
 // host/flat/controls.js
 createFlatControls(canvas, options)             // { write(input, width, height, dt), distance, dispose() }
 // host/audio/audio.js, host/audio/music.js
-createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z, carry), load(id, bytes) }
+createAudio()                                   // { resume(), suspend(), listen(input), play(id, gain, pitch, x, y, z, carry), stopSound(id), load(id, bytes) }
 createTrack({ audio, bpm, seed })               // { start(), stop(), resume(beat), position() }
 // host/assets/index.js
 createLoader({ renderer, experience, audio })   // { handle(url, kind, id), dispose() }

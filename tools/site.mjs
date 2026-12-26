@@ -6,6 +6,7 @@
 //   node tools/site.mjs --keep      use the worlds it built last time
 //   node tools/site.mjs --pictures  retake the posters and the social card first (needs Chrome)
 //   node tools/site.mjs --pictures atrium heart   retake only these posters, and build nothing else
+//   node tools/site.mjs --captures DIR [id ...]  encode selected saved gameplay stills at both sizes
 //   node tools/site.mjs --small     only make the small poster of each that has none yet (needs Chrome)
 //
 // Pages are plain HTML that also works straight from the repository, where they show only `hello`.
@@ -35,13 +36,13 @@ const poster = (w) => there(`site/posters/${w.id}.webp`);
 const small = (w) => there(`site/posters/small/${w.id}.webp`);
 const SMALL = [640, 400];
 
-const picture = (w, up, sizes) => {
+const picture = (w, up, sizes, alt = '') => {
   if (!poster(w)) return '';
   const both = small(w) ? ` srcset="${up}${small(w)} ${SMALL[0]}w, ${up}${poster(w)} 1600w" sizes="${sizes}"` : '';
-  return `<img src="${up}${poster(w)}"${both} alt="" loading="lazy" decoding="async">`;
+  return `<img src="${up}${poster(w)}"${both} alt="${quoted(alt)}" loading="lazy" decoding="async">`;
 };
 
-const view = (w, up, label, sizes) => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''}${w.drag ? ` drag="${w.drag}"` : ''} aria-label="${quoted(label)}"></blood-xr>${picture(w, up, sizes)}`;
+const view = (w, up, label, sizes) => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''}${w.drag ? ` drag="${w.drag}"` : ''} aria-label="${quoted(label)}"></blood-xr>${picture(w, up, sizes, w.pictureOf?.alt)}`;
 
 /** What one comes for, in the order the page has them, and what it says about each. */
 const GROUPS = {
@@ -260,18 +261,48 @@ const request = (page, order) => page.evaluate((order) => {
   x.restore('@do', order);
 }, order);
 
-/** Saves what a page shows as a picture of the repository, by its path there. */
-async function save(page, path, type, quality) {
-  const png = (await page.screenshot({ type: 'png' })).toString('base64');
-  const url = await page.evaluate(async ([src, as, q]) => {
+/** A live frame or a saved gameplay capture. Keep the whole height when cropping a wide still. */
+async function save(page, path, type, quality, capture) {
+  const png = capture ? readFileSync(capture.path) : await page.screenshot({ type: 'png' });
+  const url = await page.evaluate(async ([src, as, q, align]) => {
     const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
-    const canvas = Object.assign(document.createElement('canvas'), { width: bitmap.width, height: bitmap.height });
-    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    const { width, height } = bitmap;
+    const canvas = document.createElement('canvas');
+    const c = canvas.getContext('2d');
+    if (align == null) {
+      canvas.width = width;
+      canvas.height = height;
+      c.drawImage(bitmap, 0, 0);
+    } else {
+      canvas.width = 1600;
+      canvas.height = 1000;
+      const crop = height * canvas.width / canvas.height;
+      if (height < canvas.height || width < crop || !(align >= 0 && align <= 1)) throw new Error('Expected a full-size landscape capture and alignment from 0 to 1.');
+      c.imageSmoothingQuality = 'high';
+      c.drawImage(bitmap, (width - crop) * align, 0, crop, height, 0, 0, canvas.width, canvas.height);
+    }
+    bitmap.close();
     return canvas.toDataURL(as, q);
-  }, [png, type, quality]);
+  }, [png.toString('base64'), type, quality, capture?.align]);
   mkdirSync(join(root, path, '..'), { recursive: true });
   writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
   console.log(path);
+}
+
+/** The source stills live outside the repository. Match them by the game's folder and the shot name. */
+async function captures(folder, ids) {
+  const worlds = allWorlds().filter((w) => w.pictureOf?.capture && (!ids.length || ids.includes(w.id)));
+  if (!folder || ids.some((id) => !worlds.some((w) => w.id === id))) throw new Error('Use --captures DIR with optional world IDs that have a capture in site/worlds.json.');
+  const browser = await (await import('playwright-core')).chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage();
+    for (const { id, pictureOf: { capture, align = 0.5 } } of worlds) {
+      await save(page, `site/posters/${id}.webp`, 'image/webp', 0.8, { path: join(folder, id, capture), align });
+    }
+    await shrink(page, worlds.map((w) => w.id));
+  } finally {
+    await browser.close();
+  }
 }
 
 /** Retakes the posters of `worlds`, large and small, from the worlds themselves. Only these are built. */
@@ -293,11 +324,11 @@ async function posters(worlds) {
           await request(page, order);
           await page.waitForTimeout(1000);
         }
-        await page.keyboard.down(w.pictureOf.hold);
+        if (w.pictureOf.hold) await page.keyboard.down(w.pictureOf.hold);
       }
       await page.waitForTimeout(w.pictureAfter ?? 4000);
       await save(page, `site/posters/${w.id}.webp`, 'image/webp', 0.8);
-      if (w.pictureOf) await page.keyboard.up(w.pictureOf.hold);
+      if (w.pictureOf?.hold) await page.keyboard.up(w.pictureOf.hold);
     }
     await shrink(page, worlds.map((w) => w.id));
   } finally {
@@ -325,6 +356,11 @@ async function socialCard() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wants = (flag) => process.argv.includes(flag);
+  if (wants('--captures')) {
+    const [folder, ...ids] = process.argv.slice(process.argv.indexOf('--captures') + 1);
+    await captures(folder, ids);
+    process.exit();
+  }
   if (wants('--small')) {
     const browser = await (await import('playwright-core')).chromium.launch({ channel: 'chrome' });
     try { await shrink(await browser.newPage(), null); } finally { await browser.close(); }

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
-import { assemble, serveSite } from '../../tools/site.mjs';
+import { allWorlds, assemble, serveSite } from '../../tools/site.mjs';
 import { drawn, open } from './browser.mjs';
 import { inside, travel } from './menu-kit.mjs';
 
@@ -99,6 +99,32 @@ test('all worlds are laid out by what one comes for, and each can be found from 
   assert.ok(few.length === 5 && new Set(few).size === 5, few.join());
 });
 
+test('saved gameplay posters have an action description and two decodable sizes', async (t) => {
+  const { page: p, close } = await open('/dist/site/demos/');
+  t.after(close);
+  const shots = allWorlds().filter((w) => w.pictureOf?.capture);
+  assert.ok(shots.length);
+  for (const { id, pictureOf } of shots) {
+    assert.ok(pictureOf.alt?.trim(), id);
+    const poster = p.locator(`article#${id} .chamber > img[srcset]`);
+    assert.equal(await poster.getAttribute('alt'), pictureOf.alt);
+    const sources = await poster.evaluate(async (img) => {
+      const sizes = [];
+      for (const part of img.srcset.split(',')) {
+        const [src, descriptor] = part.trim().split(/\s+/);
+        const image = await createImageBitmap(await (await fetch(src)).blob());
+        sizes.push([src, descriptor, image.width, image.height]);
+        image.close();
+      }
+      return sizes;
+    });
+    assert.deepEqual(sources, [
+      [`../site/posters/small/${id}.webp`, '640w', 640, 400],
+      [`../site/posters/${id}.webp`, '1600w', 1600, 1000],
+    ]);
+  }
+});
+
 test('the page of all worlds fetches no large picture before somebody gets to it', async (t) => {
   const { page: p, close } = await open('/dist/site/demos/');
   t.after(close);
@@ -110,7 +136,15 @@ test('the page of all worlds fetches no large picture before somebody gets to it
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {
-  const songs = readdirSync(SITE, { recursive: true }).filter((file) => /\.(ogg|opus|mp3|m4a|wav)$/.test(file)).map((file) => basename(file));
+  const recording = (file) => /\.(ogg|opus|mp3|m4a|wav)$/.test(file);
+  const songs = readdirSync(SITE, { recursive: true }).filter(recording).map((file) => basename(file));
+  for (const { id } of allWorlds()) {
+    const folder = join('demos', id);
+    for (const file of readdirSync(folder, { recursive: true }).filter(recording)) {
+      const path = join(folder, file);
+      assert.ok(readFileSync(path).equals(readFileSync(join(SITE, path))), path);
+    }
+  }
   assert.equal(new Set(songs).size, songs.length);
   for (const path of PAGES) assert.doesNotMatch(page(path), /<(?:audio|link)[^>]*\.(?:ogg|opus|mp3|m4a|wav)/);
   const { page: p, close } = await open('/dist/site/');

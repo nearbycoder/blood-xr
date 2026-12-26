@@ -36,13 +36,28 @@ node tools/live/publish.mjs crusher --against /tmp/old.wasm    # later: what gre
 ```
 
 It warns when a published world carries what only an agent or a developer uses. That comes from calling `tool`
-from code that visitors reach, and cost four worlds 84 to 121 KB each. `pictureOf.ask` in `site/worlds.json` needs
-no such call: posters are taken from the developer's build, which has all tools.
+from code that visitors reach, and cost four worlds 84 to 121 KB each.
+
+## Gameplay posters
+
+Use `node tools/site.mjs --pictures <id>` to stage a fresh shot in a developer build. The `pictureOf.ask`
+commands in `site/worlds.json` run in order, with `hold` listing an optional key to press for the shot.
+Visitor builds need none of those tools.
+
+To repeat the published crop from a saved frame, use `node tools/site.mjs --captures DIR <id>`.
+Without an ID it processes every entry with a `pictureOf.capture`. Put each original PNG in
+`DIR/<id>/<capture>`. Use a landscape frame at least 1000 pixels tall and at least 8∶5 in aspect ratio.
+The crop keeps the full height. `pictureOf.align` runs from 0 (left edge) to 1 (right edge) and defaults
+to the centre. The tool makes a 1600 × 1000 WebP and a matching 640 × 400 copy. Describe the action for
+screen readers in `pictureOf.alt`.
 
 ## What it sounds like
 
 `tools/sounds.mjs` turns a list of sounds made of arithmetic into files and `sounds.blood`. Give it the list as
-`demos/graveshift/sounds.mjs` does. The same list gives the same bytes, so only what somebody changed shows up in git.
+`demos/crusher/sounds.mjs` does. The same list gives the same bytes, so only what somebody changed shows up in git.
+Keep recordings beside the game. When a game loads a clip from another folder through WebAssembly, list
+its relative URL in `data-offline-files` on `<blood-xr>` so the offline build can find it. Separate several
+URLs with spaces, as in `demos/graveshift/index.html`.
 
 `node tools/loudness.mjs graveshift` plays the scene and lists each sound with its level at the player's ears. It
 marks what is too far away or too quiet to be heard beside the rest.

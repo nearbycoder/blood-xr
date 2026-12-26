@@ -78,7 +78,10 @@ Tarmac, kerb, grass and gravel hold differently. From 20 m/s the simulated car s
 
 ## Pictures and sounds
 
-`node demos/playground/pictures.mjs` paints the cracked earth, the tarmac, the grass and the clouds (it needs Chrome), and `sounds.mjs` makes the sounds. The pictures are files beside the demo, so they don't count towards the size of its code.
+`node demos/playground/pictures.mjs` paints the cracked earth, the tarmac, the grass and the clouds in Chrome.
+`sounds.mjs` synthesises engine, tyre, rotor and wind sounds. The recorded race calls, music and effects
+live in `demos/playground/sounds/`. Music, voice and effects can each be switched off from the shelf or the
+headset menu.
 
 ## A car of your own
 

@@ -173,8 +173,9 @@ The agent can call `shift` to see how things stand, `wreck` with a number from 1
 
 `bxr.workshop.Game.next` is the `Make` of the next car: its size, colour, how hard its seams are, and
 whether it carries gas or jams the mill. `Game.voice` holds the sounds, so a world can bring its own;
-Breaker 09 makes its own with `demos/crusher/sounds.mjs`. They carry three metres at full strength, or the mill
-would be quieter than the chimes. `Game.still_at` says where a part is that hasn't come off yet.
+Breaker 09 uses `demos/crusher/sounds.mjs` for the synthesised mill effects. The mill carries three metres at
+full strength so the chimes don't drown it out. The recorded dispatch calls, effects and music live alongside
+the game. `Game.still_at` says where a part is that hasn't come off yet.
 
 The car uses a single box for physics and each part that has come off has one of its own. Dents change the
 rendered shell and its trim. A car knocked out of reach comes back with its dents. A rebuild keeps the
