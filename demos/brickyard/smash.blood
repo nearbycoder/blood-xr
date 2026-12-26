@@ -28,7 +28,7 @@ const HEAVY: f32 = 0.046
 struct Shot { live: bool = false, id: bxr.phys.BodyId = NOBODY, e: bxr.Entity, bomb: bool = false, age: f32 = 0.0, fuse: f32 = 0.0, goal: math.Vec3 = math.Vec3.ZERO }
 const NOBODY: bxr.phys.BodyId = bxr.phys.BodyId { slot: 0xffff_ffff, gen: 0 }
 
-struct Gun { root: bxr.Entity, barrel: bxr.Entity, at: math.Vec3, yaw: f32 = 0.0, pitch: f32 = 0.1, wait: f32 = 0.0, kick: f32 = 0.0, goal: math.Vec3 = math.Vec3.ZERO }
+struct Gun { root: bxr.Entity, barrel: bxr.Entity, at: math.Vec3, yaw: f32 = 0.0, pitch: f32 = 0.1, wait: f32 = 0.0, kick: f32 = 0.0, goal: math.Vec3 = math.Vec3.ZERO, firing: bool = false }
 
 @derive(Copy)
 struct Hammer { head: bxr.Entity, haft: bxr.Entity, body: bxr.phys.BodyId, last: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, seen: bool = false, rest: f32 = 1.0, hits: u32 = 0 }
@@ -37,6 +37,10 @@ pub struct Smash {
     pub on: bool = false
     pub tool: u32 = 1
     pub shots: u32 = 0
+    /// The score and the bar use the same count of bricks still standing.
+    fallen: f32 = 0.0
+    /// A record belongs to one tool. Switching after a hit still leaves one demolition to rewind.
+    mixed: bool = false
     /// Fewest shots that brought a build down, by tool. 0 is none yet.
     pub best: [u32; 4] = [0; 4]
     /// It is down, and this many seconds ago.
@@ -65,6 +69,11 @@ pub struct Smash {
     side: f32 = 1.0
     lean: f32 = 1.0
     sounds: Sounds
+    recoil: u32
+    scatter: u32
+    tumble: u32
+    since_gun: f32 = 1.0
+    since_hit: f32 = 1.0
     /// Whether hands may fire: not without balls, and not while the cannons shoot at whoever plays.
     pub armed: bool = true
     /// The cannons stand to the left and right of the board, pointing in.
@@ -74,6 +83,15 @@ pub struct Smash {
     quiet: f32 = 0.0
     /// The hardest that anything hit in this frame, 0 to 1, for whoever slows time down.
     pub jolt: f32 = 0.0
+}
+
+/// Rewind frees loose bodies. A ball, a tool or a person can take one of those slots on the
+/// very next frame. The table looks up contacts by slot, so clear the old brick association.
+@inline(never)
+fn add_body(mut t: bxr.bricks.Table, body: bxr.phys.Body) -> bxr.phys.BodyId {
+    let id = t.p.add(body)
+    t.note_body(id, bxr.bricks.NONE)
+    id
 }
 
 @inline(never)
@@ -163,7 +181,7 @@ pub fn Smash.new(mut w: bxr.World, mut t: bxr.bricks.Table, sounds: Sounds) -> S
     let nothing = Hammer { head: t.root, haft: t.root, body: NOBODY }
     let hammers: [Hammer; 2] = [nothing; 2]
     for i in 0..2u64 {
-        let body = t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.030 }, kind: .Kinematic, pos: v3(i.to_f32(), -60.0, 0.0), friction: 0.5 })
+        let body = add_body(mut t, bxr.phys.Body { shape: .Sphere { radius: 0.030 }, kind: .Kinematic, pos: v3(i.to_f32(), -60.0, 0.0), friction: 0.5 })
         hammers[i] = Hammer { head: part(mut w, t, head, gloss, 0xc4101f), haft: part(mut w, t, haft, gloss, 0xe9c793), body }
         w.set_name(hammers[i].head, if i == 0 { "left hammer" } else { "right hammer" })
     }
@@ -194,7 +212,8 @@ pub fn Smash.new(mut w: bxr.World, mut t: bxr.bricks.Table, sounds: Sounds) -> S
     let heavy = part(mut w, t, round, gloss, 0x34363d)
     w.set_scale(heavy, math.Vec3.splat(HEAVY))
     w.set_name(heavy, "wrecking ball")
-    Smash { guns, balls, hammers, crane, rope, heavy, sounds }
+    Smash { guns, balls, hammers, crane, rope, heavy, sounds,
+        recoil: w.load_sound("sounds/recoil.ogg"), scatter: w.load_sound("sounds/scatter.ogg"), tumble: w.load_sound("sounds/tumble.ogg") }
 }
 
 priv fn show_tree(mut w: bxr.World, all: [bxr.Entity], on: bool) { for e in all { w.set_shown(e, on) } }
@@ -206,6 +225,12 @@ priv fn Smash.count(mut s: Smash) { if !s.won { s.shots += 1 } }
 pub fn Smash.begin(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
     s.on = true
     s.shots = 0
+    s.rumble = 0.0
+    s.quiet = 2.0
+    s.since_gun = 1.0
+    s.since_hit = 1.0
+    s.fallen = 0.0
+    s.mixed = false
     s.won = false
     s.record = false
     s.armed = true
@@ -215,7 +240,8 @@ pub fn Smash.begin(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
     s.pick(mut w, mut t, s.tool)
 }
 
-/// Puts the cannons to the left and right of the board, or back to the front of it.
+/// Show the direction of fire while the king's walls go up, even before the first volley.
+/// Between waves the guns are out without a demolition to put them away.
 pub fn Smash.flank(mut s: Smash, mut w: bxr.World, on: bool) {
     s.sides = on
     for i in 0..2u64 {
@@ -223,13 +249,12 @@ pub fn Smash.flank(mut s: Smash, mut w: bxr.World, on: bool) {
         s.guns[i].at = if on { v3(m * 0.485, 0.047, 0.010) } else { v3(m * 0.27, 0.047, 0.341) }
         s.guns[i].yaw = if on { m * std.f32.HALF_PI } else { 0.0 }
         s.guns[i].pitch = 0.1
+        w.set_shown(s.guns[i].root, on)
         w.set_pos(s.guns[i].root, v3(s.guns[i].at.x, 0.0, s.guns[i].at.z))
         w.set_rot(s.guns[i].root, math.Quat.from_rotation_y(s.guns[i].yaw))
+        w.set_rot(s.guns[i].barrel, math.Quat.from_rotation_x(s.guns[i].pitch))
     }
 }
-
-/// Only the cannons stand there, while somebody builds.
-pub fn Smash.show_guns(s: Smash, mut w: bxr.World) { for i in 0..2u64 { w.set_shown(s.guns[i].root, true) } }
 
 /// One of those fires at a place on the table by itself.
 pub fn Smash.volley(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, side: u64, goal: math.Vec3, speed: f32, bomb: bool = false) {
@@ -248,22 +273,35 @@ pub fn Smash.end(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
     s.clear(mut w, mut t)
     t.stocked = true
     t.mute = [false; 2]
-    s.show(mut w, 99, false)
 }
 
 pub fn Smash.pick(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tool: u32) {
-    if tool != s.tool { s.shots = 0; s.won = false }
+    if t.stage == .Rewinding { return }
+    if tool != s.tool && s.shots > 0 { s.mixed = true }
     s.tool = tool
     s.drop_heavy(mut t)
-    for i in 0..2u64 { t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY); s.hammers[i].seen = false }
-    s.show(mut w, tool, t.zoom > 1.5)
+    s.place(mut w, mut t)
     if tool != WRECKER { return }
     s.lean = s.side
-    s.hook = t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.004 }, kind: .Static, pos: HOOK, hits: 0 })
-    s.heavy_id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: HEAVY }, pos: ready(s.lean), density: 5200.0, friction: 0.3, angular_damping: 0.8 })
+    s.hook = add_body(mut t, bxr.phys.Body { shape: .Sphere { radius: 0.004 }, kind: .Static, pos: HOOK, hits: 0 })
+    s.heavy_id = add_body(mut t, bxr.phys.Body { shape: .Sphere { radius: HEAVY }, pos: ready(s.lean), density: 5200.0, friction: 0.3, angular_damping: 0.8 })
     s.link = .Some(t.p.link(bxr.phys.Link { a: s.hook, b: s.heavy_id, kind: .Rope, at: HOOK, to: ready(s.lean), high: ROPE }))
-    s.has = 9
     s.winch = 1.0
+}
+
+/// A change of scale moves the hands and the guns. A ball already in flight keeps going.
+fn Smash.place(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    if !s.on || t.stage != .Breaking { return }
+    if s.has < 2 { s.has = 9 }
+    s.blow_t = 2.0
+    for i in 0..2u64 { s.stow(mut t, i) }
+    s.show(mut w, s.tool, t.zoom > 1.5)
+}
+
+priv fn Smash.stow(mut s: Smash, mut t: bxr.bricks.Table, i: u64) {
+    t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY)
+    s.hammers[i].seen = false
+    s.hammers[i].rest = 1.0
 }
 
 /// Where the crane holds the ball back: towards whoever is there, and a little to one side.
@@ -273,6 +311,7 @@ priv fn Smash.show(mut s: Smash, mut w: bxr.World, tool: u32, life: bool) {
     let guns = (tool == CANNON || tool == BOMB) && !life
     for i in 0..2u64 {
         w.set_shown(s.guns[i].root, guns)
+        s.guns[i].firing = false
         w.set_shown(s.hammers[i].head, false)
         w.set_shown(s.hammers[i].haft, false)
     }
@@ -283,6 +322,7 @@ priv fn Smash.show(mut s: Smash, mut w: bxr.World, tool: u32, life: bool) {
 }
 
 priv fn Smash.drop_heavy(mut s: Smash, mut t: bxr.bricks.Table) {
+    s.has = 9
     if s.link is .Some(l) { t.p.unlink(l) }
     s.link = .None
     if s.heavy_id != NOBODY { t.p.remove(s.heavy_id); t.p.remove(s.hook) }
@@ -298,7 +338,8 @@ pub fn Smash.clear(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
         w.set_shown(s.balls[i].e, false)
     }
     s.drop_heavy(mut t)
-    for i in 0..2u64 { t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY) }
+    for i in 0..2u64 { s.stow(mut t, i) }
+    s.show(mut w, 99, false)
 }
 
 /// Starts again after everything flew back.
@@ -334,7 +375,7 @@ pub fn Smash.fire(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
     let time = std.f32.max(d.length() / speed, 0.04)
     let v = d.scale(1.0 / time).add(v3(0.0, 0.5 * 9.81 / t.zoom * time, 0.0))
     let r: f32 = if bomb { BALL * 1.25 } else { BALL }
-    let id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: r }, pos: from, density: 7200.0, friction: 0.4, restitution: 0.15, angular_damping: 1.0 })
+    let id = add_body(mut t, bxr.phys.Body { shape: .Sphere { radius: r }, pos: from, density: 7200.0, friction: 0.4, restitution: 0.15, angular_damping: 1.0 })
     t.p.set_velocity(id, v, math.Vec3.ZERO)
     s.balls[i] = Shot { live: true, id, e: s.balls[i].e, bomb, fuse: time, goal: to }
     w.set_scale(s.balls[i].e, math.Vec3.splat(r))
@@ -346,30 +387,41 @@ pub fn Smash.fire(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
     m.puff(mut w, from, way.scale(if life { 0.4 } else { 1.0 }))
     m.smoke(mut w, from.add(way.scale(0.012)), way.scale(0.42), 5, 0.017, 1.5)
     if !life { m.flash(t, from.add(way.scale(0.01)), 0.075, 0.8) }
-    w.sound(s.sounds.gun, t.out(from), 0.85, if bomb { 0.84 } else { 1.0 })
+    // A pair of triggers has one report. Make space for the tail of the last shot.
+    if s.since_gun >= 0.08 {
+        let quick = s.since_gun < 0.7
+        s.since_gun = 0.0
+        let pitch = (if bomb { 0.87f32 } else { 1.0 }) + (if s.shots % 2 == 0 { 0.08f32 } else { 0.0 })
+        effect(mut w, t, s.sounds.gun, from, if quick { 0.21 } else { 0.36 }, pitch)
+        effect(mut w, t, s.recoil, from, if quick { 0.70 } else { 0.92 }, pitch)
+    }
 }
 
 /// A frame. `free` says which hands may do something, and `flat` that there is only a page.
-pub fn Smash.step(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, mut folk: Folk, tracker: bxr.input.Tracker, hands: [bool; 2], flat: bool, dt: f32) {
+pub fn Smash.step(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, mut folk: Folk, tracker: bxr.input.Tracker, hands: [bool; 2], flat: bool, dt: f32, last: bool) {
     s.jolt = 0.0
     if !s.on || dt <= 0.0 { return }
+    s.since_gun += dt
+    s.since_hit += dt
     let free: [bool; 2] = [hands[0] && s.armed, hands[1] && s.armed]
     if t.stage != .Breaking { return }
     let life = t.zoom > 1.5
+    let before = s.rumble
     for i in 0..2u64 { if tracker.hands[i].select.down || tracker.hands[i].grab.down { s.side = if i == 0 { -1.0 } else { 1.0 } } }
-    if s.tool == CANNON || s.tool == BOMB { s.use_guns(mut w, mut t, mut m, tracker, free, flat, life, dt) }
+    if s.tool == CANNON || s.tool == BOMB { s.use_guns(mut w, mut t, mut m, tracker, free, flat, life, dt, last) }
     if s.tool == HAMMER { if flat { s.click_hammer(mut w, mut t, mut m, mut folk, tracker, free[1], dt) } else { s.swing(mut w, mut t, mut m, mut folk, tracker, free, dt) } }
     if s.tool == WRECKER { s.wreck(mut w, mut t, mut m, mut folk, tracker, free, flat, dt) }
     s.fly(mut w, mut t, mut m, mut folk, dt)
     // A lot at once rumbles, however it came down.
     s.quiet += dt
     s.rumble = std.f32.max(s.rumble - dt * 14.0, 0.0)
-    if s.rumble > 9.0 && s.quiet > 0.9 {
+    if s.rumble > before && s.rumble > 9.0 && s.quiet > 1.8 {
         let k = std.f32.min(s.rumble / 34.0, 1.0)
         s.quiet = 0.0
         s.rumble = 0.0
         folk.startle(v3(0.0, 0.05, 0.0), k)
-        w.sound(s.sounds.crumble, t.out(v3(0.0, 0.05, 0.0)), 0.45 + 0.55 * k, 1.12 - 0.24 * k)
+        effect(mut w, t, s.sounds.crumble, v3(0.0, 0.05, 0.0), 0.25, 1.12 - 0.24 * k)
+        effect(mut w, t, s.tumble, v3(0.0, 0.05, 0.0), 0.82, 1.15 - 0.19 * k)
     }
     if s.won { s.since += dt }
 }
@@ -382,21 +434,27 @@ priv fn Smash.struck(mut s: Smash, mut w: bxr.World, t: bxr.bricks.Table, mut m:
     s.jolt = std.f32.max(s.jolt, k)
     m.smoke(mut w, at, v.scale(0.10).add(v3(0.0, 0.10, 0.0)), 2 + std.num.min(n / 3, 6), 0.014 + 0.012 * k, 1.0 + 0.9 * k)
     folk.startle(at, k * 0.8)
-    w.sound(s.sounds.thud, t.out(at), 0.35 + 0.65 * k, 1.15 - 0.3 * k)
+    if s.since_hit >= 0.13 {
+        s.since_hit = 0.0
+        effect(mut w, t, s.sounds.thud, at, 0.22 + 0.32 * k, 1.15 - 0.3 * k)
+        if n < 10 { effect(mut w, t, s.scatter, at, 0.65, 1.28 - 0.36 * k) }
+    }
 }
 
 /// Whether this shot brought it down. Says so once.
 pub fn Smash.check(mut s: Smash, t: bxr.bricks.Table) -> bool {
-    if s.won || !s.on || s.shots == 0 || t.stage != .Breaking || t.fallen() < DOWN { return false }
+    if !s.on || s.shots == 0 || t.stage != .Breaking { return false }
+    s.fallen = t.fallen()
+    if s.won || s.fallen < DOWN { return false }
     s.won = true
     s.since = 0.0
     let k = s.tool.to_u64()
-    s.record = s.best[k] == 0 || s.shots < s.best[k]
+    s.record = !s.mixed && (s.best[k] == 0 || s.shots < s.best[k])
     if s.record { s.best[k] = s.shots }
     true
 }
 
-priv fn Smash.use_guns(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, tracker: bxr.input.Tracker, free: [bool; 2], flat: bool, life: bool, dt: f32) {
+priv fn Smash.use_guns(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, tracker: bxr.input.Tracker, free: [bool; 2], flat: bool, life: bool, dt: f32, last: bool) {
     for i in 0..2u64 {
         let h = tracker.hands[if flat { 1u64 } else { i }]
         let r = t.reach[if flat { 1u64 } else { i }]
@@ -416,8 +474,10 @@ priv fn Smash.use_guns(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, 
         w.set_rot(s.guns[i].root, math.Quat.from_rotation_y(s.guns[i].yaw))
         w.set_pos(s.guns[i].root, v3(g.x, 0.0, g.z).add(math.Quat.from_rotation_y(s.guns[i].yaw).mul_vec3(v3(0.0, 0.0, kick * 0.026))))
         w.set_rot(s.guns[i].barrel, math.Quat.from_rotation_x(s.guns[i].pitch + kick * 0.20))
-        // On a page the two take turns.
-        let pull = mine && (h.select.down || (h.select.held && s.guns[i].wait == 0.0 && !flat))
+        // Auto-fire starts with a pull on this gun. A trigger held to carry a brick or
+        // the wrecking ball must come up first. On a page the two guns take turns.
+        s.guns[i].firing = mine && (h.select.down || (!flat && h.select.held && s.guns[i].firing))
+        let pull = s.guns[i].firing
         if !pull || s.guns[i].wait > 0.0 || (flat && s.turn != i) { continue }
         s.turn = 1 - s.turn
         s.guns[i].wait = if flat { 0.0 } else { RELOAD }
@@ -426,7 +486,7 @@ priv fn Smash.use_guns(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, 
         let from = if life { r.ray.pos.add(r.ray.forward().scale(0.04)) } else { g.add(way.scale(0.095)) }
         s.fire(mut w, mut t, mut m, from, s.guns[i].goal, s.tool == BOMB)
         if !flat { w.haptic(i.to_u32(), 0.9, 50.0) }
-        if flat { break }
+        if flat || last { break }
     }
 }
 
@@ -449,7 +509,11 @@ priv fn Smash.fly(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m
                 s.rumble += n.to_f32()
                 s.jolt = 1.0
                 folk.startle(pos, 1.0)
-                w.sound(s.sounds.bang, t.out(pos), 1.0, 0.95 + 0.1 * (i % 3).to_f32())
+                if s.since_hit >= 0.13 {
+                    let quick = s.since_hit < 0.8
+                    s.since_hit = 0.0
+                    effect(mut w, t, s.sounds.bang, pos, if quick { 0.21 } else { 0.38 }, 1.10 - 0.16 * std.f32.min(n.to_f32() / 30.0, 1.0))
+                }
                 let k = std.f32.min(0.35 + n.to_f32() * 0.04, 1.0)
                 w.haptic(0, k, 90.0)
                 w.haptic(1, k, 90.0)
@@ -498,7 +562,7 @@ priv fn Smash.swing(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut
     for i in 0..2u64 {
         let h = tracker.hands[i]
         if !h.live {
-            s.hammers[i].seen = false
+            if s.hammers[i].seen { s.stow(mut t, i) }
             w.set_shown(s.hammers[i].head, false)
             w.set_shown(s.hammers[i].haft, false)
             continue
@@ -531,7 +595,7 @@ priv fn Smash.click_hammer(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Tab
     if s.blow_t >= 1.0 && free && r.live {
         let to = aimed(t, r.ray)
         if s.blow_t >= 2.0 { s.blow = to }
-        if tracker.hands[1].select.down { s.blow = to; s.blow_t = 0.0; w.sound(bxr.abi.SND_WHOOSH, t.out(to), 0.5, 1.2) }
+        if tracker.hands[1].select.down { s.blow = to; s.blow_t = 0.0; effect(mut w, t, bxr.abi.SND_WHOOSH, to, 0.5, 1.2) }
     }
     let was = s.blow_t
     if s.blow_t < 2.0 { s.blow_t = std.f32.min(s.blow_t + dt * (if s.blow_t < 1.0 { 7.5 } else { 2.6 }), 2.0) }
@@ -566,7 +630,7 @@ priv fn Smash.wreck(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut
             s.idle = 0.0
             let push = if flat { math.Vec3.ZERO } else { r.speed.scale(0.6) }
             t.p.release(s.heavy_id, push, math.Vec3.ZERO)
-            w.sound(bxr.abi.SND_WHOOSH, t.out(pos), 0.8, 0.7)
+            effect(mut w, t, bxr.abi.SND_WHOOSH, pos, 0.8, 0.7)
             continue
         }
         if s.has < 2 || !free[i] || !r.live { continue }
@@ -577,7 +641,7 @@ priv fn Smash.wreck(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut
         if (near || hit) && (h.select.down || h.grab.down) {
             s.has = i
             s.along = if near { 0.0 } else { along }
-            w.sound(bxr.abi.SND_GRAB, t.out(pos), 0.6, 0.8)
+            effect(mut w, t, bxr.abi.SND_GRAB, pos, 0.6, 0.8)
             w.haptic(i.to_u32(), 0.5, 25.0)
         }
     }

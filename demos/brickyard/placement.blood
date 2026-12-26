@@ -1,0 +1,256 @@
+/// One outline per hand. The glow suggests a brick, the outline shows its actual stud footprint.
+namespace brickyard
+
+struct Mark {
+    bars: [bxr.Entity; 4]
+    shown: bool = false
+    loose: bool = false
+}
+
+fn Mark.new(mut w: bxr.World, t: bxr.bricks.Table, ink: bxr.MaterialId) -> Mark {
+    let bars = [t.root; 4]
+    for k in 0..4u64 { bars[k] = part(mut w, t, t.look.bar, ink, 0xffffff) }
+    Mark { bars }
+}
+
+fn Mark.hide(mut m: Mark, mut w: bxr.World) {
+    if !m.shown { return }
+    for e in m.bars { w.set_shown(e, false) }
+    m.shown = false
+    m.loose = false
+}
+
+/// Cross above a loose brick, or a frame around the studs it will occupy when released.
+@inline(never)
+fn Mark.draw(mut m: Mark, mut w: bxr.World, t: bxr.bricks.Table, i: u64) {
+    let held = t.hold[i].part
+    if held == bxr.bricks.NONE || t.b.parts[held.to_u64()].count != 1 { m.hide(mut w); return }
+    let q = t.b.bricks[t.hold[i].slot.to_u64()]
+    let on = t.b.pose_of(held)
+    let loose = true
+    if t.hold[i].to is .Some(go) {
+        on = t.b.pose_of(go.part)
+        q = q.turned(go.fit.turn).moved(go.fit.x, go.fit.y, go.fit.z)
+        loose = false
+    }
+    let mid = q.middle()
+    let h = q.half()
+    if loose && !aboard(t, on.point(mid)) { m.hide(mut w); return }
+    let changed = !m.shown || m.loose != loose
+    m.shown = true
+    m.loose = loose
+    for j in 0..4u64 { stroke(mut w, m.bars[j], on, mid, h, j, loose, changed) }
+}
+
+@inline(never)
+priv fn stroke(mut w: bxr.World, e: bxr.Entity, on: bxr.input.Pose, mid: math.Vec3, h: math.Vec3, j: u64, loose: bool, changed: bool) {
+    let a: f32 = if (j & 1) == 0 { -1.0 } else { 1.0 }
+    if changed {
+        w.set_shown(e, true)
+        w.set_color(e, bxr.bricks.tinted(if !loose { 0x00bd91 } else if j < 2 { 0x4e1408 } else { 0xffb31a }))
+    }
+    if loose {
+        let size: f32 = if j < 2 { 0.006 } else { 0.003 }
+        w.set_pos(e, on.point(mid.add(v3(0.0, h.y + (if j < 2 { 0.006 } else { 0.008 }), 0.0))))
+        w.set_rot(e, on.rot.mul(math.Quat.from_rotation_y(a * 0.785398)))
+        w.set_scale(e, v3(0.020 + size, 0.002, size))
+    } else {
+        let x = if j < 2 { 0.0f32 } else { a * (h.x + 0.001) }
+        let z = if j < 2 { a * (h.z + 0.001) } else { 0.0f32 }
+        w.set_pos(e, on.point(mid.add(v3(x, -h.y + 0.002, z))))
+        w.set_rot(e, on.rot)
+        w.set_scale(e, v3(if j < 2 { 2.0 * h.x + 0.005 } else { 0.003 }, 0.004, if j < 2 { 0.003 } else { 2.0 * h.z + 0.005 }))
+    }
+}
+
+/// The table draws the reflection immediately after its original. It only adds the reflection if
+/// it fits there after the original goes on. Apply that same test to the preview.
+@inline(never)
+priv fn mirror_preview(t: bxr.bricks.Table, mut w: bxr.World) {
+    let n: u64 = 0
+    let room = t.style.most - std.num.min(t.b.count, t.style.most)
+    for i in 0..2u64 {
+        let .Some(go) = t.hold[i].to else { continue }
+        let held = t.hold[i].part
+        let f = go.fit
+        for k in 0..t.b.bricks.len() {
+            if t.b.part[k] != held { continue }
+            n += 1
+            if n >= t.ghost_count { return }
+            if go.part != 0 { continue }
+            let q = t.b.bricks[k].turned(f.turn).moved(f.x, f.y, f.z)
+            let twin = q.mirrored(t.b.wide)
+            if twin == q { continue }
+            let back = twin.moved(-f.x, -f.y, -f.z).turned((4 - f.turn) & 3)
+            if room == 0 || !t.b.free_for(0, twin) || !t.b.free_for(held, back) { w.set_shown(t.ghosts[n], false) } else { room -= 1 }
+            n += 1
+        }
+    }
+}
+
+/// Two tray bricks can both be pointing at the very same guide. Do not move one to a different
+/// guide just because it was the second hand to be read.
+priv fn same_place(t: bxr.bricks.Table) -> bool {
+    let .Some(a) = t.hold[0].to else { return false }
+    let .Some(b) = t.hold[1].to else { return false }
+    if a.part != b.part || a.part != t.wanted_on { return false }
+    let l = t.b.bricks[t.hold[0].slot.to_u64()].turned(a.fit.turn).moved(a.fit.x, a.fit.y, a.fit.z)
+    let r = t.b.bricks[t.hold[1].slot.to_u64()].turned(b.fit.turn).moved(b.fit.x, b.fit.y, b.fit.z)
+    l == r
+}
+
+/// A mouse move after button-up can reach the page before it draws another frame.
+/// Use the last visible fit for a drag, provided a stamped copy hasn't taken it.
+priv fn keep_fit(t: bxr.bricks.Table) -> bool {
+    let .Some(go) = t.hold[1].to else { return false }
+    if t.changed || go.part != 0 || t.hold[1].sticks { return false }
+    // Leave a quick, stationary click to the table's click-to-carry control.
+    if t.hold[1].time < 0.28 && t.hold[1].pressed.dot(t.reach[1].ray.forward()) > 0.9999 { return false }
+    if t.b.parts[t.hold[1].part.to_u64()].count != 1 { return false }
+    let f = go.fit
+    let q = t.b.bricks[t.hold[1].slot.to_u64()].turned(f.turn).moved(f.x, f.y, f.z)
+    t.b.free_for(0, q)
+}
+
+/// A trigger may take a brick off an assembly. Only a deliberate whole-piece grip passes the last one.
+@inline(never)
+fn build_step(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) -> bxr.bricks.News {
+    let held = [g.t.hold[0].part, g.t.hold[1].part]
+    let trays = [g.t.hold[0].from_tray, g.t.hold[1].from_tray]
+    let slots = [g.t.hold[0].slot, g.t.hold[1].slot]
+    let none = bxr.bricks.NONE
+    let passing: Option<str> = .None
+    for i in 0..2u64 {
+        let other = held[1 - i]
+        let over = g.t.over[i].slot
+        if other == none || held[i] != none { continue }
+        let hand = g.tracker.hands[i]
+        if (hand.grab.down && !hand.select.held) || (g.t.whole && hand.select.down) {
+            passing = .Some(g.t.hold[1 - i].before.clone())
+        } else if hand.select.down && g.t.b.alive(over) && g.t.b.part[over.to_u64()] == other && g.t.b.parts[other.to_u64()].count == 1 {
+            g.t.mute[i] = true
+        }
+    }
+    // A plan's suggestions are shared by both hands. Refresh them between simultaneous drops or
+    // copies so the second brick never joins a cell that the first one just occupied.
+    let left = g.tracker.hands[0]
+    let right = g.tracker.hands[1]
+    let together = held[0] != none && held[1] != none && g.t.wanted.len() > 0 &&
+        (left.select.up || left.grab.up) && (right.select.up || right.grab.up)
+    if together && !right.select.held && !right.grab.held && g.t.hold[1].from_tray && same_place(g.t) {
+        g.t.bin(held[1])
+        g.t.hold[1] = bxr.bricks.Hold {}
+        w.haptic(1, 0.35, 24.0)
+        w.sound(bxr.abi.SND_FAIL, right.grip.pos, 0.25 * g.t.style.loud, 1.2)
+    } else if together {
+        if right.select.up { g.tracker.hands[1].select.held = true }
+        if right.grab.up { g.tracker.hands[1].grab.held = true }
+    }
+    // Undo and load reuse part numbers and revision counters. A newly picked brick may have a
+    // very different footprint from the old one with the same number.
+    if g.t.changed || g.t.stage == .Rewinding { g.t.b.spun_part = none }
+    let mirror = g.t.mirror
+    if g.t.fussy { g.t.mirror = false }
+    let released = f.mode == bxr.abi.MODE_FLAT && right.select.up && !right.grab.held && keep_fit(g.t)
+    // Deliver the release without carrying the brick along the next pointer ray.
+    if released { g.tracker.hands[1].live = false }
+    let news = g.t.step(mut w, g.tracker, f)
+    if together || released { g.tracker.hands[1] = right }
+    if passing is .Some(before) {
+        for i in 0..2u64 {
+            if held[i] == none && g.t.hold[i].part == held[1 - i] {
+                g.t.hold[i].before = before.clone()
+                g.t.hold[i].from_tray = trays[1 - i]
+            }
+        }
+    }
+    // Two triggers can close on the very same frame, before either has a hover to latch.
+    if g.t.hold[0].part != none && g.t.hold[0].part == g.t.hold[1].part {
+        let loser: u64 = if held[1] != none || (held[0] == none && g.t.over[1].far < g.t.over[0].far) { 0 } else { 1 }
+        g.t.hold[loser] = bxr.bricks.Hold {}
+    }
+    // Both halves of a two-handed move share the same undo point. A lifted piece is never a
+    // loose brick to bring back on the next visit.
+    if news.changed && g.t.hold[0].part != none && g.t.hold[1].part != none && (held[0] == none || held[1] == none) {
+        let first: u64 = if held[1] != none { 1 } else { 0 }
+        g.t.hold[1 - first].before = g.t.hold[first].before.clone()
+    }
+    if news.changed && !together {
+        for i in 0..2u64 {
+            let other = 1 - i
+            if held[other] == none || g.t.hold[other].part != none || g.t.hold[i].part == none || g.t.hold[i].part == held[other] { continue }
+            remember_drop(mut g.t, i, trays[other], slots[other])
+        }
+    }
+    for i in 0..2u64 {
+        g.marks[i].draw(mut w, g.t, i)
+        // The shared table silences its haptics along with its speaker. Keep the feel of a fit.
+        if g.t.style.loud == 0.0 && f.mode != bxr.abi.MODE_FLAT {
+            if held[i] == none && g.t.hold[i].part != none { w.haptic(i.to_u32(), 0.35, 12.0) }
+            if news.snapped > 0 && held[i] != none && g.t.hold[i].part == none && g.t.b.alive(slots[i]) { w.haptic(i.to_u32(), 0.85, 22.0) }
+        }
+    }
+    if g.t.mirror { mirror_preview(g.t, mut w) }
+    g.t.mirror = mirror
+    news
+}
+
+/// After separate releases, closing the game or losing the second hand must keep the
+/// first placement. Simultaneous releases still make just one undo step.
+@inline(never)
+priv fn remember_drop(mut t: bxr.bricks.Table, holding: u64, from_tray: bool, slot: u32) {
+    let p = t.hold[holding].part.to_u64()
+    if t.hold[holding].from_tray {
+        // Leave the tray part out of this snapshot, including any flap on its hinge.
+        t.b.parts[p].live = false
+        t.hold[holding].before = t.text()
+        t.b.parts[p].live = true
+    } else if from_tray && t.b.alive(slot) && t.b.part[slot.to_u64()] == 0 {
+        // A lift from the wall must still be reversible. Keep its old cells in case
+        // the other hand just filled the gap it left.
+        let back = bxr.bricks.Build.new(t.b.wide, t.b.deep)
+        let _ = back.read(t.hold[holding].before)
+        let q = t.b.bricks[slot.to_u64()]
+        if back.free_for(0, q) { let _ = back.add(0, q) }
+        if t.mirror && !t.fussy {
+            let twin = q.mirrored(t.b.wide)
+            if there(t, 0, twin, true) != NOWHERE && back.free_for(0, twin) { let _ = back.add(0, twin) }
+        }
+        t.hold[holding].before = back.text()
+    }
+}
+
+/// An unfinished lift may have taken a whole tower off its studs, or both sides of a mirror.
+/// Cancel the move as one, preserving the player's undo and redo steps.
+@inline(never)
+fn put_back(mut t: bxr.bricks.Table) -> bool {
+    let busy = false
+    for i in 0..2u64 {
+        if t.hold[i].part == bxr.bricks.NONE { continue }
+        busy = true
+        if t.hold[i].from_tray { continue }
+        let before = t.hold[i].before.clone()
+        let past = std.mem.take(mut t.past)
+        let ahead = std.mem.take(mut t.ahead)
+        let _ = t.load(before, 0.12, 0.0)
+        t.past = move past
+        t.ahead = move ahead
+        return true
+    }
+    t.let_go()
+    busy
+}
+
+/// The tracker has already waited through brief gaps. A change of device, or a hand that
+/// never came back, isn't a release at the last place that glowed.
+fn lost_hand(mut g: Game, i: u64) {
+    if g.t.hold[i].part != bxr.bricks.NONE {
+        if g.t.hold[i].from_tray { g.t.bin(g.t.hold[i].part) } else { let _ = put_back(mut g.t) }
+    }
+    g.t.hold[i] = bxr.bricks.Hold {}
+    g.t.over[i] = bxr.bricks.Over {}
+    g.t.reach[i] = bxr.bricks.Reach {}
+    g.asked[i] = -1.0
+    g.folk.release(i)
+    if g.smash.has == i { g.smash.has = 9 }
+}

@@ -1,0 +1,275 @@
+/// The workbench, the foreman and the song use the same events as the rest of the world.
+namespace brickyard
+
+priv fn listening(mode: u32) -> Sim {
+    let s = start(mode)
+    // bxr.stage.person starts with zeroes in the host's settings.
+    s.f.choices.volume = 1.0
+    s
+}
+
+priv fn requests(s: Sim, kind: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        if s.s.events[i * bxr.abi.EVENT_STRIDE] == kind { n += 1 }
+    }
+    n
+}
+
+priv fn line_count(s: Sim, line: u32) -> u32 { s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.lines[line.to_u64()]) }
+
+priv fn gain_of(s: Sim, sound: u32) -> f32 {
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if s.s.events[at] == bxr.abi.EVENT_SOUND && s.s.events[at + 1] == sound { return f32.from_bits(s.s.events[at + 2]) }
+    }
+    0.0
+}
+
+test "audio: a correct first heart brick speaks once, even with effects off" {
+    for audible in [true, false] {
+        let s = listening(bxr.abi.MODE_VR)
+        if !audible { s.w.restore("mix", "2") }
+        run(mut s, 3.0)
+        assert !s.g.audio.requested && s.g.audio.said == 0
+        take_three(mut s, 1)
+        assert s.g.audio.requested == audible
+        let at = on_studs(s, heart()[0])
+        fingertip(mut s, 1, at, true)
+        run(mut s, 0.2)
+        fingertip(mut s, 1, at, false)
+        tick(mut s)
+        assert s.g.t.wanted.len() == 1
+        assert s.g.sign.said == "One more!" && s.g.sign.said_small == "Right beside it"
+        assert line_count(s, ONE_MORE) == 1
+        assert s.s.heard(bxr.abi.EVENT_HAPTIC, 1) > 0
+        assert (gain_of(s, s.g.audio.lock) > 0.0) == audible
+        assert gain_of(s, s.g.audio.lines[ONE_MORE.to_u64()]) > 0.8
+        // Starting another activity can't speak over the first call, or queue one for later.
+        start_battle(mut s.g, mut s.w, 0)
+        tick(mut s)
+        assert line_count(s, RAIDERS) == 0
+        run(mut s, 2.2)
+        assert s.g.audio.said == 1 && s.g.audio.speaking <= 0.0
+    }
+}
+
+test "audio: the small click follows a brick off the wall even after a broad tray choice" {
+    let s = listening(bxr.abi.MODE_VR)
+    s.w.restore("build", "board 3,1,0,16,0,8")
+    run(mut s, 0.9)
+    assert s.g.t.snap == s.g.audio.lock
+    lift_wall(mut s)
+    let to = on_studs(s, bxr.bricks.Brick.new(3, 1, 0, 13, 0, 8))
+    fingertip(mut s, 1, to, true)
+    run(mut s, 0.2)
+    fingertip(mut s, 1, to, false)
+    tick(mut s)
+    assert gain_of(s, s.g.audio.snap) > 0.0 && gain_of(s, s.g.audio.lock) == 0.0
+    assert s.g.audio.said == 0
+}
+
+test "audio: pressing the big button by touch starts the song without a trigger pull" {
+    let s = listening(bxr.abi.MODE_VR)
+    run(mut s, 2.8)
+    fingertip(mut s, 1, BUTTON.add(v3(0.0, 0.06, 0.0)), false)
+    run(mut s, 0.15)
+    assert !s.g.audio.requested && !s.g.smash.on
+    fingertip(mut s, 1, BUTTON, false)
+    tick(mut s)
+    assert s.g.smash.on
+    assert requests(s, bxr.abi.EVENT_SONG) == 1
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 0
+}
+
+test "audio: plan completion speaks on the final step, never on a restored plan" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    run(mut s, 3.0)
+    start_plan(mut s.g, mut s.w, 0)
+    run(mut s, 0.5)
+    for _ in 0..s.g.model.steps {
+        act(mut s.g, mut s.w, s.f, .Help)
+        tick(mut s)
+        assert line_count(s, PLAN_DONE) == (if s.g.model.done() { 1u32 } else { 0 })
+        run(mut s, 0.15)
+    }
+    assert s.g.model.done() && s.g.audio.said == 1u32 << PLAN_DONE
+    run(mut s, 2.0)
+    let fresh = listening(bxr.abi.MODE_FLAT)
+    fresh.w.restore("draft0", s.g.t.text())
+    fresh.w.restore("done", "1")
+    run(mut fresh, 0.4)
+    start_plan(mut fresh.g, mut fresh.w, 0)
+    run(mut fresh, 1.0)
+    assert fresh.g.model.done() && fresh.g.audio.said == 0
+}
+
+test "audio: a new three-star victory leaves the cannon its attack, a replay stays quiet" {
+    for earned in [true, false] {
+        let s = listening(bxr.abi.MODE_FLAT)
+        if !earned { s.w.restore("stars", "000000003000000") }
+        run(mut s, 2.5)
+        start_battle(mut s.g, mut s.w, 0)
+        tick(mut s)
+        assert line_count(s, RAIDERS) == 1
+        run(mut s, 1.8)
+        let target = s.g.t.out(v3(0.012, 0.15, 0.0))
+        click(mut s, target)
+        run(mut s, 0.2)
+        assert s.g.battle.phase == .Won && s.g.battle.won == 3
+        assert s.g.audio.said == 1u32 << RAIDERS
+        let calls: u32 = 0
+        for _ in 0..80u64 { tick(mut s); calls += line_count(s, THREE_STARS) }
+        assert calls == (if earned { 1u32 } else { 0 })
+    }
+}
+
+test "audio: the king earns his first star after two waves, never after one" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    run(mut s, 2.6)
+    start_battle(mut s.g, mut s.w, GUARD)
+    run(mut s, 1.6)
+    assert s.g.audio.said == 0
+    for wave in 1..4u32 {
+        push_it(mut s.g, mut s.w)
+        tick(mut s)
+        assert s.g.battle.phase == .Fight
+        // At the end of the volley, past the last ball with the king still standing.
+        s.g.battle.fired = wave_balls(wave)
+        s.g.battle.clock = 40.0
+        tick(mut s)
+        assert s.g.battle.held == wave
+        assert line_count(s, FIRST_STAR) == (if wave == 2 { 1u32 } else { 0 })
+        run(mut s, 2.3)
+    }
+}
+
+test "audio: three switches follow the player through every page and another visit" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    run(mut s, 2.7)
+    for i in 0..3u64 {
+        if i > 0 { press(mut s, s.g.menu.pages[i - 1].tabs[i]) }
+        press(mut s, s.g.menu.pages[i].audio[i])
+        for p in s.g.menu.pages { assert !p.panel.on(p.audio[i]) }
+        assert !s.g.t.whole && !s.g.t.mirror
+    }
+    assert (s.w.saved("mix") ?? "") == "0"
+    let again = listening(bxr.abi.MODE_FLAT)
+    again.w.restore("mix", "0")
+    run(mut again, 2.7)
+    press(mut again, again.g.menu.pages[0].tabs[2])
+    press(mut again, again.g.menu.forts[0])
+    assert again.g.battle.on() && again.g.audio.said == 0
+    assert again.g.sign.said_small == "Bring every raider down"
+    assert !again.g.audio.requested && again.g.t.style.loud == 0.0
+    press(mut again, again.g.menu.pages[2].audio[0])
+    assert again.g.audio.requested && again.g.menu.mix == MUSIC
+    assert (again.w.saved("mix") ?? "") == "1"
+}
+
+test "audio: loading, pause, the quiet ending and master mute never stack songs" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    run(mut s, 2.8)
+    assert !s.g.audio.requested
+    let point = s.g.t.out(v3(-0.117, 0.022, 0.306))
+    cursor(mut s, point, false)
+    tick(mut s)
+    cursor(mut s, point, true)
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 1
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 0
+    s.f.beat = 1.0
+    tick(mut s)
+    assert s.g.audio.heard
+    let warm = std.perf.heap_allocs()
+    run(mut s, 0.3)
+    assert std.perf.heap_allocs() == warm
+    s.f.menu_open = true
+    s.f.dt = 0.0
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_MUSIC) == 0 && s.g.audio.heard
+    s.f.menu_open = false
+    s.f.dt = 1.0 / 90.0
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    assert !s.g.audio.requested && s.g.audio.wait > 7.9
+    click(mut s, point)
+    assert !s.g.audio.requested
+    s.f.choices.volume = 0.0
+    s.g.audio.wait = 0.0
+    click(mut s, point)
+    assert !s.g.audio.requested && !s.g.audio.voice && s.g.t.style.loud == 0.0
+    s.f.choices.volume = 1.0
+    tick(mut s)
+    assert !s.g.audio.requested
+    press(mut s, s.g.menu.pages[0].tabs[1])
+    assert s.g.audio.requested
+}
+
+test "audio: a late download is cancelled once and only switching music back on retries it" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    run(mut s, 2.7)
+    press(mut s, s.g.menu.pages[0].tabs[1])
+    assert s.g.audio.requested
+    let stops: u32 = 0
+    for _ in 0..600u64 {
+        tick(mut s)
+        stops += s.s.heard(bxr.abi.EVENT_MUSIC, 0)
+        assert requests(s, bxr.abi.EVENT_SONG) == 0
+    }
+    assert stops == 1
+    press(mut s, s.g.menu.pages[1].audio[0])
+    assert !s.g.audio.requested
+    press(mut s, s.g.menu.pages[1].audio[0])
+    assert s.g.audio.wait > 5.8
+}
+
+test "audio: two shots have one recoil, with less gain on a quick follow-up" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    s.w.restore("build", walled_castle())
+    run(mut s, 2.0)
+    turn_to(mut s.g, mut s.w, .Smash)
+    tick(mut s)
+    for i in 0..2u64 { s.g.smash.volley(mut s.w, mut s.g.t, mut s.g.motes, i, v3(0.0, 0.15, 0.0), 3.0, true) }
+    tick(mut s)
+    assert s.g.smash.shots == 2
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.smash.recoil) == 1
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.sounds.gun) == 1
+    let first = gain_of(s, s.g.smash.recoil)
+    let walls: u32 = 0
+    let blasts: u32 = 0
+    for i in 0..125u32 {
+        if i == 30 { s.g.smash.volley(mut s.w, mut s.g.t, mut s.g.motes, 1, v3(0.0, 0.15, 0.0), 3.0, true) }
+        tick(mut s)
+        if i == 30 {
+            let next = gain_of(s, s.g.smash.recoil)
+            assert next > 0.0 && next < first
+        }
+        walls += s.s.heard(bxr.abi.EVENT_SOUND, s.g.smash.tumble)
+        blasts += s.s.heard(bxr.abi.EVENT_SOUND, s.g.sounds.bang)
+    }
+    assert walls == 1 && blasts >= 1
+    rewind(mut s.g, mut s.w)
+    run(mut s, 3.0)
+    assert s.g.smash.rumble == 0.0 && s.g.smash.shots == 0
+}
+
+test "audio: a 480-brick collapse has at most two clacks plus eight per second" {
+    let s = listening(bxr.abi.MODE_FLAT)
+    s.w.restore("build", walled_castle())
+    run(mut s, 2.0)
+    turn_to(mut s.g, mut s.w, .Smash)
+    tick(mut s)
+    assert s.g.t.blast(mut s.w, s.g.t.out(v3(0.0, 0.2, 0.0)), 0.7) == 480
+    let clacks: u32 = 0
+    for i in 0..180u32 {
+        tick(mut s)
+        let now = s.s.heard(bxr.abi.EVENT_SOUND, s.g.t.clack)
+        assert now <= 2
+        clacks += now
+        assert clacks <= 2 + (i + 1) * 8 / 90
+    }
+    assert clacks > 0
+}

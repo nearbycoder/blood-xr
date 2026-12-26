@@ -1,0 +1,363 @@
+/// Going back to a plan, taking back a step and rebuilding after a volley.
+namespace brickyard
+
+const WALL: str = "board 5,1,0,10,0,8 5,2,0,14,0,8"
+
+fn wall(mode: u32) -> Sim {
+    let s = start(mode)
+    s.w.restore("build", WALL)
+    run(mut s, 0.9)
+    s
+}
+
+fn heart_plan(mut s: Sim) {
+    turn_to(mut s.g, mut s.w, .Plans)
+    start_plan(mut s.g, mut s.w, 0)
+    tick(mut s)
+}
+
+test "return: undo and a fresh tray part cannot reuse the first brick's footprint" {
+    let s = start(bxr.abi.MODE_VR)
+    s.w.restore("build", "board 3,1,0,16,0,8")
+    run(mut s, 0.9)
+    let cube = v3(-0.351, 0.02, 0.306)
+    fingertip(mut s, 1, cube, false)
+    run(mut s, 0.15)
+    assert s.g.t.over[1].item == bxr.bricks.CUBE
+    fingertip(mut s, 1, cube, true)
+    run(mut s, 0.1)
+    let first = on_studs(s, bxr.bricks.Brick.new(0, 0, 0, 10, 0, 8))
+    fingertip(mut s, 1, first, true)
+    run(mut s, 0.2)
+    fingertip(mut s, 1, first, false)
+    run(mut s, 0.1)
+    assert s.g.t.b.parts[0].count == 2
+    act(mut s.g, mut s.w, s.f, .Undo)
+    run(mut s, 0.3)
+    assert s.g.t.b.count == 1
+    take_three(mut s, 1)
+    let aim = on_studs(s, bxr.bricks.Brick.new(4, 0, 0, 14, 0, 8))
+    fingertip(mut s, 1, aim, true)
+    run(mut s, 0.2)
+    let .Some(go) = s.g.t.hold[1].to else { assert false; return }
+    let f = go.fit
+    let q = s.g.t.b.bricks[s.g.t.hold[1].slot.to_u64()].turned(f.turn).moved(f.x, f.y, f.z)
+    assert s.g.t.b.free_for(0, q)
+    fingertip(mut s, 1, aim, false)
+    run(mut s, 0.2)
+    let copy = bxr.bricks.Build.new(32, 20)
+    assert copy.read(s.g.t.text()) == (2u32, 0u32)
+}
+
+test "return: one assisted step is one undo, including both sides of the heart" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    for _ in 0..3u64 { press(mut s, s.g.menu.help) }
+    assert s.g.model.step == 3 && s.g.t.b.count == 4
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    assert s.g.model.step == 2 && s.g.t.b.count == 2 && s.g.t.wanted.len() == 2
+    act(mut s.g, mut s.w, s.f, .Redo)
+    tick(mut s)
+    assert s.g.model.step == 3 && s.g.t.b.count == 4
+}
+
+test "return: changing plans and visiting a battle keep the half-built heart separate from home" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    for _ in 0..3u64 { press(mut s, s.g.menu.help) }
+    let half = s.g.t.text()
+    let elapsed = s.g.clock
+    press(mut s, s.g.menu.plans[2])
+    press(mut s, s.g.menu.help)
+    start_battle(mut s.g, mut s.w, 0)
+    run(mut s, 1.5)
+    turn_to(mut s.g, mut s.w, .Build)
+    assert s.g.t.text() == WALL
+    heart_plan(mut s)
+    assert s.g.t.text() == half && s.g.model.step == 3
+    assert s.g.clock >= elapsed && s.g.helped
+    assert (s.w.saved("build") ?? "") == WALL
+}
+
+test "return: code reload counts the time and help used before the reload" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    press(mut s, s.g.menu.help)
+    run(mut s, 0.4)
+    let t = start(bxr.abi.MODE_FLAT)
+    assert tool(mut t.g, mut t.w, "@load", keep(s.g)) == "loaded"
+    tick(mut t)
+    assert t.g.helped && t.g.clock >= s.g.clock
+    for _ in 0..8u64 { assert t.g.model.help(mut t.g.t) > 0; tick(mut t) }
+    assert t.g.model.done() && t.g.battle.stars[0] == 1u8
+}
+
+test "return: extra pieces on the table cannot raise the time for three stars" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    let (three, _) = par(20)
+    for _ in 0..8u64 { assert s.g.model.help(mut s.g.t) > 0; tick(mut s) }
+    assert s.g.t.put(bxr.bricks.Brick.new(0, 1, 0, 5, 0, 2))
+    s.g.clock = three + 1.0
+    assert s.g.model.help(mut s.g.t) > 0
+    tick(mut s)
+    assert s.g.model.done() && s.g.battle.stars[0] == 2u8
+}
+
+test "return: an older stars save cannot erase a completed plan" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.w.restore("build", WALL)
+    s.w.restore("done", "5")
+    s.w.restore("stars", "300000003000000")
+    tick(mut s)
+    assert s.g.battle.stars[0] == 3u8 && s.g.battle.stars[2] == 1u8 && s.g.battle.total() == 7
+}
+
+test "return: stand inside a finished plan before keeping it and undo the replacement" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    for _ in 0..9u64 { press(mut s, s.g.menu.help) }
+    assert s.g.model.done()
+    let done = s.g.t.text()
+    press(mut s, s.g.menu.help)
+    run(mut s, 0.9)
+    assert s.g.life && mine(s.g) == WALL
+    press(mut s, s.g.menu.help)
+    run(mut s, 0.9)
+    assert !s.g.life && s.g.t.stocked
+    press(mut s, s.g.menu.keep)
+    run(mut s, 0.7)
+    assert s.g.t.text() == done && (s.w.saved("build") ?? "") == done
+    press(mut s, s.g.menu.undo)
+    run(mut s, 0.7)
+    assert s.g.t.text() == WALL && (s.w.saved("build") ?? "") == WALL
+}
+
+test "return: the practice castle never replaces a small build" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    turn_to(mut s.g, mut s.w, .Smash)
+    assert s.g.t.b.count > 60
+    turn_to(mut s.g, mut s.w, .Build)
+    run(mut s, 0.9)
+    assert s.g.t.text() == WALL && (s.w.saved("build") ?? "") == WALL
+}
+
+test "return: a shot followed by changing tools still rewinds before going home" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.w.restore("build", CASTLE)
+    run(mut s, 1.1)
+    let before = s.g.t.text()
+    turn_to(mut s.g, mut s.w, .Smash)
+    click(mut s, s.g.t.out(v3(-0.21, 0.05, 0.0)))
+    run(mut s, 0.65)
+    assert s.g.t.fallen() > 0.0 && s.g.t.fallen() < 0.9
+    act(mut s.g, mut s.w, s.f, .Tool(BOMB))
+    assert s.g.smash.shots == 1
+    turn_to(mut s.g, mut s.w, .Build)
+    run(mut s, 3.6)
+    assert !s.g.smash.on && s.g.t.stage == .Building
+    assert s.g.t.text() == before && mine(s.g) == before
+}
+
+test "return: a save in mid-collapse keeps the intact walls unless the ruins are chosen" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.w.restore("build", CASTLE)
+    run(mut s, 1.1)
+    let before = s.g.t.text()
+    turn_to(mut s.g, mut s.w, .Smash)
+    click(mut s, s.g.t.out(v3(-0.21, 0.05, 0.0)))
+    run(mut s, 0.3)
+    assert s.g.t.fallen() > 0.0
+    s.g.save_in = 0.6
+    s.w.restore("@keep", "now")
+    tick(mut s)
+    assert (s.w.saved("build") ?? "") == before
+    act(mut s.g, mut s.w, s.f, .Ruins)
+    assert s.g.t.stage == .Building && s.g.t.text() != before
+    act(mut s.g, mut s.w, s.f, .Sweep)
+    tick(mut s)
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    assert s.g.t.text() == before
+}
+
+test "return: both triggers together can spend the last ball only once" {
+    let s = wall(bxr.abi.MODE_VR)
+    start_battle(mut s.g, mut s.w, 0)
+    run(mut s, 1.6)
+    let away = s.g.t.out(v3(-0.36, 0.0, 0.20))
+    for i in 0..2u64 { bxr.stage.point(mut s.f, i, v3(0.2, 1.25, -0.25), away) }
+    run(mut s, 0.15)
+    s.g.battle.left = 1
+    for i in 0..2u64 { bxr.stage.trigger(mut s.f, i, true) }
+    tick(mut s)
+    assert s.g.battle.left == 0 && s.g.smash.shots == 1
+}
+
+test "return: an empty fort cannot award stars before a shot" {
+    let b = Battle {}
+    b.begin(0)
+    let _ = b.step(1, false, 1.5)
+    assert b.step(0, false, 0.1) == .Nothing && b.total() == 0
+}
+
+test "return: all eight completed plans reopen ready to keep, including the rolling car" {
+    for i in 0..PLANS {
+        let s = wall(bxr.abi.MODE_FLAT)
+        start_plan(mut s.g, mut s.w, i.to_u32())
+        for _ in 0..s.g.model.steps { act(mut s.g, mut s.w, s.f, .Help); tick(mut s) }
+        run(mut s, 0.8)
+        assert s.g.model.done()
+        s.w.restore("@keep", "now")
+        tick(mut s)
+        let t = start(bxr.abi.MODE_FLAT)
+        let k = "draft${i.to_u32()}"
+        t.w.restore("build", WALL)
+        t.w.restore("plan", s.w.saved("plan") ?? "")
+        t.w.restore("done", s.w.saved("done") ?? "")
+        t.w.restore("stars", s.w.saved("stars") ?? "")
+        t.w.restore(k, s.w.saved(k) ?? "")
+        run(mut t, 0.4)
+        assert t.g.menu.mode == .Plans && t.g.model.done()
+        assert t.g.battle.stars[i] == 1u8
+        assert !t.g.sign.on && t.g.chimes == 0
+        assert mine(t.g) == WALL
+    }
+}
+
+test "return: the bat can be taken back from the first wing without a stale flap" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    turn_to(mut s.g, mut s.w, .Plans)
+    start_plan(mut s.g, mut s.w, 4)
+    for _ in 0..s.g.model.steps {
+        if s.g.t.wanted_on != 0 { break }
+        act(mut s.g, mut s.w, s.f, .Help)
+        tick(mut s)
+    }
+    assert s.g.t.wanted_on != 0
+    while s.g.t.can_undo() {
+        act(mut s.g, mut s.w, s.f, .Undo)
+        tick(mut s)
+        assert s.g.t.wanted_on.to_u64() < s.g.t.b.parts.len()
+    }
+    assert s.g.model.step == 0 && s.g.t.b.count == 0
+}
+
+test "return: a fort stays intact while the raiders take position" {
+    let s = wall(bxr.abi.MODE_VR)
+    start_battle(mut s.g, mut s.w, 0)
+    run(mut s, 0.7)
+    let goal = s.g.t.b.brick_pose(0).pos
+    fingertip(mut s, 1, goal, false)
+    run(mut s, 0.2)
+    fingertip(mut s, 1, goal, true)
+    run(mut s, 0.1)
+    assert s.g.t.hold[1].part == bxr.bricks.NONE
+}
+
+test "return: choosing Build during a rewind restores the board and both undo directions" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    let _ = s.g.t.load(CASTLE, 0.0, 0.0)
+    run(mut s, 0.8)
+    let before = s.g.t.text()
+    turn_to(mut s.g, mut s.w, .Smash)
+    click(mut s, s.g.t.out(v3(-0.21, 0.05, 0.0)))
+    run(mut s, 0.65)
+    rewind(mut s.g, mut s.w)
+    turn_to(mut s.g, mut s.w, .Build)
+    run(mut s, 3.6)
+    assert s.g.t.stage == .Building && !s.g.smash.on
+    assert s.g.t.text() == before && s.g.t.stocked
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    assert s.g.t.text() == WALL
+    start_battle(mut s.g, mut s.w, 0)
+    run(mut s, 1.6)
+    turn_to(mut s.g, mut s.w, .Build)
+    act(mut s.g, mut s.w, s.f, .Redo)
+    tick(mut s)
+    assert s.g.t.text() == before
+}
+
+test "return: a mirror preference does not fill a second plan slot or leave the tray the wrong colour" {
+    let s = wall(bxr.abi.MODE_VR)
+    s.g.t.mirror = true
+    s.g.t.colour = 6
+    start_plan(mut s.g, mut s.w, 1)
+    run(mut s, 0.25)
+    let q = s.g.t.wanted[0]
+    let at = s.g.t.tray[q.kind.to_u64()].at.pos
+    fingertip(mut s, 1, at, false)
+    run(mut s, 0.1)
+    fingertip(mut s, 1, at, true)
+    run(mut s, 0.1)
+    let to = on_studs(s, q)
+    fingertip(mut s, 1, to, true)
+    run(mut s, 0.2)
+    fingertip(mut s, 1, to, false)
+    run(mut s, 0.2)
+    assert s.g.t.b.count == 1 && s.g.t.wanted.len() == 1
+    assert s.g.t.mirror
+    for _ in 0..s.g.model.steps { act(mut s.g, mut s.w, s.f, .Help); tick(mut s) }
+    run(mut s, 0.2)
+    assert s.g.model.done()
+    assert s.w.color(s.g.t.tray[0].body) == s.w.color(s.g.t.tray[q.kind.to_u64()].body)
+}
+
+test "return: a mixed demolition does not set a one-tool record" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.w.restore("build", CASTLE)
+    run(mut s, 1.0)
+    turn_to(mut s.g, mut s.w, .Smash)
+    click(mut s, s.g.t.out(v3(-0.21, 0.05, 0.0)))
+    act(mut s.g, mut s.w, s.f, .Tool(BOMB))
+    for x in [0.21f32, 0.0, -0.11, 0.11, -0.21, 0.21, 0.0] {
+        click(mut s, s.g.t.out(v3(x, 0.05, 0.0)))
+        run(mut s, 0.25)
+    }
+    run(mut s, 0.9)
+    assert s.g.smash.won
+    assert !s.g.smash.record && s.g.smash.best[BOMB.to_u64()] == 0
+    assert s.w.saved("best2").is_none()
+}
+
+test "return: a finished step's sign goes away on undo and a blocked step never charges for help" {
+    let s = wall(bxr.abi.MODE_FLAT)
+    heart_plan(mut s)
+    assert s.g.t.put(bxr.bricks.Brick.new(0, 0, 0, 15, 0, 9))
+    tick(mut s)
+    assert s.g.t.wanted.len() == 0
+    act(mut s.g, mut s.w, s.f, .Help)
+    assert !s.g.helped
+    s.g.t.clear()
+    tick(mut s)
+    for _ in 0..9u64 { act(mut s.g, mut s.w, s.f, .Help); tick(mut s) }
+    assert s.g.model.done() && s.g.sign.on
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    assert !s.g.model.done() && !s.g.sign.on
+}
+
+test "return: a cannonball reusing a loose brick's body cannot crack a vanished part" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.w.restore("build", CASTLE)
+    run(mut s, 0.4)
+    let _ = s.g.t.load("${CASTLE}; loose 1200 500 -2000 0 0 0 10000 0,2,0,0,0,0", 0.0, 0.0)
+    tick(mut s)
+    let old = s.g.t.loose[1].body
+    act(mut s.g, mut s.w, s.f, .Undo)
+    tick(mut s)
+    assert s.g.t.b.parts.len() == 1
+    turn_to(mut s.g, mut s.w, .Smash)
+    s.g.smash.fire(mut s.w, mut s.g.t, mut s.g.motes, v3(-0.04, 0.16, -0.17), v3(-0.04, 0.0, -0.17), false)
+    // The first ball takes the slot of its shape, the second that of the body itself.
+    s.g.smash.fire(mut s.w, mut s.g.t, mut s.g.motes, v3(0.04, 0.16, -0.17), v3(0.04, 0.0, -0.17), false)
+    let ball = s.g.smash.balls[1].id
+    assert old.slot == ball.slot && old.gen != ball.gen
+    run(mut s, 0.25)
+    assert s.g.t.part_at[ball.slot.to_u64()] == bxr.bricks.NONE
+    assert s.g.t.fallen() == 0.0
+}

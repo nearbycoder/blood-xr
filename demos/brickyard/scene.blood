@@ -132,8 +132,46 @@ fn plain_stud(mut m: bxr.geo.Mesh, x: f32, y: f32, z: f32, k: f32, n: u32 = 6) {
     }
 }
 
-/// A quarter of the lawn, flat to the horizon, with studs on the part that is near. Four of them, each turned
-/// once more, are all of it, and those behind somebody's back cost nothing.
+/// On a full table a collapse can uncover several thousand studs at once. Keep the
+/// same rounded bricks and undersides, with simpler studs on the wide pieces.
+struct Studs {
+    other: [bxr.MeshId; 27]
+    simple: bool = false
+}
+
+fn Studs.new(mut w: bxr.World, look: bxr.bricks.Look) -> Studs {
+    let other = look.mesh
+    for kind in bxr.bricks.BRICK_4X1..(bxr.bricks.ROUND_2 + 1) {
+        let s = bxr.bricks.spec(kind)
+        if s.w * s.d < 4 || (s.form != .Block && s.form != .Round) { continue }
+        let m = bxr.bricks.made(kind, false)
+        let y = s.h.to_f32() * bxr.bricks.LAYER * 0.5 - 0.00018
+        for i in 0..s.w { for j in 0..s.d {
+            let x = (i.to_f32() + 0.5 - s.w.to_f32() * 0.5) * bxr.bricks.STUD
+            let z = (j.to_f32() + 0.5 - s.d.to_f32() * 0.5) * bxr.bricks.STUD
+            plain_stud(mut m, x, y, z, 1.0, if s.d == 4 { 6 } else { 8 })
+        } }
+        other[kind.to_u64()] = w.mesh(move m)
+    }
+    Studs { other }
+}
+
+/// A little room either side so that taking the last brick off and on doesn't switch twice.
+fn Studs.fit(mut s: Studs, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    let simple = t.b.count > (if s.simple { 208u32 } else { 240u32 })
+    if simple == s.simple { return }
+    s.simple = simple
+    let old = t.look.mesh
+    t.look.mesh = s.other
+    s.other = old
+    for q in t.seen {
+        if !q.shown || q.bare { continue }
+        let k = q.kind.to_u64()
+        if t.look.mesh[k] != old[k] { w.set_mesh(q.body, t.look.mesh[k]) }
+    }
+}
+
+/// One quarter of the lawn, flat to the horizon.
 priv fn lawn_mesh() -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
     let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Y, 1.0, 0.0)
@@ -142,12 +180,19 @@ priv fn lawn_mesh() -> bxr.geo.Mesh {
         let _ = m.vertex(v3(sin * 95.0, 0.0, cos * 95.0), math.Vec3.Y, 1.0, 0.0)
         if i > 0 { m.triangle(0, i, i + 1) }
     }
-    for i in 0..19i32 {
-        for j in 0..19i32 {
-            // None under the terrace, nor under a board at life size.
-            if i < 8 && j < 8 { continue }
-            // Rounder where one stands next to them.
-            plain_stud(mut m, (i.to_f32() + 0.5) * STUD, 0.0, (j.to_f32() + 0.5) * STUD, LIFE, if i < 12 && j < 12 { 10 } else { 6 })
+    m
+}
+
+/// Four strips and four corners around the terrace. Their bounds end at the last stud
+/// instead of the horizon, so the strips behind the player can be culled.
+priv fn lawn_studs(corner: bool) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let start: i32 = if corner { 8 } else { -8 }
+    let end: i32 = if corner { 19 } else { 8 }
+    let mid: f32 = if corner { 13.5 } else { 0.0 }
+    for i in start..end {
+        for j in 8..19i32 {
+            plain_stud(mut m, (i.to_f32() + 0.5 - mid) * STUD, 0.0, (j.to_f32() - 13.0) * STUD, LIFE, if i < 12 && j < 12 { 10 } else { 6 })
         }
     }
     m
@@ -280,14 +325,21 @@ pub fn Scene.new(mut w: bxr.World, look: bxr.bricks.Look) -> Scene {
     let b = Builder { s: Scene {}, look, plate, flower: w.mesh(bit_mesh(14)) }
     let shade = w.mesh(blot_mesh())
     let lawn = w.mesh(lawn_mesh())
+    let edge = w.mesh(lawn_studs(false))
+    let corner = w.mesh(lawn_studs(true))
     let light = w.mesh(flags_mesh(0))
     let warm = w.mesh(flags_mesh(1))
     // Dull, or it would mirror the sky all the way to the hills.
     let grass = w.material(bxr.Material { shade: bxr.abi.SHADE_LIT, roughness: 1.0 })
     for i in 0..4u64 {
-        let ground = b.put(mut w, lawn, GRASS, v3(0.0, LAWN, 0.0), math.Vec3.ONE, i.to_f32() * std.f32.HALF_PI)
-        w.set_look(ground, lawn, grass)
-        w.set_name(ground, "lawn")
+        let yaw = i.to_f32() * std.f32.HALF_PI
+        let d = STUD * 13.5
+        for (mesh, x, z) in [(lawn, 0.0f32, 0.0f32), (edge, 0.0, d), (corner, d, d)] {
+            let at = math.Quat.from_rotation_y(yaw).mul_vec3(v3(x, LAWN, z))
+            let ground = b.put(mut w, mesh, GRASS, at, math.Vec3.ONE, yaw)
+            w.set_look(ground, mesh, grass)
+            w.set_name(ground, "lawn")
+        }
     }
     let _ = b.put(mut w, light, CREAM, math.Vec3.ZERO, math.Vec3.ONE, 0.0, true)
     let _ = b.put(mut w, warm, CLAY, math.Vec3.ZERO, math.Vec3.ONE, 0.0, true)
