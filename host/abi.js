@@ -144,6 +144,7 @@ export const BTN_STICK = 4;
 export const BTN_PRIMARY = 8;
 export const BTN_SECONDARY = 16;
 export const BTN_MENU = 32;
+export const BTN_CANCEL = 64;
 export const DESK_X = 0;
 export const DESK_Y = 1;
 export const DESK_BUTTONS = 2;

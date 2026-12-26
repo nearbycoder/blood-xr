@@ -86,6 +86,7 @@ class Hand {
     this.waitForLift = false;
     this.moved = false;
     this.lifted = false;
+    this.cancelled = false;
     this.driven = side > 0;
     this.samples = new Float64Array(HISTORY * SAMPLE);
     this.count = 0;
@@ -298,7 +299,10 @@ class FlatControls {
     this.#keys = 0;
     this.#mouse = 0;
     this.#pressedHere = false;
+    for (const finger of this.#fingers) finger.id = -1;
     for (const hand of this.#hands) {
+      if (hand.held) hand.cancelled = true;
+      hand.tapped = 0;
       hand.held = 0;
       hand.waiting = false;
     }
@@ -515,8 +519,13 @@ class FlatControls {
     finger.id = -1;
     if (finger.role >= 0) {
       const hand = this.#hands[finger.role];
+      if (cancelled) {
+        // A swipe that only scrolled the surrounding page never pressed anything.
+        if (hand.held & abi.BTN_TRIGGER) hand.cancelled = true;
+        hand.waiting = false;
+        hand.tapped &= ~abi.BTN_TRIGGER;
+      }
       hand.held &= ~abi.BTN_TRIGGER;
-      if (cancelled) hand.waiting = false;
       hand.lifted = true;
     } else if (other.id >= 0 && other.role === TOUCH_LOOK) {
       // What is left of a pinch must not turn into a press.
@@ -690,7 +699,9 @@ class FlatControls {
     const at = abi.IN_HANDS + index * abi.HAND_STRIDE;
     input[at + abi.HAND_KIND] = abi.HAND_CONTROLLER;
     input[at + abi.HAND_TRACKED] = abi.TRACKED_GRIP | abi.TRACKED_AIM;
-    input[at + abi.HAND_BUTTONS] = input[at + abi.HAND_TOUCHES] = buttons;
+    input[at + abi.HAND_TOUCHES] = buttons;
+    input[at + abi.HAND_BUTTONS] = buttons | (hand.cancelled ? abi.BTN_CANCEL : 0);
+    hand.cancelled = false;
     input[at + abi.HAND_TRIGGER] = buttons & abi.BTN_TRIGGER ? 1 : 0;
     input[at + abi.HAND_SQUEEZE] = buttons & abi.BTN_SQUEEZE ? 1 : 0;
     input[at + abi.HAND_STICK_X] = stickX;
