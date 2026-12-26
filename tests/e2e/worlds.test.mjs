@@ -181,7 +181,13 @@ test('in the headset one that is pointed at is ready before they go, and the way
   await page.waitForFunction(() => app.xr && app.frames > 60 && app.menu);
   await page.evaluate(async () => { window.session = app.session; await (await app.worlds()).make({ name: 'Lighthouse' }); });
   await build3(page);
-  await page.evaluate(async () => { const w = await app.worlds(); await w.save(); await w.make({ name: 'Other', start: 'hello' }); await w.asked('#worlds/list/0'); });
+  // Cards are ordered by the millisecond they were changed. A tie can put Lighthouse first.
+  const changed = await page.evaluate(async () => {
+    const w = await app.worlds();
+    return (await w.save()).changed;
+  });
+  await page.waitForFunction((saved) => Date.now() > saved, changed);
+  await page.evaluate(async () => { const w = await app.worlds(); await w.make({ name: 'Other', start: 'hello' }); await w.asked('#worlds/list/0'); });
   let asked = 0, held = null;
   await page.route('**/dist/blank.edit.wasm', async (route) => { asked++; await held; await route.fulfill({ body: readFileSync(at('blank', 'edit.wasm')), contentType: 'application/wasm' }); });
   // The second card; the first is the one they are in.
