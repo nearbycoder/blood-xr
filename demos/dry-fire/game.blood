@@ -41,6 +41,10 @@ pub const BELL: math.Vec3 = math.Vec3 { x: -0.62, y: 0.985, z: -1.02 }
 /// Seconds that things take to come home.
 pub const HOMING: f32 = 0.7
 
+/// A hit waiting for an earlier shot to reach its target.
+@derive(Copy)
+struct Credit { shot: u32, met: Met, at: math.Vec3 }
+
 pub struct Game {
     pub look: Look
     pub range: Range
@@ -81,12 +85,13 @@ pub struct Game {
     pub caught: u32 = 0
     pub twirls: u32 = 0
     pub turned: f32 = 0.0
-    /// Shots in a row that hit something, the longest there ever was, and the last shot that did.
+    /// Shots in a row that hit something, the longest there ever was, and the last shot decided.
     pub streak: u32 = 0
     /// Seconds until a new longest is written down: not in the thick of it.
     note_in: f32 = 0.0
     pub longest: u32 = 0
     hit_shot: u32 = 0
+    pending: Vec<Credit> = []
     /// What the board is about while nothing is timed.
     talk: Talk = .Closed
     held_one: bool = false
@@ -244,6 +249,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         look, range, phys, rounds, guns, things, targets, flight: Flight.new(), show, noise, gloves, sunshade: Sunshade.new(mut w, look), hands: [Hand {}, Hand {}], board, panel, page, pops, card
         tracker: bxr.input.Tracker.new(), loco, rng: bxr.anim.Rng.new(90125), words, bell, names, thanks, rod: bxr.input.Pose.IDENTITY, said: (99, 99), asks: (99, 99)
     }
+    g.pending.reserve(MOST_BULLETS)
     g.settle_down()
     g
 }
@@ -386,7 +392,7 @@ pub fn Game.tidy(mut g: Game, all: bool) {
         g.things.all[t].fly = HOMING
     }
     for i in 0..g.things.loose.len() { if g.things.loose[i].there { g.things.pick_up(mut g.phys, i) } }
-    if g.drill.task != .Rush { g.targets.raise() }
+    if !g.drill.active() { g.targets.raise() }
 }
 
 priv fn Game.refill_spares(mut g: Game, k: u64) {
@@ -442,11 +448,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     if !g.flat { for i in 0..2u64 { g.decide(mut w, i, dt) } }
     for k in 0..g.guns.len() { g.pose_gun(mut w, k, dt) }
-    for i in 0..2u64 { g.work_hands(mut w, i, dt) }
+    for i in 0..2u64 { if g.hands[i].now.gap == 0.0 { g.work_hands(mut w, i, dt) } }
     for i in 0..2u64 {
+        if g.hands[i].now.gap > 0.0 { continue }
         if g.hands[i].has == .Thing { g.carry(mut w, i, dt) }
         if g.hands[i].has == .Rod { g.rod = g.ram(mut w, i) }
-        if g.hands[i].has == .Rounds { let had = g.hands[i].rounds; g.feed_round(mut w, i); if g.hands[i].rounds < had { g.pushed += 1 } }
+        if g.hands[i].has == .Rounds { g.feed_round(mut w, i) }
     }
     for k in 0..g.guns.len() {
         // One that hangs or lies still has nothing going on inside.
@@ -456,8 +463,11 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     g.phys.step(dt)
     g.after_physics(mut w, dt)
-    g.downrange(mut w, dt)
-    g.run_drill(mut w, dt)
+    g.drill.paused = g.drill.active() && !g.flat && g.hands[0].now.gap > 0.0 && g.hands[1].now.gap > 0.0
+    if !g.drill.paused {
+        g.downrange(mut w, dt)
+        g.run_drill(mut w, dt)
+    }
     g.draw(mut w, f, dt)
 }
 
@@ -496,8 +506,8 @@ priv fn Game.grant(mut g: Game, mut w: bxr.World, wish: Wish) {
             g.panel.tell_sights(mut w, g.guns[k].up_clicks, g.guns[k].side_clicks)
         }
         .Zero => { let k = g.last_gun(); g.guns[k].up_clicks = 0.0; g.guns[k].side_clicks = 0.0; g.panel.tell_sights(mut w, 0.0, 0.0) }
-        .Clean => { g.targets.fresh_paper(); g.targets.goal = g.targets.goal; g.noise.play(mut w, g.noise.ear.paper, g.targets.paper().pos, 0.8, 0.7) }
-        .Tidy => { g.tidy(true); g.targets.lay_table(mut w, mut g.phys); g.show.clean(mut w); g.noise.play(mut w, g.noise.ear.bell, BELL, 0.8) }
+        .Clean => { g.targets.fresh_paper(); g.noise.play(mut w, g.noise.ear.paper, g.targets.paper().pos, 0.8, 0.7) }
+        .Tidy => { g.tidy(true); if !g.drill.active() || g.drill.task != .Table { g.targets.lay_table(mut w, mut g.phys) }; g.show.clean(mut w); g.noise.play(mut w, g.noise.ear.bell, BELL, 0.8) }
     }
 }
 
@@ -516,6 +526,20 @@ priv fn Game.read_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f
         let s = g.tracker.hands[i]
         let raw = f.hands[i]
         let was = g.hands[i].now
+        if !s.tracked || raw.tracked == 0 {
+            // Keep the last grip during the tracker's grace period. Neither a throw nor
+            // a fresh press can be inferred from the first pose after a gap.
+            let gap = was.gap + dt
+            let palm = Palm { pos: was.palm.pos, rot: was.palm.rot }
+            g.hands[i].now = HandIn { live: was.live && s.live && gap <= bxr.input.GRACE, gap, palm, tip: was.tip, bare: was.bare, grip: was.grip, pinch: was.pinch }
+            g.hands[i].swing = math.Vec3.ZERO
+            g.hands[i].twist = math.Vec3.ZERO
+            g.hands[i].since = 9.0
+            g.accel[i] = math.Vec3.ZERO
+            g.was[i] = math.Vec3.ZERO
+            if g.hands[i].has == .Gun { g.hands[i].mark = 9.0 }
+            continue
+        }
         let h = HandIn { live: s.live, bare: s.source == .Hand }
         let m: f32 = if i == 0 { -1.0 } else { 1.0 }
         let holds = g.hands[i].has == .Gun
@@ -537,7 +561,7 @@ priv fn Game.read_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f
             h.grip = raw.squeeze > (if was.grip { 0.30 } else { 0.55 })
             h.pinch = !holds && raw.trigger > (if was.pinch { 0.30 } else { 0.60 })
             h.finger = raw.trigger > 0.02 || (raw.touches & bxr.abi.BTN_TRIGGER) != 0
-            let fresh = raw.buttons & ~g.buttons[i]
+            let fresh = if was.gap > 0.0 { 0u32 } else { raw.buttons & ~g.buttons[i] }
             h.a = (fresh & bxr.abi.BTN_PRIMARY) != 0
             h.b = (fresh & bxr.abi.BTN_SECONDARY) != 0
             h.stick = (fresh & bxr.abi.BTN_STICK) != 0
@@ -545,8 +569,8 @@ priv fn Game.read_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f
         }
         g.buttons[i] = raw.buttons
         // Remember a press even over the panel. Moving off it with the button down isn't another press.
-        h.began = !was.grip && (h.grip || (h.pinch && !was.pinch))
-        if !h.live { h.palm = was.palm; h.tip = was.tip }
+        h.began = was.gap == 0.0 && !was.grip && (h.grip || (h.pinch && !was.pinch))
+        if was.gap > 0.0 { h.palm.velocity = math.Vec3.ZERO; h.palm.spin = math.Vec3.ZERO }
         let acc = h.palm.velocity.sub(g.was[i]).scale(1.0 / dt)
         if acc.length() > 90.0 { acc = acc.scale(90.0 / acc.length()) }
         g.accel[i] = g.accel[i].lerp(acc, bxr.anim.damp_factor(30.0, dt))
@@ -641,11 +665,33 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
         // All the pellets on paper make one number.
         let points: u32 = 0
         let on_paper: Option<math.Vec3> = .None
-        let timed = g.drill.phase == .Run
+        let warned: u32 = 0
         for i in 0..g.flight.hits.len() {
             let h = g.flight.hits[i]
+            let timed = g.drill.phase == .Run
+            if h.met != .Block {
+                if g.drill.phase == .Wait || timed && h.shot <= g.drill.before {
+                    if warned != h.shot && g.drill.phase == .Wait {
+                        g.pops.say(mut w, "Wait for buzzer", h.at.add(v3(0.0, 0.42, 0.0)), 0xffb43a)
+                        warned = h.shot
+                    }
+                    continue
+                }
+                // All contacts for a frame are found before any are applied.
+                if h.met == .Plate {
+                    if !g.targets.plates[h.index].up() || timed && g.drill.task == .Rush && g.targets.plates[h.index].left == 0.0 { continue }
+                    if timed && g.drill.task == .Reload && g.targets.plates_up() <= (if g.drill.stage == 2 { 2u32 } else { 4 }) {
+                        if g.drill.stage == 2 { continue }
+                        if warned != h.shot { g.pops.say(mut w, "Reload first", h.at.add(v3(0.0, 0.48, 0.0)), 0xffb43a); warned = h.shot }
+                        continue
+                    }
+                }
+                if h.met == .Barrel && !g.targets.barrels[h.index].there() { continue }
+                if h.met == .Prop && g.targets.props[h.index].gone { continue }
+                g.credit(h)
+                if h.met == .Paper && g.drill.after_ten(h.shot) { continue }
+            }
             g.show.impact(mut w, h, g.targets.gongs)
-            g.count(mut w, h)
             let small: f32 = if h.mass < 0.0025 { 0.45 } else { 1.0 }
             let quiet = i > 5
             match h.met {
@@ -657,7 +703,7 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                 .Plate => {
                     if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) }
                     let at = g.targets.plates[h.index].at.add(v3(0.0, 0.48, 0.0))
-                    let counts = g.targets.plates[h.index].speed <= 0.0
+                    let counts = h.mass * h.speed > 0.35
                     if timed && counts && g.drill.task == .Rush {
                         g.drill.down += 1
                         // It climbs with every plate, and rings at each ten.
@@ -682,11 +728,18 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                     if h.glanced && h.left > 0.3 && !quiet { g.noise.play(mut w, g.noise.ear.whine, h.at, 0.7) }
                 }
             }
-            points += g.targets.take(mut g.phys, h)
+            if h.met == .Paper && timed && g.drill.task == .Paper {
+                let n = (h.shot - g.drill.before - 1).to_u64()
+                let previous = g.drill.rings[n]
+                points = g.targets.take(mut g.phys, h, previous)
+                g.drill.rings[n] = points
+                g.drill.worth += points - previous
+            } else { points += g.targets.take(mut g.phys, h) }
             if h.met == .Prop && !g.targets.props[h.index].gone {
                 if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.can, h.at, 0.8) }
             }
         }
+        g.tally(mut w)
         if on_paper is .Some(at) { g.pops.say(mut w, "$points", at.add(v3(PAPER.x + 0.16, 0.0, 0.05)), if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 }) }
     }
     for i in 0..g.targets.barrels.len() { if g.targets.barrels[i].step(mut w, dt) { g.blow(mut w, i) } }
@@ -738,14 +791,40 @@ priv fn Game.blow(mut g: Game, mut w: bxr.World, i: u64) {
     for k in 0..g.targets.barrels.len() { if k != i && g.targets.barrels[k].there() && g.targets.barrels[k].middle().distance(at) < BLAST { g.targets.barrels[k].fuse = 0.18 } }
 }
 
-/// Shots in a row that found something. Pellets of one shell count once, and only a bullet can miss.
-priv fn Game.count(mut g: Game, mut w: bxr.World, h: Hit) {
-    if h.met == .Block {
-        if h.shot > g.hit_shot && h.mass >= 0.0025 && !h.glanced && g.streak > 0 { g.streak = 0; g.hit_shot = h.shot }
-        return
-    }
+/// The first target that any of a shot's pellets found.
+priv fn Game.credit(mut g: Game, h: Hit) {
     if h.shot <= g.hit_shot { return }
-    g.hit_shot = h.shot
+    for q in g.pending { if q.shot == h.shot { return } }
+    g.pending.push(Credit { shot: h.shot, met: h.met, at: h.at })
+}
+
+/// Count in firing order. A miss is final only after the last pellet leaves the range.
+priv fn Game.tally(mut g: Game, mut w: bxr.World) {
+    if g.drill.phase == .Wait { g.hit_shot = g.flight.shots; g.pending.clear(); return }
+    while g.hit_shot < g.flight.shots {
+        let next = g.hit_shot + 1
+        let hit = false
+        for i in 0..g.pending.len() {
+            if g.pending[i].shot != next { continue }
+            let q = g.pending[i]
+            let last = g.pending.len() - 1
+            g.pending[i] = g.pending[last]
+            g.pending.truncate(last)
+            if q.met != .Sign && !(q.met == .Paper && g.drill.after_ten(q.shot)) { g.count(mut w, q) }
+            hit = true
+            break
+        }
+        if !hit {
+            for b in g.flight.bullets {
+                if b.shot == next && b.pos.z >= BANK && b.pos.z <= BACK && b.pos.y < HIGH + 3.0 && b.pos.x.abs() < 13.0 { return }
+            }
+            g.streak = 0
+        }
+        g.hit_shot = next
+    }
+}
+
+priv fn Game.count(mut g: Game, mut w: bxr.World, h: Credit) {
     g.streak += 1
     g.talk = if h.met == .Paper { .Paper } else { .Streak }
     if g.streak > g.longest {
@@ -828,7 +907,11 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         g.panel.set_helpers(g.hints, g.easy)
         return "Hints ${if g.hints { "on" } else { "off" }}, easy hands ${if g.easy { "on" } else { "off" }}."
     }
-    if name == "tidy" { g.tidy(false); g.targets.lay_table(mut w, mut g.phys); return "Everything is on its way back." }
+    if name == "tidy" {
+        g.tidy(false)
+        if !g.drill.active() || g.drill.task != .Table { g.targets.lay_table(mut w, mut g.phys) }
+        return "Everything is on its way back."
+    }
     if name == "state" {
         let out = ""
         for k in 0..g.guns.len() {

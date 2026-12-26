@@ -216,7 +216,7 @@ test('bare fingers pick up a magazine and let it go', { timeout: 60_000 }, async
 });
 
 for (const phone of [false, true]) {
-  test(`${phone ? 'a finger on a phone' : 'a mouse'} starts the course at the orange sign and knocks the six plates down`, { timeout: 60_000 }, async (t) => {
+  test(`${phone ? 'a finger on a phone' : 'a mouse'} starts the course at the sign, knocks down six plates and reloads between pairs`, { timeout: wait(60_000) }, async (t) => {
     const { page, errors } = await visit(t, phone ? { viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true } : {});
     const cdp = phone && await page.context().newCDPSession(page);
     const click = async (place) => {
@@ -235,14 +235,70 @@ for (const phone of [false, true]) {
     await click([-1.55, 1.86, -8]);
     await until(page, () => window.where().drill === 'Run');
     assert.equal((await where(page)).task, 'plates');
-    for (let k = 0; k < 6; k++) await click([-3.35 + k * 0.32, 1.075, -12]);
+    assert.equal((await where(page)).streak, 0, 'the sign starts the clock without awarding a hit');
+    const plate = (k) => click([-3.35 + k * 0.32, 1.075, -12]);
+    for (let k = 0; k < 6; k++) await plate(k);
     await until(page, () => window.where().drill === 'Done');
     await shot(page, phone ? 'phone-plates' : 'page-plates');
     // It goes on by itself, as a course does.
     await until(page, () => window.where().task === 'reload');
+    await until(page, () => window.where().drill === 'Run');
+    await plate(0);
+    await plate(1);
+    await until(page, () => window.where().stage === 1);
+    const shots = (await where(page)).gun.pistol.shots;
+    if (phone) await plate(2);
+    else await page.keyboard.press('r');
+    await until(page, () => window.where().stage === 2 && window.where().gun.pistol.next === 'Ready');
+    await page.waitForTimeout(wait(550));
+    assert.equal((await where(page)).gun.pistol.shots, shots, 'reloading never spends a shot');
+    await plate(2);
+    await plate(3);
+    await until(page, () => window.where().drill === 'Done');
+    assert.equal((await where(page)).down, 4);
     assert.deepEqual(errors, []);
   });
 }
+
+test('Rush keeps a grip through a short gap and pauses when both controllers vanish', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  const { go, press, tap } = await controllers(page);
+  await go('right', (await where(page)).gun.pistol.grip);
+  await press('right', 'squeeze', 1);
+  await go('right', [0.16, 1.35, -0.32]);
+  await page.evaluate(() => window.ask('drill', { which: 'rush' }));
+  await until(page, () => window.where().drill === 'Run' && window.where().plates.some((p) => p === 1));
+  await page.evaluate(() => { window.headset.controllers.right.connected = false; });
+  await frames(page, 2);
+  assert.equal((await where(page)).hands[1].has, 'Gun');
+  await page.evaluate(() => {
+    const c = window.headset.controllers.right;
+    c.connected = true;
+    c.updateButtonValue('squeeze', 1);
+    c.updateButtonValue('trigger', 1);
+  });
+  await frames(page, 8);
+  const back = await where(page);
+  assert.equal(back.hands[1].has, 'Gun');
+  assert.equal(back.gun.pistol.shots, 0);
+  await press('right', 'trigger', 0);
+  await tap('right', 'trigger');
+  assert.equal((await where(page)).gun.pistol.shots, 1);
+  const connect = (value) => page.evaluate((connected) => {
+    for (const side of ['left', 'right']) window.headset.controllers[side].connected = connected;
+  }, value);
+  await connect(false);
+  await until(page, () => window.where().paused);
+  const lost = await where(page);
+  await until(page, () => window.where().hands[1].has === 'Nothing');
+  const off = await where(page);
+  assert.equal(off.elapsed, lost.elapsed);
+  assert.equal(off.missed, lost.missed);
+  await connect(true);
+  await until(page, (when) => window.where().elapsed > when, lost.elapsed);
+  assert.equal((await where(page)).paused, false);
+  assert.deepEqual(errors, []);
+});
 
 test('somebody left-handed shoots, loads with the other hand and starts the course', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
