@@ -1,4 +1,5 @@
-// Makes every sound of the ride from arithmetic and writes them beside it: node demos/red-line/sounds.mjs (needs ffmpeg)
+// Rebuild the synthesized instruments and effects with node demos/red-line/sounds.mjs (needs ffmpeg).
+// The MP3s loaded by audio.blood are separate recordings.
 // The instruments are one note each. The waltz in tune.blood plays them higher and lower.
 import { biquad, modes, noise, RATE, thump } from '../../host/audio/dsp.js';
 import { bakeFiles, hall, swell, tone } from '../../tools/sounds.mjs';

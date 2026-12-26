@@ -37,7 +37,8 @@ pub struct Tray {
     place: bxr.input.Pose
     /// From 0, behind the curtain, to 1.
     pub out: f32
-    tossed: bool
+    /// Somebody has taken a piece, or the tray has demonstrated the throw.
+    tried: bool
     /// Seconds since each guest was hit.
     pub struck: [f32; 10]
     pub hits: u32
@@ -59,7 +60,7 @@ pub fn Tray.new(mut w: bxr.World, paints: Paints, bones: Bones) -> Tray {
     stage_light(mut plate) { _, _ => 1.0 }
     let t = Tray {
         all: [Fruit {}; 6], bits: [Bit {}; 28], next: 0, balls: w.spawn_batch(w.mesh(ball), bones.cloth, FRUIT + BITS), plate: w.spawn_hidden(w.mesh(plate), paints.all[BRASS]), arm: w.spawn_hidden(bones.sleeve, bones.cloth), hand: w.spawn_hidden(bones.hand[0], bones.bone)
-        place: bxr.input.Pose.IDENTITY, out: 0.0, tossed: false, struck: [9.0; 10], hits: 0, page: false
+        place: bxr.input.Pose.IDENTITY, out: 0.0, tried: false, struck: [9.0; 10], hits: 0, page: false
     }
     w.set_color(t.arm, 0xff20_1868)
     w.set_name(t.plate, "tray of fruit")
@@ -71,7 +72,7 @@ pub fn Tray.again(mut t: Tray) {
     t.all = [Fruit {}; 6]
     t.bits = [Bit {}; 28]
     t.out = 0.0
-    t.tossed = false
+    t.tried = false
     t.struck = [9.0; 10]
     t.hits = 0
 }
@@ -138,6 +139,7 @@ pub fn Tray.send(mut t: Tray, i: u64, faces: [math.Vec3; 12]) -> Option<math.Vec
         let j = FRUIT - 1 - k
         if t.all[j].is != .Served || t.all[j].age < 0.3 { continue }
         let at = t.all[j].at
+        t.tried = true
         t.all[j].is = .Thrown
         t.all[j].age = 0.0
         t.all[j].goal = i
@@ -170,33 +172,41 @@ priv fn Tray.burst(mut t: Tray, at: math.Vec3, way: math.Vec3, tint: u32) {
 }
 
 /// What a hand does with the fruit this frame: takes hold, or lets go. Gives back what to feel.
-pub fn Tray.handle(mut t: Tray, mut w: bxr.World, h: bxr.input.HandState, i: u64, free: bool, faces: [math.Vec3; 12], car: math.Vec3, snd: Sounds) {
+pub fn Tray.handle(mut t: Tray, mut w: bxr.World, h: bxr.input.HandState, i: u64, free: bool, faces: [math.Vec3; 12], car: math.Vec3, snd: Mix) {
     for k in 0..FRUIT {
         if t.all[k].is != .Held || t.all[k].hand != i { continue }
         t.all[k].at = h.grip.pos.lerp(h.pinch_point, 0.35)
         if h.live && (h.grab.held || h.select.held) { return }
         t.throw(k, h.velocity.add(car), faces)
-        if h.velocity.length() > 0.6 { w.haptic(i.to_u32(), 0.35, 25.0); w.sound(snd.whoosh, t.all[k].at, 0.5, 1.7) }
+        if h.velocity.length() > 0.6 { w.haptic(i.to_u32(), 0.35, 25.0); snd.effect(mut w, snd.bank.whoosh, t.all[k].at, 0.5, 1.7) }
         return
     }
     if !free || !h.live || !(h.grab.down || h.select.down) { return }
     if t.near(h.grip.pos, h.pinch_point) is .Some(k) {
+        t.tried = true
         t.all[k].is = .Held
         t.all[k].hand = i
         w.haptic(i.to_u32(), 0.5, 25.0)
-        w.sound(snd.tick, t.all[k].at, 0.8, 0.7)
+        snd.effect(mut w, snd.bank.tick, t.all[k].at, 0.8, 0.7)
     }
 }
 
-/// `held` says that the carriage stands before the table, and `t0` for how long it has.
-pub fn Tray.step(mut t: Tray, mut w: bxr.World, n: Now, t0: f32, on: bool, lit: f32, floor: f32, faces: [math.Vec3; 12], bones: Bones, snd: Sounds) {
-    let there = on && t0 > SERVED
+/// After the rider's turn, in case a hand took the top one just now.
+pub fn Tray.demonstrate(mut t: Tray, mut w: bxr.World, n: Now, faces: [math.Vec3; 12], snd: Mix) {
+    if !t.tried && n.stay[0] > TOSSED && n.at <= TOAST + 0.03 && n.dt > 0.0 {
+        if t.send(watched(n, faces), faces) is .Some(at) { snd.effect(mut w, snd.bank.whoosh, at, 0.6, 1.5) }
+    }
+}
+
+/// The tray stays by its curtain. Flying fruit and heads can finish their arcs as it withdraws.
+pub fn Tray.step(mut t: Tray, mut w: bxr.World, n: Now, t0: f32, on: bool, lit: f32, floor: f32, faces: [math.Vec3; 12], bones: Bones, snd: Mix) {
+    let there = on && t0 > SERVED && n.at <= TOAST + 0.03
     let was = t.out
-    if t0 > 0.0 && n.speed < 0.2 { t.place = n.car }
+    if there { t.place = n.car }
     t.out = clamp01(t.out + (if there { n.dt } else { -n.dt }) / 0.55)
-    for e in [t.plate, t.arm, t.hand] { w.set_shown(e, there) }
-    if !there { w.show_first(t.balls, 0); return }
-    if was == 0.0 { w.sound(snd.flap, t.place.point(v3(-1.7, 1.2, -0.1)), 1.0, 0.9); w.sound(snd.glass, t.middle(1.0), 0.35, 0.6) }
+    for e in [t.plate, t.arm, t.hand] { w.set_shown(e, t.out > 0.0) }
+    if !on || t0 <= SERVED { w.show_first(t.balls, 0); return }
+    if was == 0.0 && t.out > 0.0 { snd.effect(mut w, snd.bank.flap, t.place.point(v3(-1.7, 1.2, -0.1)), 1.0, 0.9); snd.effect(mut w, snd.bank.glass, t.middle(1.0), 0.35, 0.6) }
     for i in 0..10u64 { t.struck[i] += n.dt }
     // It comes with a swing, and holds nearly still.
     let k = 1.0 - (1.0 - t.out) * (1.0 - t.out)
@@ -214,8 +224,6 @@ pub fn Tray.step(mut t: Tray, mut w: bxr.World, n: Now, t0: f32, on: bool, lit: 
     lay(mut w, t.arm, from, wrist, 1.15)
     let long = wrist.distance(from)
     w.set_scale(t.arm, v3(1.15, long * 1.17, 1.15))
-    // Nobody has to guess: the first one it throws itself.
-    if t0 > TOSSED && !t.tossed { t.tossed = true; if t.hits == 0 { let _ = t.send(watched(n, faces), faces) }; w.sound(snd.whoosh, mid, 0.6, 1.5) }
     for i in 0..FRUIT {
         let f = t.all[i]
         f.age += n.dt
@@ -244,18 +252,18 @@ pub fn Tray.step(mut t: Tray, mut w: bxr.World, n: Now, t0: f32, on: bool, lit: 
                     t.struck[met] = 0.0
                     t.hits += 1
                     t.burst(f.at, f.vel, TINTS[i])
-                    w.sound(snd.fruit, f.at, 1.0, 0.92 + 0.05 * (met % 4).to_f32(), 4.0)
-                    w.sound(snd.boing, f.at, 0.8, 1.15 + 0.06 * (met % 5).to_f32(), 4.0)
-                    w.sound(snd.gasp, f.at, 0.6, 1.1)
+                    snd.effect(mut w, snd.bank.fruit, f.at, 1.0, 0.92 + 0.05 * (met % 4).to_f32(), 4.0)
+                    snd.effect(mut w, snd.bank.boing, f.at, 0.8, 1.15 + 0.06 * (met % 5).to_f32(), 4.0)
+                    snd.effect(mut w, snd.bank.gasp, f.at, 0.6, 1.1)
                     f.is = .Gone; f.age = 0.0
                 } else if f.at.y < floor + 0.05 || f.age > 2.6 {
-                    if f.age <= 2.6 { t.burst(v3(f.at.x, floor + 0.06, f.at.z), v3(f.vel.x, 0.0, f.vel.z), TINTS[i]); w.sound(snd.fruit, f.at, 0.6, 1.25, 3.0) }
+                    if f.age <= 2.6 { t.burst(v3(f.at.x, floor + 0.06, f.at.z), v3(f.vel.x, 0.0, f.vel.z), TINTS[i]); snd.effect(mut w, snd.bank.fruit, f.at, 0.6, 1.25, 3.0) }
                     f.is = .Gone; f.age = 0.0
                 }
             }
         }
         t.all[i] = f
-        let grown = if f.is == .Gone { 0.0f32 } else if f.is == .Served { ramp(0.0, 0.3, f.age) * (if t.hits == 0 && t0 > 6.0 { 1.0 + 0.10 * larger(std.f32.sin(n.time * 5.0 - i.to_f32() * 0.7), 0.0) } else { 1.0 }) } else { 1.0 }
+        let grown = if f.is == .Gone || f.is == .Served && t.out == 0.0 { 0.0f32 } else if f.is == .Served { ramp(0.0, 0.3, f.age) * (if !t.tried && t0 > 6.0 { 1.0 + 0.10 * larger(std.f32.sin(n.time * 5.0 - i.to_f32() * 0.7), 0.0) } else { 1.0 }) } else { 1.0 }
         w.put(t.balls, i, f.at, math.Quat.from_rotation_y(i.to_f32() * 1.9).mul(math.Quat.from_rotation_x(if f.is == .Thrown { f.age * 11.0 } else { 0.25 * (i % 3).to_f32() })), math.Vec3.splat((if t.page { 0.036 } else { 0.041 }) * grown))
         w.put_color(t.balls, i, TINTS[i])
         w.put_param(t.balls, i, 0.62 * larger(lit, 0.6) - 1.0)

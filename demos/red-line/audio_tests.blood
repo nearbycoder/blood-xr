@@ -1,0 +1,214 @@
+/// Listen to the events as the host receives them, including the beats it returns to the carriage.
+namespace red_line
+
+priv fn played(s: Sim, kind: u32, word: u64) -> f32 {
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if s.s.events[k] == kind { return f32.from_bits(s.s.events[k + word]) }
+    }
+    -1.0
+}
+
+priv fn crossing(mut s: Sim, at: f32) {
+    s.f.dt = 0.10
+    s.f.beat = bxr.abi.NO_BEAT
+    let _ = call(mut s, "scene", "{\"metres\":${at - 0.06}}")
+    s.g.ride.speed = 1.4
+    depart(mut s)
+}
+
+test "sound: a stopped conductor resumes at the last heard word, once" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.6)
+    assert s.g.program.cue == .None && played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+    crossing(mut s, STOP + 0.16)
+    assert s.g.program.cue == .Departure && s.g.snd.speaking && s.g.program.panel.shown()
+    assert played(s, bxr.abi.EVENT_SONG, 5) == 0.0
+    s.f.beat = 0.20
+    tick(mut s)
+    assert s.g.program.jaw() > 0.3
+    s.f.beat = 0.47
+    tick(mut s)
+    assert s.g.program.jaw() < 0.02
+    s.f.beat = 1.32
+    tick(mut s)
+    s.f.menu_open = true
+    run(mut s, 1.0)
+    assert s.g.program.elapsed == 1.32 && s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 0
+    s.f.menu_open = false
+    let _ = call(mut s, "stop", "{}")
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1 && !s.g.snd.speaking && !s.g.program.panel.shown()
+    s.f.beat = bxr.abi.NO_BEAT
+    run(mut s, 3.0)
+    assert s.g.program.elapsed == 1.32 && s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 0
+    depart(mut s)
+    assert (played(s, bxr.abi.EVENT_SONG, 5) - 1.32).abs() < 0.001
+    s.f.beat = 1.42
+    tick(mut s)
+    assert played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    assert !s.g.program.panel.shown() && s.g.program.cue == .None
+}
+
+test "sound: a slow load times out without taking captions or queuing the warning again" {
+    let s = start(bxr.abi.MODE_FLAT)
+    crossing(mut s, LIFT + 4.5)
+    assert s.g.program.cue == .Warning && s.g.program.panel.shown()
+    let cancellations: u32 = 0
+    for _ in 0..15u64 {
+        tick(mut s)
+        cancellations += s.s.heard(bxr.abi.EVENT_MUSIC, 0)
+        assert played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+    }
+    assert cancellations == 1 && s.g.program.missed && !s.g.snd.speaking && s.g.program.panel.shown()
+    run(mut s, 2.5)
+    assert !s.g.program.panel.shown() && s.g.program.cue == .None
+}
+
+test "sound: music, speech, effects and words can be silenced separately and survive a reload" {
+    let s = visit(bxr.abi.MODE_FLAT, [("quiet", "3")])
+    tick(mut s)
+    assert s.g.snd.quiet == (MUSIC | VOICE)
+    crossing(mut s, STOP + 0.16)
+    assert played(s, bxr.abi.EVENT_SONG, 5) < 0.0 && s.g.program.panel.shown()
+    crossing(mut s, RAMP + 3.0)
+    assert played(s, bxr.abi.EVENT_SONG, 5) < 0.0 && !s.g.program.panel.shown()
+    crossing(mut s, DROP + 9.5)
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.rack) == 1
+    s.g.snd.quiet = CAPTIONS | EFFECTS
+    crossing(mut s, DROP + 9.5)
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.rack) == 0
+    crossing(mut s, LIFT + 4.5)
+    assert played(s, bxr.abi.EVENT_SONG, 4) > 0.0 && !s.g.program.panel.shown()
+    let kept = keep(s.g)
+    let _ = call(mut s, "@load", kept)
+    tick(mut s)
+    assert s.g.snd.quiet == (CAPTIONS | EFFECTS) && !s.g.snd.speaking
+    assert s.g.program.cue == .None && played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+}
+
+test "sound: the score makes room for each crypt hiding place and comes back only once" {
+    let s = start(bxr.abi.MODE_VR)
+    tick(mut s)
+    for ride in 0..3u32 {
+        s.g.rides = ride
+        crossing(mut s, RAMP + 3.0)
+        let full = played(s, bxr.abi.EVENT_SONG, 4)
+        assert s.g.program.cue == .Crossing && !s.g.program.panel.shown() && full > 0.5
+        let changes: u32 = 0
+        let calls: u32 = 0
+        for i in 0..230u64 {
+            s.f.beat = i.to_f32() * 0.15
+            tick(mut s)
+            let level = played(s, bxr.abi.EVENT_VOLUME, 1)
+            if level >= 0.0 {
+                if changes == 0 { assert level < full * 0.5 } else { assert level == full }
+                changes += 1
+            }
+            if s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.bank.coo) > 0 {
+                assert s.g.program.soft
+                calls += 1
+            }
+        }
+        assert changes == 2 && calls == 1
+    }
+}
+
+test "sound: only a full carriage gets the five-ghost arrival" {
+    let s = start(bxr.abi.MODE_VR)
+    tick(mut s)
+    for mask in [15u32, 31, 0] {
+        let _ = call(mut s, "@load", "{\"at\":400.98,\"home\":0,\"go\":1,\"found\":$mask}")
+        s.g.ride.speed = 1.25
+        s.f.dt = 0.1
+        tick(mut s)
+        if mask == 31 { assert s.g.program.cue == .AllFive } else { assert s.g.program.cue == .Arrival }
+        assert played(s, bxr.abi.EVENT_SONG, 5) == 0.0
+        run(mut s, 7.0)
+        assert s.g.ride.home && s.g.program.cue == .None && !s.g.program.panel.shown()
+    }
+}
+
+test "sound: the rack and the rose call once from their places, with distance to carry" {
+    let s = start(bxr.abi.MODE_VR)
+    tick(mut s)
+    for i in [0u64, GOLDEN] {
+        crossing(mut s, if i == 0 { 247.5 } else { 298.3 })
+        let found = false
+        for j in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = j * bxr.abi.EVENT_STRIDE
+            if s.s.events[k] != bxr.abi.EVENT_SOUND || s.s.events[k + 1] != s.g.snd.rack { continue }
+            assert !found
+            let at = v3(f32.from_bits(s.s.events[k + 4]), f32.from_bits(s.s.events[k + 5]), f32.from_bits(s.s.events[k + 6]))
+            assert at.distance(s.g.rings.at[i].pos) < 0.01
+            assert f32.from_bits(s.s.events[k + 7]) >= 4.0
+            found = true
+        }
+        assert found
+        tick(mut s)
+        assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.rack) == 0
+    }
+    let _ = call(mut s, "scene", "{\"metres\":363,\"stay\":2.59}")
+    let bells: u32 = 0
+    for i in 0..50u64 {
+        s.f.menu_open = i > 0 && i < 11
+        tick(mut s)
+        if s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.toll) == 0 { continue }
+        assert !s.f.menu_open && s.g.stay[3] < 3.4
+        bells += 1
+    }
+    assert bells == 1
+}
+
+test "sound: stopping during a download never skips the opening words" {
+    let s = start(bxr.abi.MODE_FLAT)
+    crossing(mut s, LIFT + 4.5)
+    run(mut s, 0.5)
+    let _ = call(mut s, "stop", "{}")
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    run(mut s, 2.0)
+    depart(mut s)
+    assert played(s, bxr.abi.EVENT_SONG, 5) == 0.0
+}
+
+test "sound: a snapshot loaded into a new game retires the host's previous track" {
+    let s = start(bxr.abi.MODE_FLAT)
+    tick(mut s)
+    let _ = call(mut s, "@load", "{\"at\":129,\"home\":0,\"go\":1}")
+    s.f.beat = 19.25
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 0 && played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+}
+
+test "sound: stopping to mute a voice leaves its words and no late replay" {
+    let s = start(bxr.abi.MODE_FLAT)
+    crossing(mut s, LIFT + 4.5)
+    s.f.beat = 0.72
+    tick(mut s)
+    let _ = call(mut s, "stop", "{}")
+    tick(mut s)
+    s.f.beat = bxr.abi.NO_BEAT
+    run(mut s, 2.0)
+    assert s.g.menu.screens.screen == .Stopped
+    s.g.snd.quiet = VOICE
+    depart(mut s)
+    assert !s.g.snd.speaking && s.g.program.panel.shown() && played(s, bxr.abi.EVENT_SONG, 5) < 0.0
+    run(mut s, 3.0)
+    assert s.g.program.cue == .None && !s.g.program.panel.shown()
+}
+
+test "sound: an early gold catch leaves no hand to rattle" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let _ = call(mut s, "scene", "{\"metres\":298.24}")
+    s.g.rings.recall(1u32 << GOLDEN.to_u32())
+    s.f.dt = 0.1
+    s.g.ride.speed = 4.0
+    depart(mut s)
+    assert s.g.ride.at > 298.3
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.rack) == 0
+}
