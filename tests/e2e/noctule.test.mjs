@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { open, wait } from './browser.mjs';
+import { ask, haste, saved, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -111,6 +112,42 @@ test('a hunt can be flown to its end, and the best is kept', { timeout: 90_000 }
   assert.ok(Number(await page.evaluate(() => window.saved('hunt'))) > 0);
   const { draws, triangles } = await page.evaluate(() => window.drawn());
   assert.ok(draws > 10 && draws < 100 && triangles < 200_000, `${draws} draws, ${triangles} triangles`);
+  assert.deepEqual(errors, []);
+});
+
+test('Again keeps newly earned wings and leaves the last hunt’s echo behind', { timeout: 60_000 }, async (t) => {
+  const { page, errors, close } = await play('noctule', {
+    viewport: { width: WIDTH, height: HEIGHT }, saves: { learnt: '15', rung: '31' },
+  });
+  t.after(close);
+  const flight = (action) => ask(page, 'flight', { action, mode: 'hunt' });
+  const reach = () => page.evaluate((at) => window.app.x.env[at], abi.ENV_LAMP_REACH);
+  assert.match(await flight('status'), /Night book: 5 of 44/);
+  await flight('start');
+  await page.waitForFunction(() => window.ask('flight', { action: 'status' }).startsWith('Perched (Moth hunt)'));
+  await page.mouse.move(WIDTH / 2, HEIGHT / 2);
+  await haste(page, 4);
+  await page.keyboard.down('KeyW');
+  await page.keyboard.press('Space', { delay: wait(80) });
+  // Above the spires is the sixth entry, enough for Moonlight.
+  await page.waitForFunction(() => Object.entries(localStorage).some(([k, v]) => k.endsWith(':wings') && v === '1'));
+  await page.keyboard.up('KeyW');
+  await haste(page, 1);
+  assert.equal(await saved(page, 'deeds'), '16');
+  await page.keyboard.press('KeyE', { delay: wait(80) });
+  assert.ok(await reach() > 0);
+  await flight('end');
+  await page.waitForTimeout(wait(700));
+  await press(page, 0.5, 384 / HEIGHT); // Again
+  assert.match(await flight('status'), /^Perched \(Moth hunt\): 0 points, 90 seconds left\./);
+  assert.equal(await reach(), 0);
+  await page.keyboard.press('Space', { delay: wait(80) });
+  assert.match(await flight('status'), /^Flying \(Moth hunt\)/);
+  assert.ok(await reach() > 0, 'the new launch makes a fresh call');
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 30);
+  assert.match(await flight('status'), /Night book: 6 of 44/);
+  assert.equal(await saved(page, 'wings'), '1');
   assert.deepEqual(errors, []);
 });
 

@@ -129,6 +129,7 @@ pub struct Game {
     hawks: u32
     /// The flight a race is measured against: the best of one's own, or an old bat's.
     pub rival: Vec<math.Vec3>
+    rival_end: f32 = 0.0
     /// 1 when something struck, and fading: the edges of sight close in.
     flinch: f32
     walls: [Wall; 3]
@@ -215,12 +216,19 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
     let flat = f.mode == bxr.abi.MODE_FLAT
-    // The page around it may leave an order here, in the words an agent would use.
+    //+agent
+    // The poster tool leaves its order here on the developer's build.
     if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); do_as_told(mut g, mut w, order) } }
+    //-agent
     if g.wish is .Some(mode) { g.wish = .None; begin(mut g, mut w, mode) }
 
     g.arms.sitting = g.set.sitting
-    g.arms.thumbs = g.set.thumbs
+    // Putting down the controllers must not strand someone who normally flies by thumb.
+    let thumbs = g.set.thumbs && !flat && (g.tracker.hands[0].source == .Controller || g.tracker.hands[1].source == .Controller)
+    if g.arms.thumbs != thumbs {
+        g.arms.thumbs = thumbs
+        g.menu.show_start(mut w, flat, thumbs)
+    }
     let pointers = rays(g, f, actors)
     if flat { hang_menu(mut g, mut w, f) }
     let panel = flat && (g.menu.up() || g.menu.corner.hit(f.head.pos, pointers[1].dir).is_some())
@@ -250,7 +258,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     leap_when_dark(mut g, mut w, f, flat, dt)
 
     let facing = wrap(f.rig.yaw + g.arms.body)
-    let calling = if g.echo.age < 0.12 { 1.0f32 } else { 0.0 }
+    let calling = (1.0 - std.f32.smoothstep(0.0, 0.22, g.echo.age)) * g.call_light()
     g.wings.step(mut w, g.arms, f.head.pos, facing, unit(speed / 12.0) * unit(g.flight.hold), calling, if aloft { g.flight.below } else { 20.0 }, dt)
     // The owl hunts until the day comes, and the last moths fly in its first light.
     let dawn = if g.stage == .Over { g.dawn } else if g.stage != .Flying { 0.0f32 } else if g.mode == .Owl { unit(g.clock / DAWN) } else if g.mode == .Hunt && g.begun { 0.72 * unit(1.0 - g.clock / LAST_LIGHT) } else { 0.0 }
@@ -273,7 +281,7 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.device = f.mode
     g.blend = f.blend
     g.placed = false
-    g.menu.show_start(mut w, f.mode == bxr.abi.MODE_FLAT)
+    g.menu.show_start(mut w, f.mode == bxr.abi.MODE_FLAT, g.arms.thumbs)
     if first {
         recall(mut g, mut w)
         to_ledge(mut g, mut w)
@@ -341,8 +349,8 @@ priv fn take_off(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, up: bool, dt
         g.eager = 1.5
         if g.eager_beats < 2 && g.arms.by_arm { return }
         if g.menu.screens.screen == .Pause { set_paused(mut g, mut w, false); return }
-        g.mode = .Free
-        g.stage = .Flying
+        // The shortcut from results starts fresh on this roof.
+        ready(mut g, mut w, .Free)
         g.menu.open(mut w, .None)
         launch(mut g, mut w)
         return
@@ -434,6 +442,9 @@ pub fn call(mut g: Game, mut w: bxr.World, from: math.Vec3) {
     }
 }
 
+/// A quieter flash in calm flight, without changing how far the sound reaches.
+priv fn Game.call_light(g: Game) -> f32 { if g.set.comfort == 0 { 0.52 } else { 0.78 } }
+
 /// The ring runs out over the town. What it reaches lights up, and answers.
 priv fn ring_out(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     g.echo.age += dt
@@ -451,7 +462,7 @@ priv fn ring_out(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
         return
     }
     g.echo.reach = 3.0 + CALL_SPEED * t
-    let bright = 1.0 - std.f32.smoothstep(CALL_LIFE * 0.45, CALL_LIFE, t)
+    let bright = g.call_light() * (1.0 - std.f32.smoothstep(CALL_LIFE * 0.25, CALL_LIFE, t))
     w.env.lamp = bxr.Lamp { pos: g.echo.at, reach: g.echo.reach, color: CALL_COLORS[g.book.wear].scale(bright) }
     for i in 0..MOTHS {
         let m = g.prey.moths[i]
@@ -530,8 +541,9 @@ priv fn toll(mut g: Game, mut w: bxr.World, i: u64, gain: f32) {
 
 // ── The games ──────────────────────────────────────────────────────────────────────────────────
 
-/// Starts one: back to the ledge, where the first beat begins it.
-pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
+/// The things that last one flight. The town, the night book and the chosen wings last longer.
+@inline(never)
+priv fn ready(mut g: Game, mut w: bxr.World, mode: Mode) {
     g.mode = mode
     g.stage = .Flying
     g.paused = false
@@ -540,25 +552,50 @@ pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
     g.begun = false
     g.clock = if mode == .Hunt { HUNT } else { 0.0 }
     g.prey.reset()
+    g.feel.reset()
+    g.show.reset(mut w)
+    let (here, yaw) = (g.flight.pos, g.flight.heading)
+    g.flight.place(here, yaw)
+    g.echo = Echo {}
+    g.walls = [Wall {}; 3]
+    w.env.lamp = bxr.Lamp {}
+    g.wings.glow = 0.0
+    g.wings.low = 0.0
+    g.bell_rest = [0.0; 8]
+    g.flinch = 0.0
+    g.wings_due = 0.0
+    g.heart_due = 0.0
+    g.eager = 0.0
+    g.eager_beats = 0
     g.sips = 0
     for i in 0..g.bowls.empty.len() { g.bowls.empty[i] = 0.0 }
     g.owl = Owl {}
     g.gone = 0.0
     g.hawks = 0
     g.still = 0.0
+    g.lesson = 0.0
     g.taught = 99
+    g.words.hush(.Alarm)
+    g.words.shows = .Nothing
+    g.words.out = 0.0
+    g.words.up = 0.0
     g.words.beside(mut w, 0, "")
+}
+
+/// Starts one: back to the ledge, where the first beat begins it.
+pub fn begin(mut g: Game, mut w: bxr.World, mode: Mode) {
+    ready(mut g, mut w, mode)
     if mode == .Bells || mode == .River {
         g.run = Run.new(g.plan, if mode == .Bells { .Bells } else { .River })
         let own = g.ghosts[g.run.route.index()].len() > 1
         // Nobody flies their first race alone.
-        g.rival = if own { g.ghosts[g.run.route.index()].clone() } else { old_bat(g.run.rings, par(g.run.rings, pace(g.set.comfort.to_u64()).cruise, 2)) }
+        g.rival_end = if own { g.best[mode.index()].to_f32() * 0.1 } else { par(g.run.rings, pace(g.set.comfort.to_u64()).cruise, 2) }
+        g.rival = if own { g.ghosts[g.run.route.index()].clone() } else { old_bat(g.run.rings, g.rival_end) }
     }
-    g.words.hush(.Alarm)
     g.menu.open(mut w, .None)
     if g.device != bxr.abi.MODE_FLAT { g.arms.rest(0.5) }
     let ledge = g.plan.perches[0]
-    if g.flight.pos.sub(ledge.at).length() > 1.5 { g.leap = .Some(ledge) }
+    if g.leap is .Some(_) || g.flight.pos.sub(ledge.at).length() > 1.5 || wrap(g.flight.heading - ledge.yaw).abs() > 0.12 { g.leap = .Some(ledge) }
     play_music(mut g, mut w)
 }
 
@@ -659,7 +696,7 @@ fn play(mut g: Game, mut w: bxr.World, was: math.Vec3, now: math.Vec3, dt: f32) 
             let ring = g.run.rings[i]
             note(mut g)
             // How far ahead of the ghost, or behind it.
-            let split: Option<f32> = if i == 0 { .Some(0.0f32) } else { ghost_time(g.rival, ring.at, ring.way) }
+            let split: Option<f32> = if i == 0 { .Some(0.0f32) } else { ghost_time(g.rival, ring.at, ring.way, g.rival_end) }
             if split is .Some(then) {
                 let d = g.run.split - then
                 let tenths = (d.abs() * 10.0 + 0.5).to_u32()
@@ -895,14 +932,8 @@ pub fn finish(mut g: Game, mut w: bxr.World) {
 
 /// Back to the ledge and its menu.
 pub fn to_ledge(mut g: Game, mut w: bxr.World) {
+    ready(mut g, mut w, .Free)
     g.stage = .Ledge
-    g.mode = .Free
-    g.paused = false
-    g.perched = true
-    g.begun = false
-    g.clock = 0.0
-    g.owl = Owl {}
-    g.prey.reset()
     g.leap = .Some(g.plan.perches[0])
     g.menu.open(mut w, .Main)
     play_music(mut g, mut w)
@@ -954,7 +985,7 @@ fn recall(mut g: Game, mut w: bxr.World) {
         g.best[i] = w.saved_number(BEST_KEYS[i], 0)
     }
     for i in 0..2u64 { if w.saved(TRACE_KEYS[i]) is .Some(s) { g.ghosts[i] = unpack_trace(s) } }
-    g.bowls.found = w.saved_number("bowls", 0)
+    g.bowls.found = w.saved_number("bowls", 0) & ((1u32 << BOWLS.to_u32()) - 1)
     g.known = g.bowls.count()
     g.learnt = w.saved_number("learnt", 0)
     g.set.comfort = std.num.min(w.saved_number("comfort", 1), 2)
@@ -1026,14 +1057,14 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 priv fn draw(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     g.show.moths(mut w, g.plan, g.prey, eye, g.time)
     g.show.things(mut w, g.plan, g.bowls, g.time, dt)
-    g.show.pulse(mut w, g.echo.at.sub(v3(0.0, 0.12, 0.0)).add(g.flight.velocity.scale(g.echo.age)), g.echo.way, g.echo.age, CALL_COLORS[g.book.wear])
+    g.show.pulse(mut w, g.echo.at.sub(v3(0.0, 0.12, 0.0)), g.echo.way, g.echo.age, CALL_COLORS[g.book.wear].scale(g.call_light()))
     let racing = g.racing()
     g.show.course(mut w, g.run, racing, g.time)
     let ghost: Option<math.Vec3> = .None
     let ahead = math.Vec3.ZERO
     if racing && g.run.flying {
-        ghost = ghost_at(g.rival, g.run.time)
-        if ghost is .Some(p) && ghost_at(g.rival, g.run.time + 0.2) is .Some(q) { ahead = q.sub(p) }
+        ghost = ghost_at(g.rival, g.run.time, g.rival_end)
+        if ghost is .Some(p) && ghost_at(g.rival, g.run.time + 0.2, g.rival_end) is .Some(q) { ahead = q.sub(p) }
     }
     g.show.ghost(mut w, ghost, ahead, eye, g.time)
 }

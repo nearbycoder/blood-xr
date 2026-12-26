@@ -13,7 +13,7 @@ pub struct Show {
     ghost: bxr.Entity
     needle: bxr.Entity
     dial: bxr.Entity
-    /// The call itself, as it leaves the mouth: three hoops that widen on their way.
+    /// The call itself, three pairs of arcs that widen on their way.
     pulses: bxr.Batch
     bells: Vec<bxr.Entity>
     /// How far each bell swings.
@@ -85,23 +85,39 @@ priv fn winged_ring() -> bxr.geo.Mesh {
     m
 }
 
+/// The call leaves a gap above and below. Its sides taper away from the line of flight.
+priv fn echo_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] {
+        for k in 0..=20u64 {
+            let u = k.to_f32() * 0.1 - 1.0
+            let (sn, cs) = std.f32.sin_cos(1.06 * u)
+            let ray = v3(side * cs, sn, 0.0)
+            let wide = 0.014 * (1.0 - u * u)
+            let i = m.vertex(ray.scale(1.0 - wide), math.Vec3.Z, 0.5, 0.5)
+            let _ = m.vertex(ray.scale(1.0 + wide), math.Vec3.Z, 0.5, 0.5)
+            if k > 0 { m.triangle(i - 2, i - 1, i); m.triangle(i, i - 1, i + 1) }
+        }
+    }
+    m
+}
+
 /// `bat` is the shape of a bat, for the ghost.
 pub fn Show.new(mut w: bxr.World, plan: Plan, bat: bxr.MeshId) -> Show {
     let glow = bxr.abi.SHADE_GLOW
     let added = bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
     let wing = w.material(bxr.Material { shade: glow, flags: bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_MORPH, emissive: v3(1.5, 1.35, 1.05) })
-    let halo = w.material(bxr.Material { shade: glow, flags: added, emissive: math.Vec3.ONE, params: math.Vec4.new(0.0, 1.0, 14.0, 0.0) })
+    let halo = w.material(bxr.halo(math.Vec3.splat(0.40), 6.0))
     let lit = w.material(bxr.Material { shade: glow, flags: bxr.abi.MATF_TWO_SIDED, emissive: v3(4.2, 1.45, 0.20), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
     let faint = w.material(bxr.Material { shade: glow, flags: added, emissive: v3(0.55, 0.22, 0.05), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
-    let ball = w.mesh(bxr.geo.sphere(1.0, 14, 9))
     let hoop = w.mesh(bxr.geo.torus(1.0, 0.040, 40, 6))
     let away = v3(0.0, -80.0, 0.0)
     let moths = w.spawn_batch(w.mesh(moth_mesh()), wing, MOTHS + 1)
-    let halos = w.spawn_batch(ball, halo, LIGHTS)
+    let halos = w.spawn_batch(w.mesh(bxr.geo.soft_disc(0.5)), halo, LIGHTS)
     let rings: Vec<bxr.Entity> = []
     rings.push(w.spawn(w.mesh(winged_ring()), lit, away))
     for _ in 1..RINGS { rings.push(w.spawn(hoop, faint, away)) }
-    let pulses = w.spawn_batch(w.mesh(bxr.geo.torus(1.0, 0.011, 44, 4)), w.material(bxr.Material { shade: glow, flags: added, emissive: math.Vec3.splat(2.2), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) }), PULSES)
+    let pulses = w.spawn_batch(w.mesh(echo_mesh()), w.material(bxr.Material { shade: glow, flags: added | bxr.abi.MATF_TWO_SIDED, emissive: math.Vec3.splat(2.2), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) }), PULSES)
     let ghost_look = w.material(bxr.Material { shade: glow, flags: added | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_MORPH, emissive: v3(0.25, 0.75, 0.90) })
     let ghost = w.spawn(bat, ghost_look, away)
     let needle = w.spawn(w.mesh(needle_mesh()), w.material(bxr.Material { shade: glow, emissive: math.Vec3.splat(3.5), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) }), away)
@@ -125,6 +141,15 @@ pub fn Show.new(mut w: bxr.World, plan: Plan, bat: bxr.MeshId) -> Show {
     Show { moths, halos, rings, ghost, needle, dial, pulses, bells, swing: Vec.filled(n, 0.0), pools, dust, shine: [0.0; 17] }
 }
 
+/// A call can still be crossing the town when somebody chooses to start again.
+fn Show.reset(mut s: Show, mut w: bxr.World) {
+    s.shine = [0.0; 17]
+    let sizes = w.scales(s.pulses)
+    for i in 0..PULSES { sizes[i] = math.Vec3.ZERO }
+    // Longer than the last of the owl's feathers takes to fall.
+    s.dust.step(mut w, 3.0)
+}
+
 pub fn Show.moths(mut s: Show, mut w: bxr.World, plan: Plan, prey: Prey, eye: math.Vec3, time: f32) {
     let hawk = prey.hawk
     let at = w.positions(s.moths)
@@ -141,7 +166,8 @@ pub fn Show.moths(mut s: Show, mut w: bxr.World, plan: Plan, prey: Prey, eye: ma
         size[i] = math.Vec3.splat(if m.live { (if m.gold { 0.74 } else { 0.52 }) * m.grown * near } else { 0.0 })
     }
     let big = if hawk.live { unit(hawk.age * 1.5) } else { 0.0 }
-    size[MOTHS] = math.Vec3.splat(1.7 * big)
+    let away = hawk.at.sub(eye).length()
+    size[MOTHS] = math.Vec3.splat(smaller(1.7, 0.16 * away) * big)
     let beat = w.params(s.moths)
     for i in 0..=MOTHS { beat[i] = 0.5 + 0.5 * std.f32.sin(time * 26.0 + i.to_f32() * 1.9) }
     let tint = w.colors(s.moths)
@@ -155,14 +181,15 @@ pub fn Show.moths(mut s: Show, mut w: bxr.World, plan: Plan, prey: Prey, eye: ma
     let wide = w.scales(s.halos)
     for i in 0..MOTHS {
         let m = prey.moths[i]
-        // Far off, the light stays large enough to be found.
-        let r = (0.80 + 0.009 * m.at.sub(eye).length()) * (1.0 + 0.9 * std.f32.smoothstep(0.0, 1.2, m.lit))
-        wide[i] = math.Vec3.splat(if m.live { r * m.grown } else { 0.0 })
+        // Far off, the light stays large enough to be found. Close by, cap its angle at the eye.
+        let far = m.at.sub(eye).length()
+        let r = (0.80 + 0.009 * far) * (1.0 + 0.72 * std.f32.smoothstep(0.0, 1.2, m.lit))
+        wide[i] = math.Vec3.splat(if m.live { smaller(r, 0.15 * far) * m.grown } else { 0.0 })
     }
-    wide[MOTHS] = math.Vec3.splat((2.0 + 0.012 * hawk.at.sub(eye).length()) * big)
+    wide[MOTHS] = math.Vec3.splat(smaller(2.0 + 0.012 * away, 0.18 * away) * big)
     for i in 0..17u64 {
         let far = (if i < BOWLS { plan.bowls[i].at } else { plan.bells[i - BOWLS] }).sub(eye).length()
-        wide[MOTHS + 1 + i] = math.Vec3.splat(if s.shine[i] > 0.0 { 1.0 + 0.028 * far } else { 0.0 })
+        wide[MOTHS + 1 + i] = math.Vec3.splat(if s.shine[i] > 0.0 { smaller(1.0 + 0.028 * far, 0.20 * far) } else { 0.0 })
     }
     let light = w.colors(s.halos)
     for i in 0..MOTHS {
@@ -180,24 +207,30 @@ pub fn Show.moths(mut s: Show, mut w: bxr.World, plan: Plan, prey: Prey, eye: ma
     }
 }
 
-/// Sends the hoops of a call from `from` along `way`, `age` seconds after it.
+/// Each pair of arcs travels with the sound from the point at which the bat cried out.
 pub fn Show.pulse(mut s: Show, mut w: bxr.World, from: math.Vec3, way: math.Vec3, age: f32, color: math.Vec3) {
     // Gone, and already folded away.
     if age > PULSE_LIFE * 1.5 + 0.2 { return }
-    let q = math.Quat.from_rotation_arc(math.Vec3.Y, way)
+    let q = bxr.anim.look_rotation(way, math.Vec3.Y)
     let turn = w.rotations(s.pulses)
     for i in 0..PULSES { turn[i] = q }
     let at = w.positions(s.pulses)
-    for i in 0..PULSES { at[i] = from.add(way.scale(1.2 + 46.0 * larger(age - 0.10 * i.to_f32(), 0.0))) }
-    let size = w.scales(s.pulses)
+    let radius: [f32; 3] = [0.0; 3]
     for i in 0..PULSES {
         let t = age - 0.10 * i.to_f32()
-        let r = if t <= 0.0 || t >= PULSE_LIFE { 0.0 } else { 0.35 + 17.0 * t }
-        size[i] = v3(r, r * 0.5, r)
+        if t <= 0.0 || t >= PULSE_LIFE { continue }
+        let far = 3.0 + CALL_SPEED * t
+        // Open out as they travel, or the three draw right on top of each other.
+        let sine = 0.14 + 0.29 * t / PULSE_LIFE
+        at[i] = from.add(way.scale(far * std.f32.sqrt(1.0 - sine * sine)))
+        radius[i] = far * sine
     }
+    let size = w.scales(s.pulses)
+    for i in 0..PULSES { size[i] = math.Vec3.splat(radius[i]) }
     let light = w.colors(s.pulses)
     for i in 0..PULSES {
-        let b = 0.42 * unit(1.0 - (age - 0.10 * i.to_f32()) / PULSE_LIFE) * (1.0 - 0.25 * i.to_f32())
+        let t = age - 0.10 * i.to_f32()
+        let b = 0.29 * std.f32.smoothstep(0.0, 0.08, t) * unit(1.0 - t / PULSE_LIFE) * (1.0 - 0.28 * i.to_f32())
         light[i] = bxr.rgba(color.x * b, color.y * b, color.z * b, 1.0)
     }
 }
