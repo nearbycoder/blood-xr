@@ -1,0 +1,263 @@
+namespace slicer
+
+// Read what leaves the world, including the gain and whether it followed a blade or the listener.
+priv fn sound_count(p: Player, id: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if p.events[k] != bxr.abi.EVENT_SOUND || p.events[k + 1] != id { continue }
+        let gain = f32.from_bits(p.events[k + 2])
+        if gain <= 0.0 { continue }
+        let a = p.g.audio
+        if id >= bxr.abi.SND_USER {
+            let near = id != a.blades[0] && id != a.blades[1] && id != a.seam && id != a.miss
+            assert f32.from_bits(p.events[k + 4]).is_nan() == near
+            assert gain <= 1.35 && f32.from_bits(p.events[k + 3]) > 0.0
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn flush_audio(mut p: Player) {
+    p.w.finish(p.f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+priv fn music_request(p: Player) -> str {
+    for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if p.events[k] == bxr.abi.EVENT_MUSIC && p.events[k + 1] == 0 { return "stop" }
+        if p.events[k] != bxr.abi.EVENT_SONG { continue }
+        let bytes = [0u8; 128]
+        let n = p.w.copy_text(p.events[k + 1], mut bytes)
+        return std.text.from_utf8_lossy(bytes[0..n.to_u64()])
+    }
+    ""
+}
+
+test "sound follows each controller and the mouse through a single learning stroke" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        for h in 0..2u64 {
+            if mode == bxr.abi.MODE_FLAT && h == 0 { continue }
+            let p = practice(mode, h.to_u32())
+            let a = p.g.audio
+            let strikes: u32 = 0
+            let first: u32 = 0
+            for i in 0..94u64 {
+                across_seam(mut p, h, 0.58 * (i.to_f32() * DT - 1.0))
+                frame(mut p)
+                strikes += sound_count(p, a.blades[h])
+                first += sound_count(p, a.first)
+                assert sound_count(p, a.blades[1 - h]) == 0 && sound_count(p, a.miss) == 0
+            }
+            assert strikes == 1 && first == 1 && p.g.tally.cut == 1
+        }
+    }
+}
+
+test "sound of a clean seam needs the right blade and line, even on a short stroke" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    let clean = Cut { right_hand: true, slant: 0.14, off: -0.18, swing: 0.1 }
+    let cuts = [clean, Cut { slant: 0.8, ..clean }, Cut { off: 0.5, ..clean }, Cut { right_hand: false, ..clean }]
+    for i in 0..4u64 {
+        p.w.begin()
+        glass(p.g, mut p.w, 0, math.Vec3.NEG_Z, cuts[i], cuts[i].points().to_f32() * 0.01)
+        flush_audio(mut p)
+        assert sound_count(p, p.g.audio.blades[0]) == 1
+        assert sound_count(p, p.g.audio.seam) == if i == 0 { 1 } else { 0 }
+    }
+}
+
+test "sound of a missed vessel is one quiet drop with no praise" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    let missed: u32 = 0
+    for _ in 0..120u64 {
+        frame(mut p)
+        missed += sound_count(p, p.g.audio.miss)
+        assert sound_count(p, p.g.audio.first) == 0
+        if sound_count(p, p.g.audio.miss) == 1 {
+            assert sound_count(p, bxr.abi.SND_DROP) == 1 && p.g.mixed > 0.70
+        }
+    }
+    assert missed == 1 && p.g.tally.missed == 1
+}
+
+test "sound of the opening guide follows the pattern, with a caption even on mute" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        for muted in [false, true] {
+            let p = practice(mode, RIGHT)
+            p.g.coach = Coach {}
+            if muted { p.g.audio.voice = 0 }
+            frame(mut p)
+            let a = p.g.audio
+            assert p.g.shout_age < p.g.shout_life && p.g.shout.block.width > 0.0
+            assert sound_count(p, if p.g.one { a.single } else { a.pair }) == if muted { 0 } else { 1 }
+            assert sound_count(p, if p.g.one { a.pair } else { a.single }) == 0
+            assert (p.g.mixed == 1.0) == muted
+            for _ in 0..165u64 {
+                frame(mut p)
+                assert sound_count(p, a.single) + sound_count(p, a.pair) == 0
+            }
+            assert p.g.mixed == 1.0
+        }
+    }
+}
+
+priv fn strike_for_score(mut p: Player, fits: bool) {
+    let note = p.g.notes[0]
+    let c = Cut { slant: 0.0, off: 0.0, swing: 0.6, right_hand: fits }
+    p.w.begin()
+    reward(mut p.g, mut p.w, c, note, math.Vec3.NEG_Z, math.Vec3.X, 1)
+    flush_audio(mut p)
+}
+
+test "sound of a first cut and an earned eight comes once even when a streak is rebuilt" {
+    let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+    let a = p.g.audio
+    for row in 0..2u64 {
+        strike_for_score(mut p, false)
+        assert sound_count(p, a.first) + sound_count(p, a.eight) == 0
+        for i in 0..9u64 {
+            p.g.time += 0.45
+            strike_for_score(mut p, true)
+            assert sound_count(p, a.first) == if row == 0 && i == 0 { 1 } else { 0 }
+            assert sound_count(p, a.eight) == if row == 0 && i == 7 { 1 } else { 0 }
+        }
+        assert p.g.tally.times() == 2
+    }
+    // Starting again while the guide is still talking cannot stack another remark or queue it.
+    p.w.begin()
+    guide(mut p.g, mut p.w, a.pair, 2.1)
+    guide(mut p.g, mut p.w, a.first, 1.25)
+    flush_audio(mut p)
+    assert sound_count(p, a.pair) == 1 && sound_count(p, a.first) == 0
+}
+
+test "sound on results chooses one verdict, with Vespers only for a finished song" {
+    for i in 0..4u64 {
+        let p = practice(bxr.abi.MODE_VR, RIGHT)
+        let a = p.g.audio
+        p.g.out = i == 3
+        p.g.before = if i == 0 { 0 } else { 100 }
+        p.g.best[1] = p.g.before
+        p.g.tally = Tally { score: 500, cut: 6, longest: if i == 2 { 6 } else { 4 } }
+        p.w.begin()
+        finish(mut p.g, mut p.w)
+        flush_audio(mut p)
+        let verdicts = [a.complete, a.best, a.full, a.out]
+        for j in 0..4u64 { assert sound_count(p, verdicts[j]) == if i == j { 1 } else { 0 } }
+        assert music_request(p) == if p.g.out { "stop" } else { "sounds/vespers.ogg" }
+        assert p.g.stage == .Results && !p.g.late && p.g.preview_in == 0.0
+        let was = p.g.track.file.clone()
+        let last = p.g.clock.beat
+        for j in 0..1020u64 {
+            let beat = -0.5 + j.to_f32() * DT * 2.0
+            p.f.beat = if p.g.out || beat >= 24.0 { bxr.abi.NO_BEAT } else { beat }
+            frame(mut p)
+            if p.f.beat != bxr.abi.NO_BEAT { assert p.g.mood.beat == p.f.beat }
+            assert p.g.clock.beat == last
+            assert music_request(p) == "" && p.g.track.file == was
+        }
+        p.w.begin()
+        play(mut p.g, mut p.w, p.f)
+        flush_audio(mut p)
+        assert music_request(p) == was && p.g.wait == 0.0
+        p.f.beat = 12.0
+        frame(mut p)
+        assert p.g.clock.beat < 0.0 && p.g.tally.cut == 0
+    }
+}
+
+test "sound of the results cancels a late download and returns to the selected preview" {
+    let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+    let song = p.g.track.file.clone()
+    p.w.begin()
+    finish(mut p.g, mut p.w)
+    flush_audio(mut p)
+    assert music_request(p) == "sounds/vespers.ogg"
+    let stops: u32 = 0
+    for _ in 0..300u64 {
+        frame(mut p)
+        if music_request(p) == "stop" { stops += 1 } else { assert music_request(p) == "" }
+    }
+    assert stops == 1
+    p.w.begin()
+    to_songs(mut p.g, mut p.w)
+    flush_audio(mut p)
+    assert music_request(p) == "stop"
+    let previews: u32 = 0
+    for _ in 0..60u64 { frame(mut p); if music_request(p) == song { previews += 1 } }
+    assert previews == 1
+}
+
+test "sound sliders follow a controller and survive another visit" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 60)
+    assert push(mut p, .Settings) && push(mut p, .Sound)
+    assert p.g.audio.adjusting && p.g.menu.items.len() == 5
+    for act in [Act.Music, .Voice, .Effects] { assert push(mut p, act, 10) }
+    assert p.g.audio.music == 5 && p.g.audio.voice == 5 && p.g.audio.effects == 5
+    assert p.g.music() == 0.25 && p.g.effects() == 0.25 && p.g.volume == 8
+    p.g.menu.focus = 2
+    p.f.hands[1].stick = math.Vec2.new(-1.0, 0.0)
+    wait(mut p, 70)
+    assert p.g.audio.voice == 0 && p.g.audio.music == 5 && p.g.menu.focus == 2
+    p.f.hands[1].stick = math.Vec2.ZERO
+    assert push(mut p, .Back) && p.g.stage == .Settings && !p.g.audio.adjusting
+    assert push(mut p, .Back) && p.g.stage == .Menu
+    let q = player(bxr.abi.MODE_FLAT, 1.6)
+    for k in ["voice", "music", "effects"] { q.w.restore(k, p.w.saved(k) ?? "") }
+    wait(mut q, 2)
+    assert q.g.audio.voice == 0 && q.g.audio.music == 5 && q.g.audio.effects == 5
+}
+
+test "sound slider release over the next row keeps the last drag value" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    frame(mut p)
+    point(mut p, math.Vec3.new(0.1, 1.0, -1.6))
+    wait(mut p, 4)
+    assert push(mut p, .Settings) && push(mut p, .Sound)
+    wait(mut p, 30)
+    let .Some(music) = p.g.menu.place_of(.Music, 10) else { assert false; return }
+    let .Some(effects) = p.g.menu.place_of(.Effects, 10) else { assert false; return }
+    point(mut p, music)
+    trigger(mut p, true)
+    wait(mut p, 4)
+    assert p.g.audio.music == 5
+    point(mut p, music.sub(math.Vec3.new(0.40, 0.0, 0.0)))
+    wait(mut p, 4)
+    assert p.g.audio.music == 0
+    trigger(mut p, false)
+    point(mut p, effects)
+    frame(mut p)
+    assert p.g.audio.music == 0 && p.g.audio.effects == 10
+}
+
+test "sound mutes never turn off scoring, the beat clock or haptics" {
+    for master in [false, true] {
+        let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+        if master { p.g.volume = 0 }
+        else { p.g.audio.music = 0; p.g.audio.effects = 0; p.g.audio.voice = 0 }
+        strike_for_score(mut p, true)
+        assert p.g.tally.combo == 1 && p.g.tally.score > 0
+        let haptic = false
+        for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = i * bxr.abi.EVENT_STRIDE
+            if p.events[k] == bxr.abi.EVENT_SOUND { assert f32.from_bits(p.events[k + 2]) == 0.0 }
+            if p.events[k] == bxr.abi.EVENT_HAPTIC { haptic = true }
+        }
+        assert haptic
+        p.w.begin()
+        finish(mut p.g, mut p.w)
+        flush_audio(mut p)
+        assert music_request(p) == "stop"
+        p.w.begin()
+        play(mut p.g, mut p.w, p.f)
+        flush_audio(mut p)
+        assert music_request(p) == p.g.track.file
+        for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = i * bxr.abi.EVENT_STRIDE
+            if p.events[k] == bxr.abi.EVENT_SONG { assert f32.from_bits(p.events[k + 4]) == 0.0 }
+        }
+    }
+}

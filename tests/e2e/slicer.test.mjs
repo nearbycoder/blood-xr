@@ -11,6 +11,8 @@ import { fingers } from './play-kit.mjs';
 mkdirSync('dist/shots', { recursive: true });
 
 const songs = JSON.parse(readFileSync('demos/slicer/songs/charts.json', 'utf8'));
+// The results instrumental uses the song player, not one of the short cues.
+const clips = ['red', 'gold', 'seam', 'miss', 'seam-guide', 'hands-guide', 'first-cut', 'eight', 'complete', 'best', 'full', 'out'];
 const PLANE = 1.6; // metres ahead that shapes are on their beat, on a page
 const SPEED = 6;
 const WIDTH = 1280;
@@ -86,12 +88,51 @@ async function listen(page) {
     };
     window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
     window.heard = {};
+    window.played = [];
+    window.sounds = Object.fromEntries([...x.loads]
+      .filter(([key]) => key.startsWith(`${abi.LOAD_SOUND} `))
+      .map(([key, url]) => [key.split(' ')[1], url.split('/').pop().split('.')[0]]));
     const { play } = app.audio;
     app.audio.play = function (id, ...rest) {
       window.heard[id] = (window.heard[id] ?? 0) + 1;
-      return play.call(this, id, ...rest);
+      const ok = play.call(this, id, ...rest);
+      if (ok && id >= abi.SND_USER) window.played.push({ name: window.sounds[id], at: this.now(), gain: rest[0], near: rest[2] === undefined });
+      return ok;
     };
+    window.times = (name) => window.played.filter((s) => s.name === name).length;
   }, { ...abi });
+}
+
+/** Observe the existing mixer at its output and the actual start and stop times of longer sources. */
+async function watchOutput(page) {
+  await page.evaluate(() => {
+    window.musicStarts = [];
+    const { start } = AudioBufferSourceNode.prototype;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.buffer?.duration > 5) {
+        const entry = { duration: this.buffer.duration, from: args[0], until: null };
+        window.musicStarts.push(entry);
+        this.addEventListener('ended', () => { entry.until = this.context.currentTime; });
+      }
+      return start.apply(this, args);
+    };
+    const { connect } = AudioNode.prototype;
+    AudioNode.prototype.connect = function (to, ...rest) {
+      if (to === this.context.destination && this.context instanceof AudioContext) {
+        const meter = new AnalyserNode(this.context, { fftSize: 4096 });
+        connect.call(this, meter);
+        const data = new Float32Array(meter.fftSize);
+        window.peak = () => {
+          meter.getFloatTimeDomainData(data);
+          let peak = 0;
+          for (const v of data) peak = Math.max(peak, Math.abs(v));
+          return peak;
+        };
+        AudioNode.prototype.connect = connect;
+      }
+      return connect.call(this, to, ...rest);
+    };
+  });
 }
 
 const screen = (page) => page.evaluate(() => window.screenNow());
@@ -203,11 +244,13 @@ const wave = (page, kind, lift, roll = 0) => page.evaluate(([kind, lift, roll]) 
 
 test('a visitor plays a whole song with the mouse, in time with it', { timeout: 300_000 }, async (t) => {
   const { page, errors } = await visit(t);
+  await watchOutput(page);
 
   // Untouched, it shows itself: shapes come and the blades cut them.
   await page.waitForTimeout(3600);
   await shot(page, 'title');
   await page.waitForFunction((slice) => window.heard[slice] >= 2, abi.SND_SLICE);
+  assert.ok(await page.evaluate(() => !app.audio.context && !played.length && !musicStarts.length));
 
   // The first click only wakes it. Then it is Play, a song, and Play.
   await click(page, 0.5, 0.5);
@@ -250,7 +293,15 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
 
   const heard = await page.evaluate(() => window.heard);
   const best = Number(await page.evaluate((key) => window.saved(key), `best ${song.file} 1`));
+  const events = await page.evaluate(() => window.played);
+  const lines = events.filter((s) => s.near).map((s) => s.name);
+  assert.deepEqual(lines.slice(0, 3), ['seam-guide', 'first-cut', 'eight']);
+  assert.equal(lines.length, 4);
+  assert.ok(['complete', 'full'].includes(lines[3]));
+  assert.equal(events.filter((s) => s.name === 'gold').length, heard[abi.SND_SLICE]);
+  assert.ok(events.some((s) => s.name === 'seam' && !s.near));
   await page.waitForTimeout(1600);
+  await page.waitForFunction(() => musicStarts.some((s) => s.duration === 12) && window.peak() > 0.01);
   await shot(page, 'result');
   assert.equal((await screen(page)).screen, 'results');
   assert.ok(heard[abi.SND_SLICE] > 80, `cut ${heard[abi.SND_SLICE]}`);
@@ -272,6 +323,12 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   // Another round of the same song starts from the result.
   await key(page, 'Space');
   await page.waitForFunction(() => window.look().beat < 0 && window.look().beat > -20, null, { timeout: 20_000 });
+  await page.waitForFunction(() => musicStarts.find((s) => s.duration === 12).until !== null);
+  const starts = await page.evaluate(() => window.musicStarts);
+  assert.equal(starts.filter((s) => s.duration === 12).length, 1);
+  assert.equal(starts.filter((s) => s.until === null).length, 1);
+  assert.ok(starts.at(-2).until <= starts.at(-1).from, 'the cue ended before the fresh chart');
+  assert.equal(await page.evaluate(() => window.saved('song')), song.file);
   assert.deepEqual(errors, []);
 });
 
@@ -441,6 +498,109 @@ test('settings are kept for the next visit', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+test('sound files decode cleanly and only the selected channels reach the output', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  assert.deepEqual(await page.evaluate(() => Object.values(sounds).sort()), [...clips].sort());
+  assert.ok(await page.evaluate(() => !performance.getEntriesByType('resource').some((r) => r.name.endsWith('/vespers.ogg'))));
+  const levels = await page.evaluate(async (files) => {
+    const decoder = new OfflineAudioContext(2, 1, 48000);
+    const rows = [];
+    for (const name of files) {
+      const r = await fetch(`sounds/${name}.ogg`);
+      const bytes = await r.arrayBuffer();
+      const size = bytes.byteLength;
+      const clip = await decoder.decodeAudioData(bytes);
+      const a = clip.getChannelData(0);
+      let peak = 0, energy = 0;
+      for (const v of a) { peak = Math.max(peak, Math.abs(v)); energy += v * v; }
+      rows.push({ name, size, seconds: clip.duration, channels: clip.numberOfChannels, peak, rms: Math.sqrt(energy / a.length) });
+    }
+    return rows;
+  }, [...clips, 'vespers']);
+  for (const { name, seconds, channels, peak, rms } of levels) {
+    assert.equal(channels, name === 'vespers' ? 2 : 1, name);
+    assert.ok(name === 'vespers' ? seconds === 12 : seconds > 0.1 && seconds < 2, name);
+    assert.ok(peak < 0.9 && rms > 0.02 && rms < 0.21, `${name} peak ${peak}, RMS ${rms}`);
+  }
+  t.diagnostic(`${levels.length} decoded clips, ${levels.reduce((n, l) => n + l.size, 0)} bytes`);
+  await watchOutput(page);
+  assert.ok(await page.evaluate(() => !app.audio.context));
+  await click(page, 0.5, 0.5);
+  await press(page, 'settings');
+  await press(page, 'sound');
+  await page.waitForFunction(() => window.peak?.() > 0.02);
+  const mute = async (act) => {
+    const { x, y } = await find(page, act, 10);
+    await page.mouse.move(x * WIDTH, y * HEIGHT);
+    await page.mouse.down();
+    await frames(page, 5);
+    // The middle changed the value. The slider must still belong to this press.
+    await page.mouse.move(WIDTH * 0.46, y * HEIGHT);
+    await frames(page, 5);
+    await page.mouse.up();
+    await find(page, act, 0);
+  };
+  await mute('music');
+  await mute('effects');
+  await page.waitForFunction(() => window.peak() < 0.0001);
+  await shot(page, 'sound');
+  await page.reload();
+  await listen(page);
+  await watchOutput(page);
+  await click(page, 0.5, 0.5);
+  await press(page, 'settings');
+  await press(page, 'sound');
+  await find(page, 'music', 0);
+  await find(page, 'effects', 0);
+  await find(page, 'voice', 10);
+  // Focus starts at master volume, then moves one slider at a time.
+  for (const keyName of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowLeft']) await key(page, keyName);
+  await find(page, 'voice', 8);
+  await key(page, 'Escape');
+  await find(page, 'sound');
+  await key(page, 'Escape');
+  await press(page, 'songs');
+  await page.waitForFunction(() => window.look().beat > 0);
+  assert.ok(await page.evaluate(() => window.peak() < 0.0001 && app.audio.running));
+  // The already decoded preview becomes the chart, even with the network gone.
+  // Chrome can ask again for the tab icon after a reload, outside the game's loader.
+  await page.route('**/assets/icon.svg', (r) => r.fulfill({ path: 'assets/icon.svg' }));
+  await page.context().setOffline(true);
+  await press(page, 'play');
+  await page.waitForFunction(() => times('seam-guide') === 1 && window.peak() > 0.03);
+  const voice = await page.evaluate(() => played.find((s) => s.near));
+  assert.ok(Math.abs(voice.gain - 0.85 * 0.64) < 0.001);
+  await page.waitForFunction(() => window.look().beat > 2 && window.look().seen.length);
+  assert.ok(await page.evaluate(() => window.peak() < 0.0001 && played.length === 1));
+  assert.deepEqual(errors, []);
+});
+
+test('a late blade sample and guide do not replay after a missed download window', { timeout: 90_000 }, async (t) => {
+  const gate = Promise.withResolvers();
+  t.after(gate.resolve);
+  const { page, errors } = await visit(t, {
+    before: (page) => page.route(/\/sounds\/(gold|first-cut)\.ogg$/, async (r) => { await gate.promise; await r.continue(); }),
+  });
+  await click(page, 0.5, 0.5);
+  await press(page, 'songs');
+  await press(page, 'play');
+  await arrives(page, 'playing');
+  const strike = async () => {
+    const shape = await page.waitForFunction(() => window.look().seen.find((s) => s.depth > 2.1 && s.depth < 2.6));
+    await swingAt(page, await shape.jsonValue());
+  };
+  for (let i = 0; i < 4 && !(await page.evaluate(() => heard[Object.keys(sounds).find((id) => sounds[id] === 'first-cut')])); i++) await strike();
+  assert.match(await score(page), /cut [1-9]/);
+  assert.ok(await page.evaluate((id) => heard[id] > 0 && !times('gold') && !times('first-cut'), abi.SND_SLICE));
+  gate.resolve();
+  await page.waitForFunction(() => performance.getEntriesByType('resource').some((r) => r.name.endsWith('/first-cut.ogg')));
+  await page.waitForTimeout(wait(700));
+  assert.equal(await page.evaluate(() => times('gold') + times('first-cut')), 0);
+  for (let i = 0; i < 4 && !await page.evaluate(() => times('gold')); i++) await strike();
+  assert.ok(await page.evaluate(() => times('gold') > 0 && !times('first-cut')));
+  assert.deepEqual(errors, []);
+});
+
 test('a finger cuts in portrait and a swipe back through pause is not a tap', { timeout: 90_000 }, async (t) => {
   const viewport = { width: 390, height: 844 };
   const { page, errors } = await visit(t, { viewport });
@@ -471,6 +631,7 @@ test('a finger cuts in portrait and a swipe back through pause is not a tap', { 
     if (await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE)) break;
   }
   assert.ok(await page.evaluate((id) => window.heard[id] > 0, abi.SND_SLICE));
+  assert.ok(await page.evaluate(() => times('gold') > 0 && times('first-cut') === 1 && times('seam-guide') === 1));
   const pause = at(await find(page, 'pause'));
   await touch('touchStart', [pause]);
   await frames(page, 6);
@@ -501,6 +662,8 @@ test('in a headset both controllers point in the menus and have a blade in a son
   await arrives(page, 'playing');
   await wave(page, 'controllers', 0.02);
   await page.waitForFunction((slice) => window.heard[slice] >= 4, abi.SND_SLICE, { timeout: 60_000 });
+  await page.waitForFunction(() => times('red') && times('gold'));
+  assert.ok(await page.evaluate(() => times('hands-guide') === 1 && times('seam-guide') === 0));
   await shot(page, 'xr');
   // B stops it, in the middle of a swing.
   await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 1));
@@ -524,6 +687,7 @@ test('in a headset both controllers point in the menus and have a blade in a son
   await page.evaluate(() => headset.controllers.right.updateButtonValue('b-button', 1));
   await arrives(page, 'playing');
   await page.waitForFunction(([id, n]) => window.heard[id] > n, [abi.SND_SLICE, cuts]);
+  assert.equal(await page.evaluate(() => times('hands-guide')), 1, 'no second opening on XR re-entry');
   assert.deepEqual(errors, []);
 });
 

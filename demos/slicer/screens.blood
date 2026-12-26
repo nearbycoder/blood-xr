@@ -72,7 +72,7 @@ fn compose_screen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     match g.stage {
         .Menu => if g.resting { invite(mut g, mut w, s) } else { main_menu(mut g, mut w, s) }
         .How => how_to(mut g, mut w, s)
-        .Settings => settings(mut g, mut w, s)
+        .Settings => if g.audio.adjusting { sound_settings(mut g, mut w, s) } else { settings(mut g, mut w, s) }
         .Songs => songs(mut g, mut w, s)
         .Playing => if s.flat { pause_corner(mut g, s) }
         .Paused => pause_menu(mut g, mut w, s)
@@ -161,7 +161,29 @@ priv fn settings(mut g: Game, mut w: bxr.World, s: Space) {
     let _ = g.menu.say(mut w, if ms > 0 { "+$ms ms" } else { "$ms ms" }, EDGE - 0.163, y, words(BODY, BONE))
     press(mut g, mut w, "-", 0.030, Item { x: EDGE - 0.280, y, w: 0.022, h: 0.040, kind: .Button, act: .Timing, arg: 0 })
     press(mut g, mut w, "+", 0.030, Item { x: EDGE - 0.046, y, w: 0.022, h: 0.040, kind: .Button, act: .Timing, arg: 1 })
-    press(mut g, mut w, "Back", BODY, Item { x: 0.0, y: -top + 0.072, w: 0.12, h: 0.042, kind: .Button, act: .Back })
+    press(mut g, mut w, "Back", BODY, Item { x: -0.16, y: -top + 0.072, w: 0.11, h: 0.042, kind: .Button, act: .Back })
+    press(mut g, mut w, "Sound", BODY, Item { x: 0.16, y: -top + 0.072, w: 0.11, h: 0.042, kind: .Button, act: .Sound })
+}
+
+priv fn sound_settings(mut g: Game, mut w: bxr.World, s: Space) {
+    let k = s.fit(0.98, 0.96, 1.5)
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, if s.flat { -0.06 * k } else { -0.10 }), w: 0.94, h: 0.79, scale: k })
+    let _ = g.menu.say(mut w, "Sound", 0.0, 0.327, words(BIG, GILT))
+    let names = ["Volume", "Music", "Guide voice", "Effects"]
+    let notes = ["All sound in Kerf", "Songs and previews", "Hints and results", "Blades and menus"]
+    let actions = [Act.Volume, .Music, .Voice, .Effects]
+    let levels = [g.volume, g.audio.music, g.audio.voice, g.audio.effects]
+    let left = bxr.ui.TextStyle { size: 0.025, color: BONE, align: .Left, anchor: .Middle }
+    for i in 0..4u64 {
+        let y = 0.205 - ROW_PITCH * i.to_f32()
+        let level = levels[i]
+        let _ = g.menu.say(mut w, names[i], -EDGE, y + 0.018, left)
+        let _ = g.menu.say(mut w, notes[i], -EDGE, y - 0.024, bxr.ui.TextStyle { size: SMALL, color: DIM, ..left })
+        let _ = g.menu.say(mut w, if level == 0 { "Off" } else { "$level / 10" }, -0.095, y, words(BODY, GILT))
+        g.menu.add(Item { x: EDGE - 0.20, y, w: 0.20, h: 0.042, kind: .Slider, act: actions[i], arg: level })
+    }
+    let _ = g.menu.say(mut w, "Slide all the way left to mute", 0.0, -0.223, words(SMALL, DIM))
+    press(mut g, mut w, "Back", BODY, Item { x: 0.0, y: -0.311, w: 0.12, h: 0.042, kind: .Button, act: .Back })
 }
 
 /// A drop that goes from side to side and lands with every beat, by the same clock as the shapes. Whoever
@@ -169,6 +191,7 @@ priv fn settings(mut g: Game, mut w: bxr.World, s: Space) {
 priv fn settings_alive(mut g: Game, mut w: bxr.World) {
     let half = g.menu.leaves[0].h * 0.5
     g.menu.rule(mut w, 0, 0.0, half - 0.115, EDGE)
+    if g.audio.adjusting { return }
     let y = half - 0.190 - ROW_PITCH * 5.0 - 0.090
     let beat = std.f32.rem_euclid(g.clock.beat, 2.0)
     let u = beat - std.f32.floor(beat)
@@ -362,7 +385,8 @@ priv fn results(mut g: Game, mut w: bxr.World, s: Space) {
     let top = lh * 0.5
     let pace = match g.level { .Gentle => "gentle", .Usual => "usual", .Busy => "busy" }
     let _ = g.menu.say(mut w, g.track.title, 0.0, top - 0.060, words(0.030, GILT))
-    let _ = g.menu.say(mut w, "${g.track.genre}, $pace pace", 0.0, top - 0.110, words(SMALL, DIM))
+    let subtitle = if g.verdict_line() == g.audio.complete { "Song complete   ·   $pace pace" } else { "${g.track.genre}, $pace pace" }
+    let _ = g.menu.say(mut w, subtitle, 0.0, top - 0.110, words(SMALL, DIM))
     // The grade in a ring, and what it was for beside it, or under it on a narrow page.
     let ring = if s.slim { math.Vec2.new(0.0, top - 0.300) } else { math.Vec2.new(-0.275, 0.045) }
     g.pips = ring
@@ -444,6 +468,14 @@ fn go(mut g: Game, mut w: bxr.World, to: Stage) -> bool {
     if !g.stage.leads(to) { return false }
     // What was shown there isn't left hanging about.
     if g.stage == .How { ground(mut g, mut w) }
+    if g.stage == .Results {
+        // Play replaces the cue itself. On Songs the preview waits for the selection to settle.
+        if to == .Songs { w.stop_music() }
+        g.audio.waiting = 0.0
+        g.heard = NO_TRACK
+        g.deaf = 0.15
+    }
+    g.audio.adjusting = false
     g.stage = to
     g.asking = .Nothing
     g.idle = 0.0
@@ -475,7 +507,7 @@ fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
         g.late = false
         g.away = 0.0
         g.count_in = 0.0
-        w.sound(bxr.abi.SND_DROP, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.25 * g.loud(), 0.7)
+        w.sound(bxr.abi.SND_DROP, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.25 * g.effects(), 0.7)
         return
     }
     if !go(mut g, mut w, .Counting) { return }
@@ -496,7 +528,7 @@ priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
         let target = std.f32.max(g.count_from - REWIND / g.clock.spb, std.f32.min(g.count_from, -g.track.run_up()))
         g.clock.beat = g.count_at + (target - g.count_at) * bxr.anim.ease(.InOutSine, u)
     }
-    if now != was && now > 0.0 { w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.5 * g.loud(), 0.8) }
+    if now != was && now > 0.0 { w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.5 * g.effects(), 0.8) }
     if g.count_in > 0.0 || !go(mut g, mut w, .Playing) { return }
     g.lyrics.seek(mut w, g.clock.beat)
     if over { return }
@@ -506,7 +538,7 @@ priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
     if g.sounding { g.wait = 0.0 } else { g.late = true }
     g.mixed = 1.0
     // The song itself is as much further on as the shapes are kept back.
-    w.song(g.track.file, g.track.bpm, g.track.offset, VOLUME * g.loud(), g.clock.beat + g.clock.timing.to_f32() * 0.001 / g.clock.spb)
+    w.song(g.track.file, g.track.bpm, g.track.offset, VOLUME * g.music(), g.clock.beat + g.clock.timing.to_f32() * 0.001 / g.clock.spb)
 }
 
 /// Whether somebody asked for the pause menu: B on the right controller, X on the left, an open palm held
@@ -588,7 +620,7 @@ priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.int
 
     let rays = rays_of(g, f, actors)
     let songs = g.stage == .Songs
-    let cues = bxr.interact.Cues { gain: g.loud(), haptic: !flat, sound: g.stage != .Playing }
+    let cues = bxr.interact.Cues { gain: g.effects(), haptic: !flat, sound: g.stage != .Playing }
     // A page can change its shape, and somebody in a headset can sit down.
     let shape = (f.half_view().0 * 1000.0).to_u32() + f.device * 100_000
     if shape != g.shape || (g.eye - g.menu_eye).abs() > 0.12 { g.menu.dirty = true }
@@ -628,6 +660,11 @@ priv fn draw_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, rays: [Ray;
 
 /// Escape, B and X go back one screen.
 priv fn go_back(mut g: Game, mut w: bxr.World) {
+    if g.audio.adjusting {
+        g.audio.adjusting = false
+        g.menu.turn_over()
+        return
+    }
     if g.stage == .Paused {
         if g.asking != .Nothing { ask(mut g, .Nothing) } else { set_paused(mut g, mut w, false) }
         return
@@ -687,8 +724,9 @@ priv fn steer(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.in
         } else {
             let slider = g.menu.focus < g.menu.items.len() && g.menu.items[g.menu.focus].kind == .Slider
             if slider && push.x != 0.0 {
-                let now = g.volume.to_i64() + if push.x > 0.0 { 1 } else { -1 }
-                set_volume(mut g, mut w, std.num.min(std.num.max(now, 0), 10).to_u64())
+                let item = g.menu.items[g.menu.focus]
+                let now = item.arg.to_i64() + if push.x > 0.0 { 1 } else { -1 }
+                set_volume(mut g, mut w, item.act, std.num.min(std.num.max(now, 0), 10).to_u64())
             } else if fresh { g.menu.nudge(push.x, push.y) }
         }
     }
@@ -697,7 +735,7 @@ priv fn steer(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.in
         if at >= g.menu.items.len() { return }
         let i = g.menu.items[at]
         if i.kind == .Slider { return }
-        w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.4 * g.loud(), 1.0)
+        w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.4 * g.effects(), 1.0)
         do_act(mut g, mut w, f, i.act, i.arg)
     }
 }
@@ -725,7 +763,8 @@ priv fn do_act(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act, arg:
         .Words => set_words(mut g, mut w, arg == 0)
         .Calm => set_calm(mut g, mut w, arg == 0)
         .Risk => set_risk(mut g, mut w, arg == 0)
-        .Volume => set_volume(mut g, mut w, arg)
+        .Sound => { g.audio.adjusting = true; g.menu.turn_over() }
+        .Volume | .Music | .Voice | .Effects => set_volume(mut g, mut w, act, arg)
         .Timing => {
             set_timing(mut g, mut w, g.clock.timing + if arg == 0 { -10 } else { 10 })
             g.menu.dirty = true
@@ -775,15 +814,24 @@ fn set_risk(mut g: Game, mut w: bxr.World, on: bool) {
     g.menu.dirty = true
 }
 
-/// How loud everything is, in tenths.
-fn set_volume(mut g: Game, mut w: bxr.World, to: u64) {
-    if g.volume == to { return }
-    g.volume = to
+/// The master and each part of the mix, in tenths.
+fn set_volume(mut g: Game, mut w: bxr.World, act: Act, to: u64) {
+    match act {
+        .Volume => { if g.volume == to { return }; g.volume = to }
+        .Music => { if g.audio.music == to { return }; g.audio.music = to }
+        .Voice => { if g.audio.voice == to { return }; g.audio.voice = to }
+        .Effects => { if g.audio.effects == to { return }; g.audio.effects = to }
+        _ => return
+    }
     // Nothing saved reads as 0, so this is one more than it says.
     let n = to + 1
-    w.save("volume", "$n")
-    w.music_volume((if g.stage.in_song() { VOLUME * g.mixed } else { QUIETER }) * g.loud())
-    w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.35 * g.loud(), 0.9 + 0.04 * to.to_f32())
+    w.save(act.name(), "$n")
+    if act == .Music || act == .Volume {
+        w.music_volume((if g.stage.in_song() { VOLUME * g.mixed } else { QUIETER }) * g.music())
+    }
+    if act == .Effects || act == .Volume {
+        w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.35 * g.effects(), 0.9 + 0.04 * to.to_f32())
+    }
     g.menu.dirty = true
 }
 
