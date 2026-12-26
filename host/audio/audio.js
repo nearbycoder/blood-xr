@@ -68,7 +68,8 @@ class AudioEngine {
 
   /** Keeps a sound file, given as its bytes or a URL, under an id from `SND_USER` up. Works before `resume`. */
   async load(id, source) {
-    const turn = (this.#loads.get(id) ?? 0) + 1;
+    // A previous world can still be decoding a sound with this same id.
+    const turn = Symbol();
     this.#loads.set(id, turn);
     let bytes = source;
     if (!(source instanceof ArrayBuffer)) {
@@ -80,6 +81,13 @@ class AudioEngine {
     const buffer = await decoder.decodeAudioData(bytes);
     // Two loads of one id can finish in either order. The later call wins.
     if (this.#loads.get(id) === turn) this.#sounds.set(id, [buffer]);
+  }
+
+  /** Leaving a world drops its sound files. Keep the shared sounds, context and volume. */
+  clear() {
+    this.#mixer?.clear();
+    for (const id of this.#loads.keys()) this.#sounds.delete(id);
+    this.#loads.clear();
   }
 
   /** Master volume, 0 to 1, without a click. */

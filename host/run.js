@@ -710,6 +710,7 @@ class App extends EventTarget {
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
+    this.audio.clear();
     this.#music?.stop();
     this.#music = null;
     this.#tune = '';

@@ -223,7 +223,24 @@ export class Mixer {
     return quietest;
   }
 
-  #rebuild(voice, spatial, linger = 0) {
+  /** Silence the world we left and make all slots available for the next one. */
+  clear() {
+    const now = this.#ctx.currentTime;
+    this.#recent.clear();
+    for (const voice of this.#voices) {
+      if (!voice.gain) continue;
+      const linger = voice.until > now ? STEAL_FADE * 4 : 0;
+      if (linger) {
+        voice.gain.gain.setTargetAtTime(0, now, STEAL_FADE / 3);
+        voice.source.stop(now + linger);
+      }
+      this.#retire(voice, linger);
+      voice.source = voice.gain = voice.send = voice.panner = null;
+      voice.until = -1;
+    }
+  }
+
+  #retire(voice, linger) {
     const { gain, send, panner } = voice;
     const retire = () => {
       gain?.disconnect();
@@ -232,6 +249,10 @@ export class Mixer {
     };
     if (linger) setTimeout(retire, linger * 1000 + 50);
     else retire();
+  }
+
+  #rebuild(voice, spatial, linger = 0) {
+    this.#retire(voice, linger);
     const ctx = this.#ctx;
     voice.gain = new GainNode(ctx);
     voice.send = new GainNode(ctx);
