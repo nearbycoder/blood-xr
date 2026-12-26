@@ -175,6 +175,7 @@ test('Noctule hears the XR wings, pauses on exit and resumes inside the same sco
 
 test('Noctule unlocks on Space alone and drops a late nocturne after the local fallback has started', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await listen(t, { saves: { sounds: '0', voice: '0' } });
+  assert.ok(await page.evaluate(() => document.activeElement === document.body));
   let late;
   await page.route('**/' + song, (route) => { late = route; });
   await key(page, 'Space');

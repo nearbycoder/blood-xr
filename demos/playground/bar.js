@@ -23,8 +23,7 @@ const world = document.querySelector('blood-xr');
 function wake() {
   const app = world.app;
   if (!app || document.hidden) return;
-  if (app.enableAudio) app.enableAudio();
-  else app.audio.resume();
+  app.enableAudio();
 }
 function listen() {
   const app = world.app;

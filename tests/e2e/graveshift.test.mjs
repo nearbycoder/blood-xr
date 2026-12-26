@@ -455,6 +455,53 @@ test('the keeper switch survives a visit and leaves the captions, effects and sc
   assert.deepEqual(errors, []);
 });
 
+test('a reload warning already in the speakers fades on pause, restart, mute and loss of focus', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { 'load alone': '0', sounds: '0', music: '0', voice: '1' } });
+  await page.evaluate((sound) => {
+    const { audio, x } = window.app;
+    const play = audio.play.bind(audio);
+    const start = AudioBufferSourceNode.prototype.start;
+    const stop = AudioBufferSourceNode.prototype.stop;
+    const calls = window.calls = [];
+    let warning = false;
+    audio.play = (id, ...args) => {
+      warning = x.loads.get(sound + ' ' + id) === 'sounds/call-reload.ogg';
+      try { return play(id, ...args); } finally { warning = false; }
+    };
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (warning) calls.push({ source: this, fade: null });
+      return start.apply(this, args);
+    };
+    AudioBufferSourceNode.prototype.stop = function (at) {
+      const call = calls.find((c) => c.source === this);
+      if (call) call.fade = (at - this.context.currentTime) * 1000;
+      return stop.call(this, at);
+    };
+    window.hideTab = (value) => {
+      Object.defineProperty(document, 'hidden', { value, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  }, abi.LOAD_SOUND);
+  await press(page, { x: 640, y: 292 });
+  for (const [i, action] of ['pause', 'start', 'mute', 'hide'].entries()) {
+    await ask(page, 'setting', { name: 'voice', to: 'on' });
+    await ask(page, 'night', { action: 'start' });
+    await frames(page, 5);
+    await emptyBoth(page);
+    await page.waitForFunction((i) => window.calls.length > i, i);
+    if (action === 'hide') await page.evaluate(() => window.hideTab(true));
+    else if (action === 'mute') await ask(page, 'setting', { name: 'voice', to: 'off' });
+    else await ask(page, 'night', { action });
+    await page.waitForFunction((i) => window.calls[i].fade !== null, i, { polling: 25, timeout: 5000 });
+    const fade = await page.evaluate((i) => window.calls[i].fade, i);
+    assert.ok(fade > 0 && fade <= 25, action + ' faded over ' + fade + ' ms');
+    if (action === 'hide') await page.evaluate(() => window.hideTab(false));
+    await frames(page, 5);
+  }
+  assert.equal(await page.evaluate(() => window.calls.length), 4);
+  assert.deepEqual(errors, []);
+});
+
 test('a missing voice still leaves the instruction, the silver reload and a running score', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { saves: { 'load alone': '0' } });
   const failures = [];

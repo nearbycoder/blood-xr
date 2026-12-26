@@ -80,7 +80,12 @@ test('Playground wakes on Race, respects the master and all three switches, and 
   t.after(close);
   await listen(page, abi);
   const choose = (value) => page.evaluate(async ([id, v]) => (await import('/host/settings.js')).settings.choose(id, v), [abi.CHOICE_VOLUME, value]);
+  await page.evaluate(() => {
+    const wake = app.enableAudio.bind(app);
+    app.enableAudio = () => { window.shelfWoke = true; wake(); };
+  });
   await press(page, 'Race');
+  assert.equal(await page.evaluate(() => window.shelfWoke), true);
   await page.waitForFunction(() => app.audio.running && meter.songs === 1 && meter.played.includes('go.ogg'));
   await page.waitForFunction(() => meter.peak() > 0.01 && meter.peak() < 0.99);
   await choose(0);

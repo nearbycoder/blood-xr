@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
+import { LOAD_SOUND } from '../../host/abi.js';
 import { open, wait } from './browser.mjs';
 import { button, drag, enter, frames, haste, press, visit } from './play-kit.mjs';
 
@@ -81,6 +82,48 @@ test('nightwatch: a thumb on a phone begins the night', async (t) => {
     await page.waitForTimeout(500);
   });
   await page.screenshot({ path: 'dist/shots/nightwatch-phone.png' });
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: cancelling a phone draw spends nothing and a fresh release lights the lantern once', async (t) => {
+  const viewport = { width: 390, height: 844 };
+  const { page, errors, close } = await visit('nightwatch', { viewport, frames: 80 });
+  t.after(close);
+  await page.waitForTimeout(1200);
+  const cdp = await page.context().newCDPSession(page);
+  const [x, y] = lantern(viewport);
+  await page.evaluate((load) => {
+    const { audio, x } = window.app;
+    const play = audio.play.bind(audio);
+    // Only a player's arrow sounds the cord. The idle demonstration can twang too.
+    window.shots = 0;
+    audio.play = (id, ...args) => {
+      if (x.loads.get(load + ' ' + id)?.endsWith('nightwatch-cord.mp3')) window.shots++;
+      return play(id, ...args);
+    };
+  }, LOAD_SOUND);
+  const touch = (type, touchPoints) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+  const draw = async (end) => {
+    await touch('touchStart', [{ x, y }]);
+    for (let i = 1; i <= 8; i++) {
+      await touch('touchMove', [{ x, y: y + viewport.height * 0.21 * i / 8 }]);
+      await page.waitForTimeout(24);
+    }
+    await page.waitForTimeout(95);
+    await touch(end, []);
+    await page.waitForTimeout(1050);
+  };
+  const before = await night(page);
+  await draw('touchCancel');
+  const after = await night(page);
+  assert.equal(after.night, false);
+  assert.equal(after.lit, 0);
+  assert.equal(after.score, 0);
+  assert.deepEqual([after.ember, after.silver], [before.ember, before.silver]);
+  assert.equal(await page.evaluate(() => window.shots), 0);
+  await draw('touchEnd');
+  assert.equal((await night(page)).night, true);
+  assert.equal(await page.evaluate(() => window.shots), 1);
   assert.deepEqual(errors, []);
 });
 
