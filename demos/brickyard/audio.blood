@@ -1,0 +1,113 @@
+/// Sound at the workbench. The host owns the master volume, the audio clock and the speakers.
+namespace brickyard
+
+const MUSIC: u32 = 1
+const VOICE: u32 = 2
+const EFFECTS: u32 = 4
+const ALL_SOUNDS: u32 = MUSIC | VOICE | EFFECTS
+
+const ONE_MORE: u32 = 0
+const PLAN_DONE: u32 = 1
+const RAIDERS: u32 = 2
+const THREE_STARS: u32 = 3
+const FIRST_STAR: u32 = 4
+
+struct YardAudio {
+    lines: [u32; 5]
+    snap: u32
+    lock: u32
+    said: u32 = 0
+    speaking: f32 = 0.0
+    voice: bool = false
+    requested: bool = false
+    heard: bool = false
+    wait: f32 = 0.0
+    level: f32 = 0.0
+}
+
+fn YardAudio.new(mut w: bxr.World, mut t: bxr.bricks.Table) -> YardAudio {
+    t.pull = w.load_sound("sounds/lift.ogg")
+    let files = ["sounds/one-more.mp3", "sounds/plan-complete.mp3", "sounds/raiders.mp3", "sounds/three-stars.mp3", "sounds/first-star.mp3"]
+    let lines: [u32; 5] = [0; 5]
+    for i in 0..files.len { lines[i] = w.load_sound(files[i]) }
+    YardAudio { lines, snap: w.load_sound("sounds/snap.ogg"), lock: w.load_sound("sounds/lock.ogg") }
+}
+
+/// A villager or an impact should carry across a few metres when the builder steps inside.
+@inline(never)
+fn effect(mut w: bxr.World, t: bxr.bricks.Table, id: u32, here: math.Vec3, gain: f32, pitch: f32) {
+    if t.style.loud > 0.0 { w.sound(id, t.out(here), gain * t.style.loud, pitch, if t.zoom > 1.5 { 5.0 } else { 1.0 }) }
+}
+
+/// Each call belongs to one event, at most once a visit. Missed calls never queue up.
+@inline(never)
+fn YardAudio.say(mut a: YardAudio, mut w: bxr.World, mut t: bxr.bricks.Table, line: u32) {
+    let bit = 1u32 << line
+    if !a.voice || a.speaking > 0.0 || (a.said & bit) != 0 { return }
+    a.said |= bit
+    a.speaking = [1.9f32, 1.9, 1.52, 1.6, 2.08][line.to_u64()]
+    t.style.loud *= 0.32
+    w.sound_near(a.lines[line.to_u64()], 0.95, 1.0)
+}
+
+fn YardAudio.begin(mut a: YardAudio, mut t: bxr.bricks.Table, mask: u32, f: bxr.input.Frame, tracker: bxr.input.Tracker) {
+    let active = f.dt > 0.0 && !f.menu_open && f.choices.volume > 0.0
+    a.voice = active && (mask & VOICE) != 0
+    if a.speaking > 0.0 { a.speaking -= f.dt }
+    t.style.loud = if !active || (mask & EFFECTS) == 0 { 0.0 } else if a.speaking > 0.0 { 0.32 } else { 1.0 }
+    // A brick taken off the wall can be quite different from the last one out of a tray.
+    // The table also varies pitch by volume in studs and a run of quick placements.
+    let kind = if t.wanted.len() > 0 { t.wanted[0].kind } else { t.last }
+    for i in 0..2u64 {
+        let slot = t.hold[i].slot
+        if t.hold[i].part == bxr.bricks.NONE || !t.b.alive(slot) { continue }
+        kind = t.b.bricks[slot.to_u64()].kind
+        if tracker.hands[i].select.up || tracker.hands[i].grab.up { break }
+    }
+    let brick = bxr.bricks.spec(kind)
+    t.snap = if brick.w * brick.d >= 6 { a.lock } else { a.snap }
+}
+
+/// The table refills 26 clacks per second of simulation before it visits contacts.
+/// During a collapse let just eight through, with two in hand for the initial impact.
+fn limit_contacts(mut t: bxr.bricks.Table, dt: f32) {
+    if t.stage != .Breaking || dt <= 0.0 { return }
+    let step = dt * t.pace
+    t.voices = std.f32.min(2.0, t.voices + 8.0 * step) - 26.0 * step
+}
+
+/// Brick by Brick ends on its own chord. After a little quiet, a new gesture can call
+/// it back. NO_BEAT also means still loading, so it alone must never restart a song.
+fn YardAudio.music(mut a: YardAudio, mut w: bxr.World, f: bxr.input.Frame, on: bool, play: bool, battle: bool) {
+    if !on {
+        if a.requested || f.beat != bxr.abi.NO_BEAT { w.stop_music() }
+        a.requested = false
+        a.heard = false
+        a.wait = 0.0
+        return
+    }
+    if f.dt <= 0.0 || f.menu_open { return }
+    let volume: f32 = if a.speaking > 0.0 { 0.105 } else if battle { 0.21 } else { 0.34 }
+    if f.beat != bxr.abi.NO_BEAT {
+        a.requested = true
+        a.heard = true
+        if volume != a.level { w.music_volume(volume); a.level = volume }
+    } else if a.heard {
+        a.requested = false
+        a.heard = false
+        a.wait = 8.0
+    } else if a.requested {
+        // Cancel a slow download once. A missing file can't start a retry every frame.
+        if a.wait > 0.0 {
+            a.wait -= f.dt
+            if a.wait <= 0.0 { w.stop_music() }
+        }
+    } else if a.wait > 0.0 {
+        a.wait -= f.dt
+    } else if play && f.choices.volume > 0.0 {
+        a.requested = true
+        a.wait = 6.0
+        a.level = volume
+        w.song("sounds/brick-by-brick.mp3", 112.0, 0.0, volume)
+    }
+}

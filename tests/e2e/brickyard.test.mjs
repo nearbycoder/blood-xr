@@ -1,6 +1,6 @@
 // Plays demos/brickyard with the mouse, by touch and in an emulated headset.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { wait } from './browser.mjs';
@@ -35,6 +35,96 @@ const until = (page, key, what) => page.waitForFunction(([k, source]) => {
   const name = Object.keys(localStorage).find((n) => n.endsWith(`brickyard.wasm:${k}`));
   return name && new RegExp(source).test(localStorage[name]);
 }, [key, what.source], { timeout: 15000 });
+
+// Count only what the browser really played. A dropped or undecoded sound doesn't count.
+const listen = (page) => page.evaluate(({ LOAD_SOUND, EVENT_SONG, EVENT_STRIDE, OUT_EVENTS }) => {
+  const { x, audio } = window.app;
+  const play = audio.play.bind(audio);
+  const frame = x.frame.bind(x);
+  window.heard = { songs: [], cues: [] };
+  audio.play = (id, ...args) => {
+    const ok = play(id, ...args);
+    if (ok) heard.cues.push(x.loads.get(`${LOAD_SOUND} ${id}`)?.slice(0, 48) ?? id);
+    return ok;
+  };
+  x.frame = (...args) => {
+    const result = frame(...args);
+    for (let i = 0; i < x.out[OUT_EVENTS] * EVENT_STRIDE; i += EVENT_STRIDE) {
+      if (x.events[i] === EVENT_SONG) heard.songs.push([x.text(x.events[i + 1]), x.eventFloats[i + 2]]);
+    }
+    return result;
+  };
+}, { ...abi });
+
+const beat = (page) => page.evaluate((i) => app.x.input[i], abi.IN_BEAT);
+
+test('sound: all files decode, the saved switches work and the master silences the actual mix', async (t) => {
+  const { page, errors, close } = await visit('brickyard', { saves: { mix: '0' } });
+  t.after(close);
+  await listen(page);
+  // A tap on the host's output, after its limiter. No extra connection to the speaker.
+  await page.evaluate(() => {
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (dest, ...args) {
+      if (dest === this.context.destination) {
+        AudioNode.prototype.connect = connect;
+        const meter = new AnalyserNode(this.context, { fftSize: 4096 });
+        const data = new Float32Array(meter.fftSize);
+        connect.call(this, meter);
+        window.level = () => {
+          meter.getFloatTimeDomainData(data);
+          return data.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
+        };
+      }
+      return connect.call(this, dest, ...args);
+    };
+  });
+  assert.equal(await page.evaluate(() => app.audio.running), false);
+  assert.equal(await beat(page), abi.NO_BEAT);
+  await press(page, { x: 112, y: 89 });
+  await press(page, { x: 52, y: 140 });
+  await press(page, { x: 65, y: 226 });
+  assert.deepEqual(await page.evaluate(() => heard), { songs: [], cues: [] });
+  await press(page, { x: 90, y: 263 });
+  await until(page, 'mix', /^1$/);
+  await page.waitForFunction((i) => app.x.input[i] > 0 && window.level?.() > 0.005, abi.IN_BEAT);
+  const master = (v) => page.evaluate(async ([key, value]) => (await import('/host/settings.js')).settings.choose(key, value), [abi.CHOICE_VOLUME, v]);
+  await master(0);
+  await page.waitForFunction(() => level() < 0.00001);
+  await master(0.5);
+  await page.waitForFunction(() => level() > 0.005);
+  assert.deepEqual(await page.evaluate(() => heard.songs), [['sounds/brick-by-brick.mp3', 112]]);
+  const files = await page.evaluate(async () => {
+    const { RATE, peak, loudness } = await import('/host/audio/dsp.js');
+    const ctx = new OfflineAudioContext(2, 1, RATE);
+    const urls = [...app.x.loads.values()].filter((url) => url.startsWith('sounds/'));
+    const all = [];
+    for (const url of urls.concat(heard.songs[0][0])) {
+      const res = await fetch(url);
+      const buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+      const samples = buffer.getChannelData(0);
+      all.push({ url, length: buffer.duration, peak: peak(samples), db: loudness(samples) });
+    }
+    return all;
+  });
+  assert.deepEqual(files.map((f) => f.url).sort(), readdirSync('demos/brickyard/sounds').sort().map((file) => 'sounds/' + file));
+  for (const f of files) {
+    assert.ok(f.peak > 0.05 && f.peak < 0.99 && f.db > -30 && f.db < -9, JSON.stringify(f));
+    if (f.url.endsWith('.mp3') && f !== files.at(-1)) assert.ok(f.length < 2.1 && f.db > -19 && f.db < -14, JSON.stringify(f));
+  }
+  assert.ok(files.at(-1).length > 50);
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 25);
+  await listen(page);
+  assert.equal(await beat(page), abi.NO_BEAT);
+  await press(page, { x: 65, y: 226 });
+  await page.waitForFunction((i) => app.x.input[i] > 0, abi.IN_BEAT);
+  assert.deepEqual(await page.evaluate(() => heard.cues), []);
+  await press(page, { x: 90, y: 263 });
+  await until(page, 'mix', /^0$/);
+  await page.waitForFunction(([i, none]) => app.x.input[i] === none, [abi.IN_BEAT, abi.NO_BEAT]);
+  assert.deepEqual(errors, []);
+});
 
 /** What the world asks to have drawn for each eye. */
 const light = async (page) => {
@@ -182,6 +272,7 @@ test('the first visit: two bricks make the heart whole, and a first fort comes d
   const { page, errors, close } = await visit('brickyard');
   t.after(close);
   await settled(page);
+  await listen(page);
   assert.doesNotMatch(await saved(page, 'build'), WHOLE, 'the heart waits for whoever comes');
   // Aimed as roughly as people aim: a finger's width over the place that glows.
   for (const at of HEART) {
@@ -192,6 +283,7 @@ test('the first visit: two bricks make the heart whole, and a first fort comes d
   await page.screenshot({ path: 'dist/shots/brickyard-heart.png' });
   const mine = await saved(page, 'build');
   // Battles, and the first fort.
+  await frames(page, 35);
   await press(page, { x: 175, y: 88 });
   await page.waitForTimeout(250);
   await press(page, { x: 64, y: 101 });
@@ -204,6 +296,9 @@ test('the first visit: two bricks make the heart whole, and a first fort comes d
     await page.waitForTimeout(1500);
   }
   await until(page, 'stars', /[1-3]/);
+  const earned = (await saved(page, 'stars'))[8] === '3';
+  const voice = await page.evaluate(() => heard.cues.filter((url) => String(url).endsWith('.mp3')));
+  assert.deepEqual(voice, ['sounds/one-more.mp3', 'sounds/raiders.mp3', ...(earned ? ['sounds/three-stars.mp3'] : [])]);
   await page.screenshot({ path: 'dist/shots/brickyard-stars.png' });
   assert.equal(await saved(page, 'build'), mine, 'a battle leaves alone what was built');
   assert.deepEqual(errors, []);
@@ -289,6 +384,7 @@ test('a lost controller and leaving VR cancel unfinished moves without changing 
 test('in VR: a brick out of the trays, a finger on the red button, a cannon in each hand', async (t) => {
   const { page, errors, close } = await visit('brickyard', { headset: true });
   t.after(close);
+  await listen(page);
   await lookDown(page);
   await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
@@ -296,6 +392,15 @@ test('in VR: a brick out of the trays, a finger on the red button, a cannon in e
   await reach(page, 'left', [-0.2, 0.2, 0.2], false);
   await place(page);
   await until(page, 'build', PUT);
+  await page.waitForFunction((i) => app.x.input[i] > 0, abi.IN_BEAT);
+  await page.evaluate(() => app.menu.show());
+  await page.waitForFunction(() => app.menu.open);
+  await frames(page, 4);
+  const held = await beat(page);
+  await frames(page, 15);
+  assert.equal(await beat(page), held);
+  await page.evaluate(() => app.menu.show(false));
+  await page.waitForFunction(([i, was]) => app.x.input[i] > was, [abi.IN_BEAT, held]);
   await light(page);
   // A finger's width into the red button.
   await reach(page, 'right', [BUTTON[0], 0.08, BUTTON[2]], false);
@@ -330,6 +435,14 @@ test('in VR: a brick out of the trays, a finger on the red button, a cannon in e
   await until(page, 'best1', /^\d+$/);
   await light(page);
   await page.screenshot({ path: 'dist/shots/brickyard-vr-down.png' });
+  const { cues, songs } = await page.evaluate(() => heard);
+  assert.equal(songs.length, 1);
+  for (const cue of ['lift', 'snap', 'recoil', 'tumble']) assert.ok(cues.includes(`sounds/${cue}.ogg`), cue);
+  await page.evaluate(() => app.session.end());
+  await page.waitForFunction(() => !app.session);
+  await frames(page, 10);
+  assert.ok((await beat(page)) > held);
+  assert.equal(await page.evaluate(() => heard.songs.length), 1);
   assert.deepEqual(errors, []);
 });
 
@@ -369,6 +482,7 @@ test('on a phone everything is in view, and a finger picks up bricks', async (t)
   const { page, errors, close } = await visit('brickyard', { viewport: { width: 390, height: 780 } });
   t.after(close);
   await settled(page);
+  await listen(page);
   await page.screenshot({ path: 'dist/shots/brickyard-phone.png' });
   const wide = [await onPage(page, [-0.38, 0, 0.36]), await onPage(page, [0.54, 0, 0.215])];
   assert.ok(wide[0].x > 0 && wide[1].x < 390, `it reaches from ${wide[0].x} to ${wide[1].x}`);
@@ -383,5 +497,14 @@ test('on a phone everything is in view, and a finger picks up bricks', async (t)
   await page.waitForTimeout(500);
   await touch('touchEnd');
   await until(page, 'build', PUT);
+  await page.waitForFunction((i) => app.x.input[i] > 0, abi.IN_BEAT);
+  assert.ok(await page.evaluate(() => heard.cues.includes('sounds/snap.ogg')));
+  for (const [x, mask] of [[275, 3], [205, 1], [135, 0]]) {
+    await touch('touchStart', [{ x, y: 217 }]);
+    await frames(page, 4);
+    await touch('touchEnd');
+    await until(page, 'mix', new RegExp('^' + mask + '$'));
+  }
+  assert.equal(await page.evaluate(() => heard.songs.length), 1);
   assert.deepEqual(errors, []);
 });
