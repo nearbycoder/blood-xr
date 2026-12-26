@@ -54,7 +54,8 @@ pub struct Club {
     /// May strike. One swing strikes once.
     pub armed: bool = false
     calm: f32 = 0.0
-    past: [Was; 4] = [Was {}; 4]
+    // The frame containing contact and a full SPAN before it, even at 144 Hz.
+    past: [Was; 6] = [Was {}; 6]
     /// How fast the head goes.
     pub vel: math.Vec3 = math.Vec3.ZERO
 }
@@ -78,7 +79,7 @@ pub fn Club.drop(mut c: Club) {
     c.armed = false
     c.calm = 0.0
     c.vel = math.Vec3.ZERO
-    c.past = [Was {}; 4]
+    c.past = [Was {}; 6]
 }
 
 /// Moves it to where a hand has it now. `floor` is how high the ground is where the head goes.
@@ -92,7 +93,8 @@ pub fn Club.take(mut c: Club, h: Hold, floor: f32, dt: f32) {
     let long = c.long
     if down > 0.1 {
         let reach = (h.top.y - floor - RESTS) / down
-        if reach < long { long = larger(reach, 0.12) } else if reach < long + GIVE { long = reach }
+        // Fade out the extra reach as the head lifts, so it never jumps a full GIVE in one frame.
+        if reach < long { long = larger(reach, 0.12) } else { long += (reach - long) * ramp(GIVE, 0.015, reach - long) }
     }
     c.from = c.at
     c.from_rot = c.rot
@@ -103,22 +105,30 @@ pub fn Club.take(mut c: Club, h: Hold, floor: f32, dt: f32) {
         c.from = c.at
         c.from_rot = c.rot
         c.whole = true
-        c.past = [Was {}; 4]
+        c.past = [Was {}; 6]
     }
     // A swing gathers speed. What is suddenly somewhere else was lost by the tracking and found again.
     let step = c.at.distance(c.from)
     let going = if c.past[0].dt > 0.0 { c.past[0].at.length() / c.past[0].dt } else { 0.0 }
-    if step > 0.25 + 14.0 * dt || step > (7.0 + 3.0 * going) * dt { c.from = c.at; c.from_rot = c.rot; c.armed = false; c.past = [Was {}; 4] }
-    for i in 0..3u64 { c.past[3 - i] = c.past[2 - i] }
+    if step > 0.25 + 14.0 * dt || step > (7.0 + 3.0 * going) * dt { c.from = c.at; c.from_rot = c.rot; c.armed = false; c.calm = 0.0; c.past = [Was {}; 6] }
+    for i in 0..5u64 { c.past[5 - i] = c.past[4 - i] }
     c.past[0] = Was { at: c.at.sub(c.from), dt }
+    c.vel = c.speed_at(1.0)
+}
+
+/// Average over the same time before contact. Only part of the first and last frame belongs to it.
+@inline(never)
+priv fn Club.speed_at(c: Club, fraction: f32) -> math.Vec3 {
     let went = math.Vec3.ZERO
     let took: f32 = 0.0
-    for i in 0..4u64 {
-        if took >= SPAN { break }
-        went = went.add(c.past[i].at)
-        took += c.past[i].dt
+    for i in 0..6u64 {
+        let step = c.past[i]
+        if took >= SPAN || step.dt <= 0.0 { break }
+        let part = smaller(SPAN - took, if i == 0 { step.dt * fraction } else { step.dt })
+        went = went.add(step.at.scale(part / step.dt))
+        took += part
     }
-    c.vel = if took > 0.0 { went.scale(1.0 / took) } else { math.Vec3.ZERO }
+    if took > 0.0 { went.scale(1.0 / took) } else { math.Vec3.ZERO }
 }
 
 /// The head's turn: level when the shaft points down, and square to the shaft when somebody waves it about.
@@ -164,8 +174,9 @@ pub fn Club.strike(mut c: Club, ball: math.Vec3, dt: f32) -> Option<bxr.phys.Rol
         // The upper edge or a corner may be what met it, but a ball leaves the club along the floor.
         let n = c.from_rot.slerp(c.rot, s.time).mul_vec3(s.normal)
         let flat = v3(n.x, 0.0, n.z)
-        let way = if flat.length() > 0.35 { flat.normalize_or_zero() } else { c.faces(c.vel) }
-        let v = v3(c.vel.x, 0.0, c.vel.z)
+        let speed = c.speed_at(s.time)
+        let way = if flat.length() > 0.35 { flat.normalize_or_zero() } else { c.faces(speed) }
+        let v = v3(speed.x, 0.0, speed.z)
         if v.dot(way) > TAPS {
             let b = bxr.phys.Roller { pos: ball }
             b.strike(way, v, WEIGHS, PLATE)

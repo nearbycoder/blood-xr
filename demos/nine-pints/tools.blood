@@ -16,7 +16,7 @@ pub const TOOLS: str = r#"[{
 }, {
     "name": "putt",
     "description": "Strike the ball for the player. It has to lie still.",
-    "params": {"type": "object", "properties": {"speed": {"type": "number", "description": "Metres a second, 0.2 to 6.5. 1.8 rolls about 3.5 m on the level."}, "left": {"type": "number", "description": "Degrees to the left of straight ahead. Below 0 is to the right."}}, "required": ["speed"]}
+    "params": {"type": "object", "properties": {"speed": {"type": "number", "description": "Metres a second, 0.2 to 6.5. 1.8 rolls about 1.85 m on the level."}, "left": {"type": "number", "description": "Degrees to the left of straight ahead. Below 0 is to the right."}}, "required": ["speed"]}
 }, {
     "name": "view",
     "description": "Where somebody without a headset looks from: behind the ball, over the whole fairground, or up at the giant.",
@@ -32,16 +32,17 @@ pub const TOOLS: str = r#"[{
 }, {
     "name": "setting",
     "description": "Switch something on or off. It is remembered.",
-    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["left-handed", "little blood", "calm light", "sounds", "music"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["left-handed", "little blood", "calm light", "sounds", "music", "commentary"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
 }]"#
 
 /// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
 pub fn keep(g: Game) -> str {
-    let b = g.table.ball.pos
+    let b = if g.tape.now >= 0.0 { g.tape.rest.pos } else { g.table.ball.pos }
+    let clock = if g.tape.now >= 0.0 { g.tape.rest_clock } else { g.table.clock }
     let s = g.table.spot
     let still = g.table.state == .Still
     let p = if still { b } else { s }
-    "{\"mode\":${g.mode},\"blend\":${g.blend},\"hole\":${g.at},\"strokes\":${g.strokes},\"x\":${p.x},\"z\":${p.z},\"clock\":${g.table.clock},\"time\":${g.time},\"card\":\"${g.card.pack()}\",\"over\":${g.over},\"long\":${g.club.long},\"hand\":${g.hand}${g.party.keep(g.night)}}"
+    "{\"mode\":${g.mode},\"blend\":${g.blend},\"hole\":${g.at},\"strokes\":${g.strokes},\"x\":${p.x},\"z\":${p.z},\"clock\":${clock},\"time\":${g.time},\"card\":\"${g.card.pack()}\",\"over\":${g.over},\"long\":${g.club.long},\"hand\":${g.hand}${g.party.keep(g.night)}}"
 }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
@@ -59,7 +60,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 "pause" => { if g.paused { return "It is paused already." }; g.wish = .Some(.Pause); "Paused." }
                 "resume" => { g.wish = .Some(.Close); "On it goes." }
                 "restart hole" => { g.wish = .Some(.Restart); "The ball is back on the tee." }
-                "replay" => { if g.tape.used < 2 { return "There is no putt to show yet." }; g.wish = .Some(.Replay); "Once more." }
+                "replay" => { if !g.can_replay() { return "There is no putt to show yet." }; g.wish = .Some(.Replay); if g.tape.now >= 0.0 { "Back to play." } else { "Once more." } }
                 "score" => g.describe()
                 _ => "\"action\" is \"new\", \"midnight\", \"day\", \"pause\", \"resume\", \"restart hole\", \"replay\" or \"score\"."
             }
@@ -97,7 +98,8 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 "calm light" => { g.set.calm = on }
                 "sounds" => { g.set.sounds = on }
                 "music" => { g.set.music = on }
-                _ => return "\"name\" is \"left-handed\", \"little blood\", \"calm light\", \"sounds\" or \"music\"."
+                "commentary" => { g.set.commentary = on }
+                _ => return "\"name\" is \"left-handed\", \"little blood\", \"calm light\", \"sounds\", \"music\" or \"commentary\"."
             }
             keep_settings(mut g, mut w)
             "Done."
@@ -112,8 +114,9 @@ priv fn Game.describe(g: Game) -> str {
     let c = g.card
     let who = if g.party.on() { " Player ${g.party.turn + 1} of ${g.party.players} plays. ${g.party.standing(PALM)}." } else { "" }
     let best = if c.best_round == 0 { "No full round yet." } else { "Best round ${c.best_round}." }
+    let records = if g.party.on() { "Holes in one this round: ${c.aces}." } else { "$best Holes in one, ever: ${c.aces}." }
     let here = if g.at == PALM { "On the practice green." } else { "On hole ${g.at + 1}, ${about(g.at).name}, par ${about(g.at).par}, after ${g.strokes} strokes." }
-    "$here$who Round so far: ${c.played()} of 9 holes in ${c.total()} strokes, ${against(c.over())} par. $best Holes in one, ever: ${c.aces}. Buttons found: ${count_bits(g.buttons_found)} of 9.${if g.night { " After midnight." } else { "" }}"
+    "$here$who Round so far: ${c.played()} of 9 holes in ${c.total()} strokes, ${against(c.over())} par. $records Buttons found: ${count_bits(g.buttons_found)} of 9.${if g.night { " After midnight." } else { "" }}"
 }
 
 priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
@@ -135,7 +138,7 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
         let took = g.card.took
         g.card.took = unpack_nine(bxr.live.text_arg(args, "mine") ?? "")
         for i in 0..MOST { g.party.took[i] = unpack_nine(bxr.live.text_arg(args, "player ${i + 1}") ?? "") }
-        set_players(mut g, mut w, std.f32.clamp(number(args, "players"), 1.0, 4.0).to_u64())
+        g.count_players(std.f32.clamp(number(args, "players"), 1.0, 4.0).to_u64())
         g.seat(std.f32.clamp(number(args, "turn"), 0.0, 3.0).to_u64() % g.party.players)
         g.card.took = took
         g.night = number(args, "night") > 0.5
