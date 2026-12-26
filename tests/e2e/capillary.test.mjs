@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -51,6 +51,14 @@ const kept = (page) => page.evaluate(() => {
   return parts.sort((a, b) => a.match(/\d+$/)[0] - b.match(/\d+$/)[0]).map((k) => localStorage.getItem(k)).join('');
 });
 
+/** What a reload would restore now, before the delayed localStorage save. */
+const drawing = (page) => page.evaluate(() => {
+  const text = new TextDecoder().decode(window.app.x.snapshot());
+  const data = text.match(/\{"kind":.*?"drawing":"[^"]*"\}/);
+  if (!data) throw new Error('No drawing in the Capillary snapshot');
+  return JSON.parse(data[0]);
+});
+
 async function drag(page, points) {
   const { width, height } = page.viewportSize();
   const to = ([x, y]) => [x * width, y * height];
@@ -89,12 +97,16 @@ test('it draws by itself, then a drag comes alive and is still there on the next
   assert.equal(await kept(page), '', 'the demo keeps nothing of its own');
 
   await drag(page, STROKE);
-  await page.waitForTimeout(1500);
-  const line = await kept(page);
+  // Branches start growing before the first automatic save, 1.2 seconds after the pen lifts.
+  const { drawing: line } = await drawing(page);
+  await page.waitForFunction(() => Object.keys(localStorage).some((k) => /:drawing\d+$/.test(k) && localStorage.getItem(k)),
+    null, { timeout: wait(5000) });
+  assert.ok((await kept(page)).length >= line.length, 'the stroke is saved');
   assert.ok(line.length > 150, `the line has ${line.length} letters`);
   await page.waitForTimeout(8000);
   await page.screenshot({ path: 'dist/shots/capillary-stroke.png' });
   const grown = await kept(page);
+  assert.equal(grown, (await drawing(page)).drawing, 'the finished drawing is saved');
   assert.ok(grown.length > line.length * 1.1, `it grew from ${line.length} to ${grown.length} letters by itself`);
   assert.ok(await near(page, 0.27, 0.42) > 3, 'the line is where it was drawn');
   const there = (await vessels(page)).length;
@@ -182,8 +194,11 @@ const press = (page, side, button, value) => page.evaluate(
   ([side, button, value]) => window.headset.controllers[side].updateButtonValue(button, value), [side, button, value],
 );
 
-/** The length of a middling piece. */
-const length = (pieces) => pieces.map((q) => q.long).sort((a, b) => a - b)[pieces.length >> 1];
+/** Wait for both grips to reach the game before moving either hand. */
+async function squeezed(page, held) {
+  await page.waitForFunction(({ start, stride, held }) => [start, start + stride].every((i) =>
+    (window.app.x.input[i] > 0.5) === held), { start: abi.IN_HANDS + abi.HAND_SQUEEZE, stride: abi.HAND_STRIDE, held });
+}
 
 test('in a headset a trigger draws, and two hands turn and scale the drawing', async (t) => {
   const { page, errors, close } = await visit({ headset: true });
@@ -204,6 +219,7 @@ test('in a headset a trigger draws, and two hands turn and scale the drawing', a
   await page.screenshot({ path: 'dist/shots/capillary-vr.png' });
   const mine = async () => (await vessels(page)).filter((q) => q.at[2] < -0.2);
   const before = await mine();
+  const start = await drawing(page);
   assert.ok(before.length > 80, `${before.length} pieces`);
   assert.equal(await page.evaluate((i) => window.app.x.input[i], abi.IN_VIEW_COUNT), 2);
 
@@ -212,7 +228,7 @@ test('in a headset a trigger draws, and two hands turn and scale the drawing', a
   await page.waitForTimeout(200);
   await press(page, 'left', 'squeeze', 1);
   await press(page, 'right', 'squeeze', 1);
-  await page.waitForTimeout(150);
+  await squeezed(page, true);
   for (let i = 1; i <= 20; i++) {
     await hold(page, [-0.2 - i * 0.005, 1.4, -0.5], [0.2 + i * 0.005, 1.4, -0.5]);
     await page.waitForTimeout(16);
@@ -220,11 +236,17 @@ test('in a headset a trigger draws, and two hands turn and scale the drawing', a
   await page.waitForTimeout(150);
   await press(page, 'left', 'squeeze', 0);
   await press(page, 'right', 'squeeze', 0);
+  await squeezed(page, false);
   await hold(page, [-0.9, 0.8, 0.3], [0.9, 0.8, 0.3]);
   await page.waitForTimeout(300);
   await page.screenshot({ path: 'dist/shots/capillary-vr-scaled.png' });
   const after = await mine();
-  const grew = length(after) / length(before);
+  // Growing branches and tubes on the tools can shift the median. Check the scale, then the
+  // length and X position of the original pieces as the hands spread symmetrically around X = 0.
+  const grew = (await drawing(page)).scale / start.scale;
+  const matched = before.filter((v) => after.some((q) =>
+    Math.abs(q.long / v.long - grew) < 0.01 && Math.abs(q.at[0] - v.at[0] * grew) < 0.003));
+  assert.ok(matched.length > before.length * 0.9, `only ${matched.length}/${before.length} rendered pieces scaled around the hands`);
   assert.ok(grew > 1.4 && grew < 1.6, `the hands went half as far apart again, and the drawing grew ${grew} times`);
   assert.equal(await page.evaluate(() => window.app.error), null);
   assert.deepEqual(errors, []);
