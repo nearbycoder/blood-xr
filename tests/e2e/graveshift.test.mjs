@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { aim, enter, fingers, visit as play } from './play-kit.mjs';
+import { wait } from './browser.mjs';
+import { aim, enter, fingers, frames, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -149,16 +150,29 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
 test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, { viewport: { width: 390, height: 780 } });
   const touch = await fingers(page);
+  const tap = async (x, y) => {
+    await touch('touchStart', [{ x, y }]);
+    await frames(page, 4);
+    await touch('touchEnd');
+    await frames(page, 5);
+  };
   await shot(page, 'phone-menu');
-  await page.evaluate(() => window.ask('night', { action: 'start' }));
+  // Start, fire and pause all need to respond on the left half of the screen.
+  await tap(125, 318);
+  await until(page, 'Playing');
+  await tap(97, 280);
+  await tap(195, 725);
+  await page.waitForTimeout(wait(800));
+  await tap(34, 30);
+  await until(page, 'Paused');
+  assert.equal(await page.evaluate(() => window.saved('loads by hand')), '1');
+  await page.waitForTimeout(wait(450));
+  await tap(195, 331);
   await until(page, 'Playing');
   await shootUntil(page, 2, () => {}, async () => {
     const [next] = await page.evaluate(() => window.heads());
     if (!next) return;
-    await touch('touchStart', [{ x: next.x * 390, y: next.y * 780 }]);
-    await page.waitForTimeout(60);
-    await touch('touchEnd');
-    await page.waitForTimeout(100);
+    await tap(next.x * 390, next.y * 780);
   });
   await shot(page, 'phone');
   assert.deepEqual(errors, []);

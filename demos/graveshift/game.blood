@@ -55,6 +55,8 @@ pub struct Game {
     phase: Phase
     /// The hands that chose a gun in this break.
     chose: [bool; 2]
+    /// A press used by a menu or a coffin must end before it can fire a new gun.
+    release: [bool; 2] = [false; 2]
     ringer: Option<u64>
     ring_t: f32
     /// How many parts of the ringer are beaten, all he can take, and what he had when this peal began.
@@ -78,13 +80,14 @@ pub struct Game {
     handy: bool
     told_load: u32
     silver: [bool; 2]
+    empty: [bool; 2] = [false; 2]
     was_blazing: bool
 
-    score: bxr.ui.Text
-    times: bxr.ui.Text
-    big: bxr.ui.Text
+    score: Lettering
+    times: Lettering
+    big: Lettering
     title: bxr.ui.Text
-    line: bxr.ui.Text
+    line: Lettering
     /// Seconds the big words still stand.
     said: f32
     told: (u32, u32)
@@ -131,12 +134,13 @@ pub fn setup(mut w: bxr.World) -> Game {
     let here = bxr.input.Pose.IDENTITY
     let style = bxr.ui.TextStyle { size: 0.1, color: BONE_WHITE, align: .Center, anchor: .Middle }
     // With room for the longest words they will hold, so that nothing grows during play.
-    let score = bxr.ui.Text.new(mut w, ui, "", here, style, 9)
-    let times = bxr.ui.Text.new(mut w, ui, "", here, bxr.ui.TextStyle { color: AMBER, ..style }, 2)
-    let big = bxr.ui.Text.new(mut w, ui, "", here, style, 24)
+    let score = Lettering.new(mut w, ui, style, 9)
+    let times = Lettering.new(mut w, ui, bxr.ui.TextStyle { color: AMBER, ..style }, 2)
+    let big = Lettering.new(mut w, ui, style, 24)
     let title = bxr.ui.Text.new(mut w, ui, "Graveshift", here, bxr.ui.TextStyle { size: 1.0, color: 0xb4160c, ..style })
+    title.let_through(mut w)
     title.show(mut w, false)
-    let line = bxr.ui.Text.new(mut w, ui, "", here, bxr.ui.TextStyle { size: 0.05, color: AMBER, ..style }, 40)
+    let line = Lettering.new(mut w, ui, bxr.ui.TextStyle { size: 0.05, color: AMBER, ..style }, 40)
     score.show(mut w, false)
     times.show(mut w, false)
     big.show(mut w, false)
@@ -191,9 +195,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.pause.step(dt) is .Some(n) { count_down(mut g, mut w, n) }
     let still = g.pause.still()
 
-    // The guns are in the hands all the time, and only fire while there is something to shoot.
-    g.arms.safe = g.stage != .Playing || still || g.night.over() || (flat && g.menu.screens.over_corner(f.head.pos, bxr.arms.page_ray(f, f.desktop.cursor)))
-    g.arms.step(mut w, g.tracker, f)
+    guns(mut g, mut w, f, still)
     let act = g.menu.step(mut w, rays(g, f), f.head.pos, f.blend, !flat, dt)
     if act is .Some(a) { obey(mut g, mut w, f, a) }
 
@@ -403,7 +405,8 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, endless: bool) {
         offer(mut g, mut w)
         g.night.rest = 7.0
     }
-    say(mut g, mut w, hour_name(1), if g.night.early > 0 { "Shoot a coffin to take its gun" } else { hour_news(1) }, 2.6)
+    let how = if f.mode != bxr.abi.MODE_FLAT { "Aim for heads. Pull or pinch" } else if f.device == bxr.abi.DEVICE_PHONE { "Tap heads to shoot" } else { "Click to fire. Aim for heads" }
+    say(mut g, mut w, hour_name(1), if g.night.early > 0 { take_gun(f) } else { how }, 2.6)
     toll(mut g, mut w, 1.0)
 }
 
@@ -422,6 +425,7 @@ fn start(mut g: Game, mut w: bxr.World) {
     g.fresh = 0
     g.told_load = 0
     g.silver = [false; 2]
+    g.empty = [false; 2]
     g.was_blazing = false
     g.bones.clear()
     g.horde.clear()
@@ -485,7 +489,7 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .PlayEndless => { play(mut g, mut w, f, true) }
         .Again | .Restart => { let endless = g.night.endless; play(mut g, mut w, f, endless) }
         .OpenSettings => { g.menu.open(mut w, .Settings) }
-        .OpenHelp => { g.menu.open(mut w, .Help) }
+        .OpenHelp => { g.menu.how(mut w, f); g.menu.open(mut w, .Help) }
         .Back => { let to = g.menu.screens.under; g.menu.open(mut w, to) }
         .LittleBlood => { g.set.blood = 0; keep_settings(mut g, mut w) }
         .MuchBlood => { g.set.blood = 1; keep_settings(mut g, mut w) }
@@ -521,6 +525,7 @@ priv fn run(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32, now: f32
             .Hour => {
                 g.chose = [false; 2]
                 for i in 0..3u64 { g.place.want(i, false) }
+                if g.night.hour == 2 && g.night.early == 0 { say(mut g, mut w, "Look low", "Crawlers in the mist", 2.0) }
                 toll(mut g, mut w, 1.0)
                 play_music(mut g, mut w)
             }
@@ -529,7 +534,8 @@ priv fn run(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32, now: f32
                 let done = g.night.hour - 1
                 let (points, clean) = g.night.reward()
                 let _ = done
-                say(mut g, mut w, hour_name(g.night.hour), hour_news(g.night.hour), 4.5)
+                let first = g.night.hour == 2 && g.night.early == 0
+                say(mut g, mut w, hour_name(g.night.hour), if first { take_gun(f) } else { hour_news(g.night.hour) }, 4.5)
                 g.arms.points.count(mut w, home_at(g, v3(-0.9, 1.6, -3.6)), if clean { "Unhurt " } else { "Survived " }, points, 1.8, if clean { AMBER } else { BONE_WHITE })
                 w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.4, -2.0)), 0.5 * g.arms.volume, if clean { 1.12 } else { 0.84 })
                 offer(mut g, mut w)
@@ -753,10 +759,14 @@ priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             g.arms.points.leap(mut w, g.arms.muzzle(i).add(f.head.forward().scale(0.5)), "Silver", 0.9, 0xbfe0ff)
         }
         g.silver[i] = silver
-        if g.handy || g.told_load >= 4 || h.rounds > 0 || h.loading <= 0.0 || h.loading < h.load_for - 0.02 { continue }
+        // Count the transition to empty at any frame rate, even with automatic loading off.
+        let dry = h.rounds == 0
+        let just = dry && !g.empty[i]
+        g.empty[i] = dry
+        if !just || f.device == bxr.abi.DEVICE_PHONE || ((g.handy || g.told_load >= 4) && g.set.auto_load) { continue }
         g.told_load += 1
         let at = g.arms.grips[i].at.add(f.head.forward().scale(0.55)).add(v3(0.0, 0.10, 0.0))
-        g.arms.points.leap(mut w, at, if f.mode == bxr.abi.MODE_FLAT { "R loads silver" } else { "Flick it up" }, 1.1, 0xbfe0ff)
+        g.arms.points.leap(mut w, at, if f.mode == bxr.abi.MODE_FLAT { "R loads silver" } else { "Flick up for silver" }, 1.0, 0xbfe0ff)
     }
 }
 
@@ -871,7 +881,12 @@ priv fn ring(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let goal: f32 = if ringing && g.ring_t < WALKS + RINGS - 0.4 { 1.0 } else { 0.0 }
     d.raise = bxr.anim.damp(d.raise, goal, 5.5, dt)
     d.open = d.raise > 0.55
-    if ringing { d.stun = 0.15 }
+    if ringing {
+        // He cannot swing a fist and ring at once. A stunned, unfinished strike rewinds
+        // his animation every frame, holding the bell motionless across the open heart.
+        if d.state == .Striking { d.struck = true }
+        d.stun = 0.15
+    }
     g.horde.dead[i] = d
     for n in 0..3u64 {
         let at = 0.7 + n.to_f32()
@@ -964,20 +979,34 @@ priv fn coffins(mut g: Game, mut w: bxr.World) {
         let at = home_at(g, coffin_at(i))
         g.arms.bodies.push(bxr.arms.Body { a: at.add(v3(0.0, 0.32, 0.0)), b: at.add(v3(0.0, 1.45, 0.0)), r: 0.36, id: COFFIN + i.to_u32() })
     }
+    // A shotgun sends nine hits, but offers just one choice. The page has one shared trigger.
+    let picked = [false; 2]
+    let flat = g.mode == bxr.abi.MODE_FLAT
     for n in 0..g.arms.hits.len() {
         let hit = g.arms.hits[n]
-        if hit.id < COFFIN || hit.id >= COFFIN + 3 { continue }
+        if hit.id < COFFIN || hit.id >= COFFIN + 3 || picked[hit.hand] { continue }
+        if hit.gun == .Machine && !g.arms.grips[hit.hand].down { continue }
         let i = (hit.id - COFFIN).to_u64()
+        if !g.place.offers(i) { continue }
+        picked[hit.hand] = true
+        if flat { picked[1 - hit.hand] = true }
         let gun = bxr.arms.GUNS[i]
-        // On a page nobody can say which hand it is, so the second shot is for the other one.
-        let hand = if g.arms.held[hit.hand].gun == gun { 1 - hit.hand } else { hit.hand }
+        let hand = if flat && g.arms.held[hit.hand].gun == gun { 1 - hit.hand } else { hit.hand }
         if g.arms.held[hand].gun == gun { continue }
         g.arms.give(hand, gun)
+        if g.arms.grips[hit.hand].held {
+            if flat { g.release = [true; 2] } else { g.release[hand] = true }
+        }
         g.chose[hand] = true
         let at = home_at(g, gun_place(i))
         g.arms.fx.sparks(at, math.Vec3.Z, 20, 3.0, v3(1.0, 0.7, 0.3))
         g.arms.fx.glow(at, math.Vec3.ZERO, 0.5, 1.2, 0.25, v3(1.0, 0.6, 0.25))
-        g.arms.points.leap(mut w, at.add(v3(0.0, 0.5, 0.0)), match gun { .Revolver => "Revolver", .Shotgun => "Sawn-off", .Machine => "Machine" }, 1.3, AMBER)
+        let name = match gun {
+            .Revolver => if hand == 0 { "Left revolver" } else { "Right revolver" }
+            .Shotgun => if hand == 0 { "Left sawn-off" } else { "Right sawn-off" }
+            .Machine => if hand == 0 { "Left machine pistol" } else { "Right machine pistol" }
+        }
+        g.arms.points.leap(mut w, at.add(v3(0.0, 0.5, 0.0)), name, 1.1, AMBER)
         g.arms.say(mut w, bxr.arms.S_SHUT, g.arms.grips[hand].at, 1.0, 0.8)
         w.sound(bxr.abi.SND_CHIME, at, 0.4 * g.arms.volume, 1.0)
         if g.mode != bxr.abi.MODE_FLAT { w.haptic(hand.to_u32(), 0.9, 90.0) }
@@ -1004,7 +1033,7 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let (half, tall) = f.half_view()
         let size = g.menu.screens.extent()
         g.menu.wide = half > 0.70
-        let far = larger(larger(size.x * 0.55 / half, size.y * 0.54 / tall), 1.0)
+        let far = larger(larger(size.x * 0.55 / half, size.y * 0.54 / tall), if half < 0.65 || g.menu.screens.screen == .Help { 0.68 } else { 1.0 })
         g.menu.place(bxr.input.Pose { pos: f.head.pos.add(f.head.forward().scale(far)), rot: f.head.rot })
         let d: f32 = 1.2
         let corner = v3((0.085 - half) * d, (tall - 0.075) * d, -d)
@@ -1056,7 +1085,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         g.told = (shown, times)
         g.score.set_int(mut w, "", shown.to_i64())
         g.times.set_int(mut w, "x", times.to_i64())
-        g.times.set_color(mut w, if times >= 5 { RED } else { AMBER })
+        g.times.ink.set_color(mut w, if times >= 5 { RED } else { AMBER })
     }
     g.score.show(mut w, up)
     g.times.show(mut w, up && times > 1)
@@ -1095,10 +1124,10 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         if !on { g.line.show(mut w, false) } else {
             let out = unit(g.said * 5.0)
             let d: f32 = if flat { 2.2 } else { 4.6 }
-            let fit = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.big.block.width, 0.3), 2.6) } else { 4.4 }
+            let fit = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.big.ink.block.width, 0.3), 2.6) } else { 4.4 }
             let at = if flat { f.head.point(v3(0.0, tall * d * 0.42, -d)) } else { home_at(g, v3(0.0, g.eye + 2.85, -d)) }
             let rot = if flat { f.head.rot } else { bxr.ui.facing(at, eye) }
-            let small = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.line.block.width, 0.3), 2.2) } else { 4.0 }
+            let small = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.line.ink.block.width, 0.3), 2.2) } else { 4.0 }
             let beat = if g.pause.count > 0.0 { 1.0 + 0.5 * (g.pause.count - std.f32.floor(g.pause.count)) } else { 1.0 }
             g.big.place_at(mut w, bxr.input.Pose { pos: at, rot }, larger(fit * out * beat, 0.001))
             g.line.place_at(mut w, bxr.input.Pose { pos: at.add(rot.mul_vec3(v3(0.0, -0.115 * fit, 0.0))), rot }, larger(small * out, 0.001))
