@@ -280,6 +280,7 @@ export const EVENT_MUSIC = 8;
 export const EVENT_SONG = 9;
 export const EVENT_VOLUME = 14;
 export const EVENT_ROOM = 15;
+export const EVENT_STOP_SOUND = 16;
 export const EVENT_CHOOSE = 10;
 export const EVENT_BACK = 11;
 export const EVENT_HOME = 12;

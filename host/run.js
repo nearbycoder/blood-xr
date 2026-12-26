@@ -1301,6 +1301,9 @@ class App extends EventTarget {
           if (Number.isNaN(f[at + 4])) this.audio.play(a, f[at + 2], f[at + 3]);
           else this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6], f[at + 7]);
           break;
+        case abi.EVENT_STOP_SOUND:
+          this.audio.stopSound(a);
+          break;
         case abi.EVENT_HAPTIC:
           this.input?.pulse(a, f[at + 2], f[at + 3]);
           break;

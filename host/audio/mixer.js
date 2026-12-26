@@ -54,7 +54,7 @@ export class Mixer {
   #bus;
   #room;
   #voices = Array.from({ length: VOICES }, () => ({
-    source: null, gain: null, panner: null, send: null, x: 0, y: 0, z: 0, spatial: false, start: -1, until: -1, strength: 0,
+    id: 0, source: null, gain: null, panner: null, send: null, x: 0, y: 0, z: 0, spatial: false, start: -1, until: -1, strength: 0,
   }));
   #recent = new Map();
   #head = new Float64Array([NaN, 0, 0, 0, 0, 0, 1]);
@@ -132,6 +132,7 @@ export class Mixer {
     const voice = this.#take(now, strength, spatial);
     if (!voice) return false;
 
+    voice.id = id;
     voice.start = now;
     voice.until = now + buffer.duration / pitch + 0.02;
     voice.strength = strength;
@@ -223,12 +224,13 @@ export class Mixer {
     return quietest;
   }
 
-  /** Silence the world we left and make all slots available for the next one. */
-  clear() {
+  /** Fade one sound or every voice, releasing its slots for the very next cue. */
+  clear(id = 0) {
     const now = this.#ctx.currentTime;
-    this.#recent.clear();
+    if (id) this.#recent.delete(id);
+    else this.#recent.clear();
     for (const voice of this.#voices) {
-      if (!voice.gain) continue;
+      if (!voice.gain || (id && voice.id !== id)) continue;
       const linger = voice.until > now ? STEAL_FADE * 4 : 0;
       if (linger) {
         voice.gain.gain.setTargetAtTime(0, now, STEAL_FADE / 3);

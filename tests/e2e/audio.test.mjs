@@ -66,6 +66,30 @@ async function stage(t, script = '') {
   return s;
 }
 
+test('audio: a voice switch stops that sound, pause stops the rest and play can resume', async (t) => {
+  const { page, problems } = await stage(t);
+  const result = await page.evaluate(async () => {
+    const { render, energy, toBuffer } = window.lab;
+    const tone = toBuffer([Float32Array.from({ length: 96000 }, (_, i) => 0.04 * Math.sin(i * 0.1))]);
+    const counts = [];
+    const [left] = await render(2, [
+      [0, (m) => {
+        m.play(600, tone, 1, 1);
+        m.play(600, tone, 1, 1);
+        m.play(601, tone, 1, 1);
+        counts.push(m.active);
+      }],
+      [0.2, (m) => { m.clear(600); counts.push(m.active); }],
+      [0.6, (m) => { m.clear(); counts.push(m.active); }],
+      [1.5, (m) => { m.play(600, tone, 1, 1); counts.push(m.active); }],
+    ]);
+    return { counts, remaining: energy(left, 0.42, 0.57), quiet: energy(left, 1.3, 1.48), back: energy(left, 1.7, 1.9) };
+  });
+  assert.deepEqual(result.counts, [3, 1, 0, 1]);
+  assert.ok(result.quiet < -70 && result.remaining > -15 && result.back > -15, JSON.stringify(result));
+  assert.deepEqual(problems(), []);
+});
+
 test('audio: a full pool of loud voices stays below full scale', async (t) => {
   const { page } = await stage(t);
   const result = await page.evaluate(async () => {

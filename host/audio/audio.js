@@ -83,9 +83,14 @@ class AudioEngine {
     if (this.#loads.get(id) === turn) this.#sounds.set(id, [buffer]);
   }
 
+  /** Stop one sound, or all speech and effects. Keep the files for the next play. */
+  stopSound(id = 0) {
+    this.#mixer?.clear(id);
+  }
+
   /** Leaving a world drops its sound files. Keep the shared sounds, context and volume. */
   clear() {
-    this.#mixer?.clear();
+    this.stopSound();
     for (const id of this.#loads.keys()) this.#sounds.delete(id);
     this.#loads.clear();
   }
