@@ -1,0 +1,223 @@
+namespace graveshift
+
+test "the break pays for the hour just finished and keeps the chain together" {
+    for clean in [true, false] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 1)
+        if !clean { assert !p.g.night.blow() }
+        for _ in 0..10u64 { let _ = p.g.night.kill(.Walker, false, 4.0) }
+        let score = p.g.night.score
+        for _ in 0..190u64 { frame(mut p) }
+        let n = p.g.night
+        assert n.phase == .Break && n.hour == 2 && n.lives == LIVES
+        assert n.score - score == if clean { 1000 } else { 500 }
+        assert p.g.bonus.shown == (if clean { Notice.Unhurt } else { .Survived }, n.score - score)
+        assert n.chain == 10 && n.fuel == 10 && n.times() == 4
+        let left = n.left
+        for _ in 0..110u64 { frame(mut p) }
+        assert p.g.place.offers(1) && p.g.night.left == left
+        assert p.g.bonus.shown == (.Kindling, 2)
+        p.g.night.t = p.g.night.rest
+        frame(mut p)
+        assert p.g.night.phase == .Hour
+        assert !p.g.night.kill(.Walker, false, 4.0).blaze
+        let hot = p.g.night.kill(.Walker, false, 4.0)
+        assert hot.blaze && hot.chain == 12 && hot.times == 5
+        assert p.g.night.longest == 12
+    }
+}
+
+test "finishing an order at the bell pays at once and lets both rewards be read" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 1)
+    p.g.orders = 7
+    for _ in 0..180u64 { frame(mut p) }
+    assert p.g.night.score == 1000 + FILLED && p.g.orders == 39
+    assert p.g.bonus.shown == (.Unhurt, 1000)
+    for _ in 0..145u64 { frame(mut p) }
+    assert p.g.bonus.shown == (.Order, FILLED)
+}
+
+test "the last four seconds to choose a gun wait through a pause and count-in" {
+    let p = before_midnight(bxr.abi.MODE_FLAT)
+    p.g.night.t = p.g.night.rest - 3.5
+    frame(mut p)
+    assert p.g.bonus.shown == (.Closing, 4)
+    let before = p.g.night.t
+    set_paused(mut p.g, mut p.w, true)
+    for _ in 0..90u64 { frame(mut p) }
+    set_paused(mut p.g, mut p.w, false)
+    for _ in 0..90u64 { frame(mut p) }
+    assert p.g.night.t == before && p.g.bonus.shown == (.Closing, 4)
+    for _ in 0..150u64 {
+        if !p.g.pause.still() { break }
+        frame(mut p)
+    }
+    assert !p.g.pause.still()
+    for _ in 0..180u64 { frame(mut p) }
+    assert p.g.place.offers(1) && p.g.bonus.shown == (.Closing, 2)
+    for _ in 0..150u64 { frame(mut p) }
+    assert p.g.night.phase == .Hour && p.g.bonus.shown == (.None, 0)
+}
+
+test "a twelfth kill at the bell saves all seven seconds for the next hour" {
+    let n = Night.new(false, false, 15)
+    n.hour = 2
+    n.begin()
+    n.owed = 0
+    for _ in 0..KINDLING { let _ = n.kill(.Runner, false, 4.0) }
+    let _ = n.step(0, 10, 0.1, 0.1)
+    assert n.phase == .Last && n.blaze == BLAZE
+    let _ = n.step(0, 10, 0.3, 1.7)
+    assert n.phase == .Break
+    let (points, clean) = n.reward()
+    assert points == 2000 && clean
+    let _ = n.step(0, 10, BREAK, BREAK)
+    assert n.phase == .Hour && n.blaze == BLAZE && n.chain == 12
+    let _ = n.step(1, 10, 0.01, 0.1)
+    assert (n.blaze - 6.9).abs() < 0.001
+    assert !n.blow()
+    assert n.blaze == 0.0 && n.chain == 0 && n.fuel == 0
+}
+
+test "finishing a pack early does not cost a chain while the yard is empty" {
+    let n = Night.new(false, false, 4)
+    n.hour = 3
+    n.begin()
+    n.wait = 6.0
+    let _ = n.kill(.Runner, false, 5.0)
+    for _ in 0..6u64 {
+        if n.step(0, 16, 0.1, 0.1) is .Some(_) { break }
+    }
+    assert n.first == 1 && n.left == n.patience()
+}
+
+test "the last limper's bone must land or be shot before the reward" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 2)
+    let i = p.g.horde.raise(.Limper, v3(0.4, 0.0, -9.0), math.Vec3.ZERO) ?? { assert false; return }
+    for _ in 0..720u64 {
+        frame(mut p)
+        if p.g.bones.flying() > 0 { break }
+    }
+    assert p.g.bones.flying() == 1
+    let head = p.g.horde.dead[i].joints[bxr.arms.HEAD]
+    fire_at(mut p, 1, head)
+    assert p.g.horde.standing() == 0 && p.g.bones.flying() == 1
+    assert p.g.night.phase == .Hour
+    let score = p.g.night.score
+    for _ in 0..405u64 { frame(mut p) }
+    assert p.g.night.phase == .Break && p.g.night.tally.clean == 0
+    assert p.g.night.hurt == 1 && p.g.night.lives == LIVES && p.g.night.score - score == 1000
+}
+
+test "restart clears waiting enemies and damage while keeping the best score" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 6)
+    let _ = p.g.night.kill(.Runner, true, 5.0)
+    let score = p.g.night.score
+    set_paused(mut p.g, mut p.w, true)
+    for _ in 0..8u64 { p.g.wanted.push(.Runner) }
+    p.g.dread = [1.0; 2]
+    press(mut p, .Restart)
+    assert p.g.stage == .Playing && p.g.night.hour == 1 && p.g.night.lives == LIVES
+    assert p.g.night.score == 0 && p.g.best[0] == score
+    assert p.g.horde.standing() == 0 && p.g.wanted.is_empty()
+    assert p.g.dread == [0.0f32; 2]
+}
+
+test "a full yard keeps the next arrivals until there is room" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 6)
+    let total = p.g.horde.dead.len() + 3
+    for _ in 0..total { p.g.wanted.push(.Walker) }
+    for _ in 0..total + 4 { frame(mut p) }
+    assert p.g.horde.standing() + p.g.wanted.len() == total
+    let before = p.g.wanted.len()
+    p.g.horde.dead[0].state = .Gone
+    frame(mut p)
+    assert p.g.wanted.len() == before - 1
+}
+
+test "repeated tolls do not pile up reinforcements behind a full guard" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 7)
+    p.g.mercy = 100.0
+    p.f.dt = 0.05
+    for _ in 0..800u64 { frame(mut p) }
+    let most = crowd(7, false, false).most.to_u64()
+    assert p.g.horde.standing() == most && p.g.night.owed == 0
+}
+
+test "the front rank stays within a portrait page even after going around a stone" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, 0.46, 0.05, 300.0)
+    let (wide, _) = p.f.half_view()
+    press(mut p, .PlayNight)
+    p.g.night.hour = 6
+    p.g.night.begin()
+    p.g.mercy = 100.0
+    p.f.dt = 1.0 / 30.0
+    let struck = 0u32
+    for _ in 0..30 * 35u64 {
+        frame(mut p)
+        for n in p.g.horde.news {
+            if n.what != .Struck { continue }
+            struck += 1
+            assert n.at.x.abs() < wide * (PAGE_BACK - n.at.z)
+        }
+    }
+    assert struck > 10
+}
+
+test "a limper throws only from the side of the room somebody can see" {
+    for facing in [true, false] {
+        let p = player(bxr.abi.MODE_AR, 1.6)
+        quiet(mut p, 2)
+        assert p.g.horde.posts.is_empty()
+        let turn: f32 = std.f32.PI
+        bxr.stage.look(mut p.f, bxr.input.Pose { pos: p.f.head.pos, rot: math.Quat.from_rotation_y(turn) })
+        let _ = p.g.horde.raise(.Limper, v3(0.0, 0.0, if facing { 7.5 } else { -7.5 }), math.Vec3.ZERO)
+        let seen = false
+        for _ in 0..410u64 {
+            frame(mut p)
+            if p.g.bones.flying() > 0 { seen = true; break }
+        }
+        assert seen == facing
+    }
+}
+
+test "a bone cannot skip over a still head between frames" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 2)
+    let _ = p.g.horde.raise(.Limper, v3(0.0, 0.0, -8.0), math.Vec3.ZERO)
+    for _ in 0..430u64 {
+        frame(mut p)
+        if p.g.bones.flying() > 0 { break }
+    }
+    assert p.g.bones.flying() == 1
+    let at = p.g.bones.all[0]
+    p.g.bones.all[0].t = at.life - 0.001
+    p.f.dt = 0.1
+    frame(mut p)
+    assert p.g.night.lives == LIVES - 1
+}
+
+test "a crawler at the slab can be seen and shot by either hand or a mouse" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        for hand in 0..2u64 {
+            if mode == bxr.abi.MODE_FLAT && hand == 0 { continue }
+            let p = player(mode, 1.6)
+            quiet(mut p, 2)
+            let i = p.g.horde.raise(.Crawler, v3(0.0, 0.0, -3.4), p.f.head.pos) ?? { assert false; return }
+            for _ in 0..540u64 {
+                frame(mut p)
+                if p.g.horde.dead[i].state == .Striking { break }
+            }
+            let d = p.g.horde.dead[i]
+            assert d.state == .Striking && d.joints[bxr.arms.HEAD].y > TOMB_TOP
+            fire_at(mut p, hand, d.joints[bxr.arms.HEAD])
+            assert p.g.night.kills == 1 && p.g.night.lives == LIVES
+        }
+    }
+}
