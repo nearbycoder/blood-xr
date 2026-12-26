@@ -255,6 +255,12 @@ test('a phone tap leaves the ball alone and a short finger pull strikes once', {
   await frames(page, 6);
   assert.match(await said(page), /after 0 strokes/);
   await hold(490);
+  await touch('touchMove', [{ x: 195, y: 600 }]);
+  await frames(page, 6);
+  await touch('touchCancel');
+  await frames(page, 6);
+  assert.match(await said(page), /after 0 strokes/);
+  await hold(490);
   await touch('touchMove', [{ x: 195, y: 506 }]);
   await frames(page, 6);
   await shot(page, 'phone-aim');
@@ -263,6 +269,39 @@ test('a phone tap leaves the ball alone and a short finger pull strikes once', {
   await until(page, 'after 1 strokes');
   await frames(page, 65);
   assert.match(await said(page), /after 1 strokes/);
+  assert.deepEqual(errors, []);
+});
+
+test('abandoned pulls and a change of players never charge the next ball', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { saves: { card: '2 3 0 0 0 0 0 0 0' } });
+  await page.keyboard.press('Enter');
+  await until(page, 'On hole 3');
+  await page.keyboard.down('Space');
+  await frames(page, 15);
+  await page.keyboard.press('r');
+  await frames(page, 30);
+  await page.keyboard.up('Space');
+  await frames(page, 6);
+  assert.match(await said(page), /after 0 strokes/);
+  await page.mouse.move(690, 375);
+  await page.mouse.down();
+  await frames(page, 5);
+  await page.mouse.move(710, 525, { steps: 6 });
+  await frames(page, 5);
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await frames(page, 5);
+  await page.mouse.up();
+  assert.match(await said(page), /after 0 strokes/);
+  await page.keyboard.down('Space');
+  await frames(page, 30);
+  await page.keyboard.up('Space');
+  await until(page, 'after 1 strokes');
+  await ask(page, 'players', { number: 4 });
+  await frames(page, 4);
+  assert.match(await said(page), /after 0 strokes. Player 1 of 4 plays/);
+  assert.match(await ask(page, 'round', { action: 'replay' }), /no putt/);
+  await ask(page, 'players', { number: 1 });
+  assert.match(await said(page), /after 0 strokes.*2 of 9 holes in 5 strokes/);
   assert.deepEqual(errors, []);
 });
 

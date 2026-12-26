@@ -284,7 +284,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let act = g.menu.step(mut w, rays, f.head.pos, f.blend, !flat, g.off(), dt)
     if g.wish_hole is .Some(id) { act = .Hole { id }; g.wish_hole = .None }
     if g.wish is .Some(a) { act = a; g.wish = .None }
-    if act == .Nothing { act = pressed(mut g, f) }
+    let space = (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 && (g.keys & bxr.abi.KEY_SPACE) == 0
+    act = pressed(mut g, f, act)
     if f.menu_open && !g.menu.up() && f.mode != bxr.abi.MODE_FLAT { act = .Pause }
     if act != .Nothing { obey(mut g, mut w, f, act) }
 
@@ -298,7 +299,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.meet(mut w)
         g.judge(mut w, f, now)
     }
-    play_club(mut g, mut w, f, actors, dt)
+    if f.mode == bxr.abi.MODE_VR { swing_club(mut g, mut w, f, actors, dt) } else {
+        pull_back(mut g, mut w, f, actors, dt, space && act == .Nothing)
+    }
     g.seen = f.head.pos
     g.celebrate(mut w, now)
 
@@ -489,13 +492,13 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     g.to_ball()
     if other && g.mode == bxr.abi.MODE_FLAT { g.cam_set = false }
     g.tell(mut w)
-    if id < HOLES { w.save("hole", "$id") }
+    if id < HOLES && !g.party.on() { w.save("hole", "$id") }
     w.sound_near(bxr.abi.SND_CHIME, 0.22 * g.volume(), 0.8)
 }
 
 /// Writes the card and what goes with it.
 fn Game.tell(mut g: Game, mut w: bxr.World) {
-    g.menu.write_card(mut w, g.card, g.at, g.strokes, if g.party.on() { "Player ${g.party.turn + 1}   " } else { "" })
+    g.menu.write_card(mut w, g.card, g.at, g.strokes, g.stroke_line(), if g.party.on() { "Player ${g.party.turn + 1}   " } else { "" })
     g.menu.enable_card(mut w, g.tape.used > 0)
     g.menu.write_extras(mut w, g.card, g.night, g.unlocked(), count_bits(g.buttons_found))
     g.menu.write_party(mut w, g.party)
@@ -602,7 +605,17 @@ fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .Next => { if g.all_in() { g.end_round(mut w) } else { go_on(mut g, mut w, g.at) } }
         .ToBall => { g.jumps += 1; g.to_ball(); w.sound_near(bxr.abi.SND_CLICK, 0.3 * g.volume(), 1.0) }
         .Replay => { g.paused = false; g.play_tape(mut w) }
-        .Restart => { let id = g.at; if id < HOLES && !g.all_in() { g.card.took[id] = 0; g.note() }; go_to(mut g, mut w, id) }
+        .Restart => {
+            let id = g.at
+            // Even after the ninth, "Play this hole again" reopens just this player's score.
+            if id < HOLES && g.card.took[id] > 0 {
+                g.card.took[id] = 0
+                g.note()
+                g.pints = g.filled()
+                keep_card(g, mut w)
+            }
+            go_to(mut g, mut w, id)
+        }
         .Pause => { if g.menu.screen == .Pause { g.paused = false; g.menu.open(mut w, .None) } else { g.open(mut w, .Pause) } }
         .LeftHanded => { g.set.left = !g.set.left; g.hand = if g.set.left { 0 } else { 1 }; g.club.drop(); keep_settings(mut g, mut w) }
         .LittleBlood => { g.set.little = !g.set.little; if g.set.little { g.gore.wash() }; keep_settings(mut g, mut w) }
@@ -620,7 +633,7 @@ priv fn Game.open(mut g: Game, mut w: bxr.World, s: Screen) {
 
 /// Buttons and keys that need no pointing: B, X, Y's neighbour, a palm turned to the face or Escape for the menu,
 /// and A or Enter for whatever comes next.
-priv fn pressed(mut g: Game, f: bxr.input.Frame) -> Act {
+priv fn pressed(mut g: Game, f: bxr.input.Frame, chosen: Act) -> Act {
     let fresh = f.desktop.keys & (g.keys ^ 0xffff_ffff)
     g.keys = f.desktop.keys
     let hit: [bool; 2] = [false; 2]
@@ -628,6 +641,10 @@ priv fn pressed(mut g: Game, f: bxr.input.Frame) -> Act {
         hit[i] = f.hands[i].kind == bxr.abi.HAND_CONTROLLER && (f.hands[i].buttons & (g.buttons[i] ^ 0xffff_ffff) & bxr.abi.BTN_PRIMARY) != 0
         g.buttons[i] = f.hands[i].buttons
     }
+    // A simultaneous key or button belongs to the old screen. Consume its edge too.
+    if chosen != .Nothing { return chosen }
+    // A page also reports Space as the right controller's A. Charging mustn't re-aim the putt.
+    if f.mode == bxr.abi.MODE_FLAT && !g.menu.up() && g.over < 0.0 && (fresh & bxr.abi.KEY_SPACE) != 0 { hit[1] = false }
     let palm = f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND && g.tracker.hands[0].menu.down
     if hit[0] || palm || g.tracker.hands[1].menu.down || (fresh & bxr.abi.KEY_ESCAPE) != 0 {
         return if g.menu.up() && g.menu.screen != .Pause { if g.menu.screen == .Main || g.menu.screen == .Done || g.menu.screen == .Result { .Close } else { .Back } } else { .Pause }
@@ -720,9 +737,10 @@ priv fn Game.apart(g: Game, f: bxr.input.Frame) -> bool {
 /// Whether a stroke would count now.
 fn Game.ready(g: Game) -> bool { g.table.state == .Still && !g.paused && g.over < 0.0 && g.tape.now < 0.0 && g.finale == 0.0 }
 
-/// Moves the club and strikes.
-priv fn play_club(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
-    if f.mode == bxr.abi.MODE_VR { swing_club(mut g, mut w, f, actors, dt) } else { pull_back(mut g, mut w, f, actors, dt) }
+/// A controller can still have buttons while both its poses are missing. The tracker keeps its
+/// last pose so a held tool stays put. Never use the gap as part of a stroke.
+priv fn in_sight(a: bxr.interact.Actor, f: bxr.input.Frame, hand: u64) -> bool {
+    a.active && (f.mode == bxr.abi.MODE_FLAT || a.kind != bxr.abi.HAND_CONTROLLER || f.hands[hand].tracked != 0)
 }
 
 /// A real swing.
@@ -745,9 +763,9 @@ priv fn swing_club(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [b
     } }
     let s = g.tracker.hands[g.hand]
     if !s.live { g.holding = false } else if s.source == .Hand { if !s.select.held { g.holding = false } } else { g.holding = true }
-    let hold: Option<Hold> = if g.holding { hold_of(s, f, g.hand) } else { .None }
+    let hold: Option<Hold> = if g.holding && in_sight(actors[g.hand], f, g.hand) { hold_of(s, f, g.hand) } else { .None }
     let .Some(h) = hold else { g.club.drop(); return }
-    if dt == 0.0 { return }
+    if dt == 0.0 { g.club.drop(); return }
     let ball = g.spot.point(g.table.ball.pos)
     g.club.take(h, g.floor_for(g.club.at, ball), dt)
     if !g.ready() || w.rig != f.rig || g.loco.going() { g.club.armed = false; return }
@@ -765,8 +783,18 @@ priv fn Game.floor_for(g: Game, p: math.Vec3, ball: math.Vec3) -> f32 {
     ground_under(g.table.hole, l.x, l.z, g.table.clock) ?? 0.0
 }
 
+/// Flat controls report both a lost pointer and a deliberate release as button up. The page can
+/// cancel the pull as soon as it gets the browser's cancellation, before that next frame.
+@export("bxr_nine_pints_cancel_pull")
+pub fn cancel_pull(h: u64) {
+    let .Claimed(ticket) = std.hot.try_box_ticket<State>(h, KEY) else { return }
+    let (lease, s) = std.hot.box_open<State>(move ticket)
+    if s.game.mode == bxr.abi.MODE_FLAT { s.game.pull = Pull {} }
+    std.hot.box_restore<State>(move lease, move s)
+}
+
 /// On a page and on a table: press, pull back, let go.
-priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
+priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32, space: bool) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     if flat {
         // The keys turn the way ahead, and the space bar holds the power.
@@ -784,14 +812,14 @@ priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bx
     }
     let u = g.pull
     if !u.on {
-        if flat && (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 && !g.menu.up() {
+        if flat && space && !g.menu.up() {
             g.pull = Pull { on: true, keyed: true, way: g.dir }
             return
         }
         for i in 0..2u64 {
             if flat && i == 0 { continue }
             let a = actors[i]
-            if !a.active || !a.select.down || g.menu.over[i] || !flat && g.holder.caught(i) { continue }
+            if !in_sight(a, f, i) || !a.select.down || g.menu.over[i] || !flat && g.holder.caught(i) { continue }
             g.pull = Pull { on: true, hand: i, from: g.grasp(f, a), way: g.dir }
             w.sound_near(bxr.abi.SND_GRAB, 0.12 * g.volume(), 1.3)
             break
@@ -806,7 +834,7 @@ priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bx
     } else {
         let a = actors[u.hand]
         let s = g.tracker.hands[u.hand]
-        if !a.active || s.select.cancelled { g.pull = Pull {}; return }
+        if !in_sight(a, f, u.hand) || s.select.cancelled { g.pull = Pull {}; return }
         if !s.select.unsure() {
             let d = g.grasp(f, a).sub(u.from)
             let long = d.length()
@@ -1065,8 +1093,10 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
                 if acid { for _ in 0..3u64 { let d = g.gore.rng.in_sphere(); g.gore.puff(at.add(d.scale(0.05 * g.spot.k)), v3(d.x * 0.1, 0.35 * g.spot.k, d.z * 0.1), 0.28, 0.9) } }
                 g.gore.burst(at, v3(0.0, 1.0, 0.0), 2.0, 0.5, 26, 0.009)
                 if g.at < HOLES {
-                    g.strokes += 1
-                    g.pop(mut w, at.add(v3(0.0, 0.32 * larger(g.spot.k, 0.35), 0.0)), if acid { "Digested. One more" } else { "Off the hole. One more" }, 1.2, 1.8)
+                    let penalty = g.strokes < LIMIT
+                    if penalty { g.strokes += 1 }
+                    let words = if !penalty { "Eight. That's enough!" } else if acid { "Digested. One more" } else { "Off the hole. One more" }
+                    g.pop(mut w, at.add(v3(0.0, 0.32 * larger(g.spot.k, 0.35), 0.0)), words, 1.2, 1.8)
                     g.tell(mut w)
                 }
             }
@@ -1090,6 +1120,7 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         g.gore.burst(g.spot.point(b), v3(0.0, 1.0, 0.0), 0.8, 0.5, 8, 0.005)
         w.sound(bxr.abi.SND_DROP, g.spot.point(b), 0.35 * g.volume(), 1.0, BELL)
         g.spent(mut w)
+        if g.over < 0.0 { g.tell(mut w) }
     }
     if g.at == PALM && s == .In && g.table.since > 1.5 {
         g.table.tee()

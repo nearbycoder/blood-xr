@@ -1,0 +1,141 @@
+namespace nine_pints
+
+test "a recovered controller doesn't sweep through the ball or let go of a table putt" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_AR] { for gone in [true, false] {
+        let p = player(mode)
+        go_to(mut p.g, mut p.w, HEART)
+        p.wait(0.8)
+        let near = p.g.spot.point(p.g.table.ball.pos).add(v3(0.0, 0.8, 0.0))
+        let way = p.g.spot.turn(math.Vec3.NEG_Z)
+        if mode == bxr.abi.MODE_AR { p.draw_back(0.36) } else {
+            for _ in 0..40u64 { p.put_hand(1, near.sub(way.scale(0.075)), math.Vec3.Y.neg(), way); p.tick() }
+            assert p.g.club.armed
+        }
+        // Sometimes the whole source goes away. Sometimes just the grip and aim vanish.
+        if gone { p.f.hands[1].kind = bxr.abi.HAND_NONE }
+        p.f.hands[1].tracked = 0
+        p.tick()
+        assert !p.g.pull.on && !p.g.club.armed
+        p.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+        p.f.hands[1].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+        if mode == bxr.abi.MODE_AR { p.trigger(1, false) } else {
+            p.put_hand(1, near.add(way.scale(0.012)), math.Vec3.Y.neg(), way)
+        }
+        p.wait(0.2)
+        assert p.g.putts == 0 && p.g.ready()
+        if mode == bxr.abi.MODE_AR { p.draw_back(0.36); p.trigger(1, false); p.tick() } else { p.swing_at(1, 0.0, 0.3) }
+        assert p.g.putts == 1
+    } }
+}
+
+test "acid and a ball knocked out by the moving jaw charge once, up to eight" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.f.dt = 0.05
+    for id in [STOMACH, TEETH] { for before in [0u32, 6, 7] {
+        go_to(mut p.g, mut p.w, id)
+        p.g.strokes = before
+        let from = p.g.table.ball.pos
+        let (clock, v) = if id == STOMACH { (0.8f32, v3(-0.9, 0.0, -2.6)) } else {
+            (0.21347225f32, math.Quat.from_rotation_y(0.47668862).mul_vec3(v3(0.0, 0.0, -5.817028)))
+        }
+        p.g.table.set_clock(clock)
+        p.g.strike(mut p.w, p.g.spot.turn(v), math.Vec3.ZERO)
+        assert p.g.stroke_line() == "Stroke ${before + 1}"
+        let jaw = false
+        for _ in 0..100u64 {
+            p.tick()
+            for i in 0..p.g.table.bumped { if p.g.table.bumps[i].which != NOBODY { jaw = true } }
+            if p.g.table.state != .Rolling { break }
+        }
+        if id == TEETH { assert jaw && p.g.table.state == .Out } else { assert p.g.table.state == .Sunk }
+        let score = std.num.min(before + 2, LIMIT)
+        assert p.g.strokes == score && !p.g.ready()
+        for _ in 0..48u64 { p.tick() }
+        assert p.g.strokes == score && p.g.table.ball.pos.distance(from) < 0.001
+        if score == LIMIT {
+            assert p.g.card.took[id] == LIMIT && p.g.menu.screen == .Done && p.g.stroke_line() == "Score 8"
+        } else {
+            assert p.g.ready() && p.g.stroke_line() == "Stroke 3"
+        }
+    } }
+}
+
+/// A sequence of page pulls timed to the moving obstacles. Play every ball from its tee, then reopen
+/// the last hole. Each line gives the release time, angle in radians and launch speed.
+test "nine pulls finish a card and playing the last again leaves the other eight" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let lines: [(f32, f32, f32); 9] = [
+        (0.800f32, 0.00872665, 3.28)
+        (9.250f32, 0.016395478, 3.3668506)
+        (3.200f32, 0.072370574, 4.688413)
+        (2.000f32, -0.035178564, 3.1487572)
+        (5.950f32, 0.12452834, 3.963942)
+        (2.550f32, 0.37156528, 4.7114887)
+        (3.850f32, -0.17575665, 4.668957)
+        (3.650f32, -0.035136838, 2.6114867)
+        (5.925f32, 0.20425157, 4.1446514)
+    ]
+    let (half, tall) = p.f.half_view()
+    for i in 0..HOLES {
+        let (when, turn, speed) = lines[i]
+        p.f.dt = 0.05
+        p.f.desktop.keys = bxr.abi.KEY_ENTER
+        p.tick()
+        p.f.desktop.keys = 0
+        assert p.g.at == i && p.g.ready() && p.g.strokes == 0
+        p.f.desktop.cursor = v2(0.0, 0.0)
+        p.trigger(1, true)
+        p.tick()
+        let (s, c) = std.f32.sin_cos(turn)
+        let d = 0.035 + 0.62 * std.f32.pow((speed - 0.35) / (PAGE_FAST - 0.35), 1.0 / 1.35)
+        p.f.desktop.cursor = v2(d * s * tall / half, -d * c)
+        // Each regular frame takes two ticks. Two frames have passed. Save the last for release.
+        let ticks = std.f32.round(when * 40.0).to_u64()
+        for _ in 0..((ticks - 5) / 2) { p.tick() }
+        p.f.dt = if ticks % 2 == 1 { 0.025 } else { 0.05 }
+        p.trigger(1, false)
+        p.tick()
+        assert p.g.table.state == .Rolling && p.g.stroke_line() == "Stroke 1"
+        p.f.dt = 0.1
+        for _ in 0..180u64 { p.tick(); if p.g.table.state != .Rolling { break } }
+        assert p.g.table.state == .In && p.g.stroke_line() == "Score 1"
+        assert p.g.card.played() == i.to_u32() + 1 && (p.w.saved("card") ?? "") == p.g.card.pack()
+    }
+    assert p.g.card.full() && p.g.card.best_round == 9 && p.g.card.aces == 9
+    for _ in 0..50u64 { p.tick() }
+    assert p.g.menu.screen == .Done
+    p.f.dt = TICK
+    p.press(.Restart)
+    assert p.g.at == BRAIN && p.g.ready() && p.g.strokes == 0
+    assert p.g.card.took == [1, 1, 1, 1, 1, 1, 1, 1, 0] && p.g.pints == 8.0
+    assert (p.w.saved("card") ?? "") == p.g.card.pack() && (p.w.saved("best round") ?? "") == "9"
+    recall(mut p.g, mut p.w)
+    assert p.g.card.played() == 8 && p.g.card.best[BRAIN] == 1 && p.g.card.aces == 9
+}
+
+test "a key held through a handoff belongs to the player who pressed it" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.f.dt = 0.1
+    for n in 2..=MOST {
+        set_players(mut p.g, mut p.w, n)
+        obey(mut p.g, mut p.w, p.f, .NewRound)
+        for i in 0..n {
+            assert p.g.party.turn == i && p.g.at == GUT && p.g.strokes == 0
+            assert p.g.card.aces == 0 && p.g.card.best[GUT] == 0
+            let c = p.g.table.hole.cups[0].at
+            p.g.table.put(c.x, c.z + 0.22)
+            p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.7)), math.Vec3.ZERO)
+            p.f.desktop.keys = bxr.abi.KEY_SPACE
+            for _ in 0..10u64 { p.tick() }
+            assert p.g.table.state == .In && p.g.party.took[i][GUT] == 1
+            p.f.desktop.keys = bxr.abi.KEY_SPACE | bxr.abi.KEY_ENTER
+            for _ in 0..6u64 { p.tick() }
+            p.f.desktop.keys = 0
+            p.tick()
+            assert p.g.ready() && !p.g.pull.on && p.g.strokes == 0 && p.g.tape.used == 0
+        }
+        assert p.g.at == STOMACH && p.g.party.turn == 0 && p.g.filled() == 1.0
+        assert p.g.card.aces == 1 && p.g.card.best[GUT] == 1
+        assert p.w.saved("card") is .None && p.w.saved("hole") is .None
+    }
+}
