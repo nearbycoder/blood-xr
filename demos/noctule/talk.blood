@@ -20,9 +20,19 @@ fn talk(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, facing: f32, dt: f32)
     let board = on && !g.perched && keep_score(mut g, mut w)
     if on && g.perched {
         let touch = f.device == bxr.abi.DEVICE_PHONE
-        let id: u32 = if flat { if touch { 51 } else { 52 } } else { 50 }
-        g.words.tell(mut w, id, if flat { if touch { "Tap to let go" } else { "Click to let go" } } else { "Beat your arms to let go" }, .Lesson, 0.3)
-        g.words.shows = if flat { .Nothing } else { .Beat }
+        let id: u32 = if flat { if touch { 51 } else { 52 } } else if g.arms.thumbs { 53 } else { 50 }
+        // Read the height once on landing. The river is the same datum at every perch.
+        if g.words.told == id { g.words.left = 0.3 } else {
+            let how = match id {
+                51 => "Tap to fly"
+                52 => "Click or press Space to fly"
+                53 => "Left stick forward to fly"
+                _ => "Beat your arms to fly"
+            }
+            let metres = std.f32.round(g.flight.pos.y).to_i32()
+            g.words.tell(mut w, id, "$how\n$metres m above the river", .Lesson, 0.3)
+        }
+        g.words.shows = if flat || g.arms.thumbs { .Nothing } else { .Beat }
     } else { teach(mut g, mut w, f, on, dt) }
 
     // Lower than the way it flies, so that they cover the roofs and never what is ahead. They turn with the body
@@ -31,21 +41,34 @@ fn talk(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, facing: f32, dt: f32)
         let (half, tall) = f.half_view()
         let size = smaller(if f.device == bxr.abi.DEVICE_PHONE { 1.45 } else { 1.0 }, half * PAGE * 1.9 / 0.92)
         let at = on_page(f, tall * PAGE * 0.60)
-        (at, on_page(f, 0.115 * size - tall * PAGE), on_page(f, 0.245 * size - tall * PAGE), size)
+        (at, on_page(f, 0.115 * size - tall * PAGE), on_page(f, 0.264 * size - tall * PAGE), size)
     } else {
-        (ahead_of(f, g.hud, v3(0.0, -0.30, -1.50)), ahead_of(f, g.hud, v3(0.0, -0.58, -1.36)), ahead_of(f, g.hud, v3(0.0, -0.455, -1.38)), 1.0f32)
+        (ahead_of(f, g.hud, v3(0.0, -0.30, -1.50)), ahead_of(f, g.hud, v3(0.0, -0.72, -1.36)), ahead_of(f, g.hud, v3(0.0, -0.55, -1.38)), 1.0f32)
     }
     g.words.step(mut w, line, low, size, !on, board, dt)
+    let caption = if g.keeper.line == SILENCE { line } else if flat {
+        let (_, tall) = f.half_view()
+        on_page(f, if g.stage == .Over { -0.78 * tall * PAGE } else { larger(-0.50 * tall * PAGE, 0.40 * size - tall * PAGE) })
+    } else if g.stage == .Over { low } else { ahead_of(f, g.hud, v3(0.0, -0.45, -1.44)) }
+    g.words.subtitle(mut w, g.keeper.line, caption, size)
 
-    // Which way to the next ring, to the one that flees, or to what is after you.
+    // The dart takes its bearing from the eyes on a page, and from the body in a headset.
     let to: Option<math.Vec3> = .None
-    let alarm = false
+    let color = bxr.rgba(1.0, 0.50, 0.09, 1.0)
     if on && !g.perched {
-        if g.racing() && !g.run.over() { to = .Some(g.run.rings[g.run.next].at) }
-        if g.prey.hawk.live { to = .Some(g.prey.hawk.at) }
-        if g.mode == .Owl && (g.owl.hunts() || g.owl.mood == .Passing) { to = .Some(g.owl.at); alarm = true }
+        if g.racing() && !g.run.over() { to = .Some(g.run.aim()) }
+        else if g.mode == .Owl && (g.owl.hunts() || g.owl.mood == .Passing) {
+            to = .Some(g.owl.at)
+            color = bxr.rgba(1.0, 0.05, 0.03, 1.0)
+        } else if g.prey.hawk.live { to = .Some(g.prey.hawk.at) }
+        else if g.mode == .Hunt {
+            to = g.prey.guide(f.head.pos, forward(facing))
+            color = bxr.rgba(0.38, 0.87, 1.0, 1.0)
+        }
     }
-    g.show.point(mut w, seat.pos, to, 0.052 * size, alarm)
+    let q = if flat { f.head.rot } else { math.Quat.from_rotation_y(g.hud) }
+    let d = if to is .Some(p) { q.conjugate().mul_vec3(p.sub(f.head.pos)) } else { math.Vec3.ZERO }
+    g.show.point(mut w, seat, d, size, color)
 }
 
 priv fn on_page(f: bxr.input.Frame, up: f32) -> bxr.input.Pose { bxr.input.Pose { pos: f.head.point(v3(0.0, up, -PAGE)), rot: f.head.rot } }
@@ -75,7 +98,8 @@ priv fn keep_score(mut g: Game, mut w: bxr.World) -> bool {
         .Bells | .River => {
             g.words.score(mut w, g.run.time.to_u32())
             if g.quiet > 3.5 { g.words.beside(mut w, 0, "") }
-            g.words.under(mut w, 3, "Rings to go: ", (g.run.rings.len() - g.run.next).to_u32())
+            if g.run.circling { g.words.under(mut w, 5, "Circle to ring ", g.run.next.to_u32() + 1) }
+            else { g.words.under(mut w, 3, "Rings to go: ", (g.run.rings.len() - g.run.next).to_u32()) }
             true
         }
         .Owl => {
@@ -101,7 +125,7 @@ priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool, dt: f
     g.lesson += dt
     if g.lesson < 0.0 { return }
     let done = match step {
-        0 => wish.flap > 0.0 && g.lesson > 0.8
+        0 => (wish.flap > 0.0 || (g.arms.thumbs && wish.climb > 0.6)) && g.lesson > 0.8
         1 => wish.bank.abs() > 0.22 && g.lesson > 0.8
         2 => false
         _ => wish.tuck > 0.6 || wish.climb < -0.6
@@ -128,6 +152,8 @@ priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool, dt: f
         match step { 0 => "Tap to beat your wings", 1 => "Drag to steer", 2 => "Press Call to cry out", _ => "Drag down to dive" }
     } else if flat {
         match step { 0 => "Click to beat your wings", 1 => "Steer with the mouse", 2 => "Press E to cry out", _ => "Hold Shift to dive" }
+    } else if g.arms.thumbs {
+        match step { 0 => "Left stick forward to climb", 1 => "Move either stick sideways to turn", 2 => "Squeeze the grip to cry out", _ => "Left stick back to descend" }
     } else {
         match step {
             0 => "Beat your arms to climb"
@@ -136,8 +162,8 @@ priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool, dt: f
             _ => "Hands to your chest to dive"
         }
     }
-    g.words.tell(mut w, 1 + step + if flat { 10 } else if bare { 20 } else { 0 }, says, .Lesson, 0.4)
-    g.words.shows = if flat { .Nothing } else { match step { 0 => .Beat, 1 => .Tilt, 2 => .Call, _ => .Dive } }
+    g.words.tell(mut w, 1 + step + if flat { if touch { 40 } else { 10 } } else if g.arms.thumbs { 30 } else if bare { 20 } else { 0 }, says, .Lesson, 0.4)
+    g.words.shows = if flat || g.arms.thumbs { .Nothing } else { match step { 0 => .Beat, 1 => .Tilt, 2 => .Call, _ => .Dive } }
 }
 
 priv fn first_unlearnt(learnt: u32) -> u32 {

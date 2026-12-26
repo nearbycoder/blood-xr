@@ -1,0 +1,124 @@
+/// The roost keeper and the music share the gaps between calls.
+namespace noctule
+
+const WELCOME: u64 = 0
+const DISCOVERY: u64 = 1
+const RETURN: u64 = 2
+const SILENCE: u64 = 3
+const CAPTIONS: [str; 3] = ["The moths are out. Shall we fly?", "A golden moth! Always last in line.", "Home again. Fold your wings."]
+
+/// Each line is two short breaths. The second can be left unsaid if the player has already gone.
+@derive(Copy)
+struct Keeper {
+    said: [bool; 3] = [false; 3]
+    line: u64 = SILENCE
+    next: u64 = SILENCE
+    since: f32 = 0.0
+    phrase: u64 = 0
+    speaking: bool = false
+    again: f32 = 0.0
+    aloft: f32 = 0.0
+}
+
+fn Keeper.hush(mut k: Keeper) {
+    k.line = SILENCE
+    k.next = SILENCE
+    k.speaking = false
+}
+
+/// Invitations are for a first visit to the perch. A shortcut straight into flight skips them.
+fn keeper(mut g: Game, mut w: bxr.World, now: f32, dt: f32) {
+    let k = g.keeper
+    if g.stage == .Ledge || g.paused || dt <= 0.0 {
+        if g.perched { g.keeper.aloft = 0.0 }
+        g.keeper.hush()
+        return
+    }
+    if !g.perched {
+        g.keeper.said[WELCOME] = true
+        g.keeper.aloft += dt
+    } else if g.begun && g.leap is .None {
+        if k.aloft >= 5.0 { g.keeper.next = RETURN }
+        g.keeper.aloft = 0.0
+    }
+    let next = g.keeper.next
+    g.keeper.next = SILENCE
+    if next != SILENCE && !g.keeper.said[next] && now >= k.again && g.leap is .None {
+        g.keeper.line = next
+        g.keeper.said[next] = true
+        g.keeper.since = now
+        g.keeper.again = now + 5.0
+        g.keeper.phrase = 0
+        g.keeper.speaking = g.set.voice
+        return
+    }
+    if k.line == SILENCE { return }
+    let age = now - k.since
+    if age < 0.0 || age > 3.4 || (k.line == DISCOVERY) == g.perched {
+        g.keeper.hush()
+        return
+    }
+    // Leave a breath after the button, catch or bell. A stall mustn't queue up a late reply.
+    if !g.set.voice { g.keeper.speaking = false }
+    if !g.keeper.speaking || k.phrase == 2 { return }
+    let due = if k.phrase == 0 { 0.20f32 } else { [1.69f32, 1.51, 1.45][k.line] }
+    if age < due { return }
+    if age > due + 0.24 { g.keeper.speaking = false; return }
+    w.sound_near(g.sounds[S_KEEPER + k.line * 2 + k.phrase], 0.76, 1.0)
+    g.keeper.phrase += 1
+}
+
+@derive(Copy, Eq)
+enum Track { Off, Glass, Owl, Race, Air }
+
+@derive(Copy)
+struct Music {
+    track: Track = Track.Off
+    quiet: bool = false
+    beat: f32 = 0.0
+    heard: bool = false
+    waiting: f32 = 0.0
+    fallback: bool = false
+}
+
+/// Leave room for the first wave of answers. Only write a gain when it changes.
+fn music(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let m = g.music
+    let on = g.set.music && g.stage == .Flying && !g.paused && f.dt > 0.0
+    let track = if !on { Track.Off } else if g.mode == .Owl { Track.Owl } else if g.racing() { Track.Race } else if m.fallback { Track.Air } else { Track.Glass }
+    let quiet = g.keeper.speaking || (g.set.sounds && g.echo.age < 1.15)
+    let start = track != m.track
+    if m.track == .Glass {
+        if f.beat != bxr.abi.NO_BEAT {
+            g.music.beat = larger(f.beat, 0.0)
+            g.music.heard = true
+        } else if m.heard && on {
+            // The file has its own rest and release. Play from the top after the last sample.
+            g.music.beat = 0.0
+            start = true
+        } else if on && !start {
+            // A missing file or unsupported codec should only cost one request per visit.
+            g.music.waiting += f.dt
+            if g.music.waiting >= 8.0 {
+                g.music.fallback = true
+                track = .Air
+                start = true
+            }
+        }
+    }
+    if g.stage != .Flying || g.mode == .Owl || g.racing() { g.music.beat = 0.0 }
+    if !start && (track == .Off || m.quiet == quiet) { return }
+    g.music.quiet = quiet
+    let gain = match track { .Off => 0.0f32, .Glass => 0.31, .Owl => 0.26, .Race => 0.22, .Air => 0.16 } * if quiet { 0.40 } else { 1.0 }
+    if !start { w.music_volume(gain); return }
+    g.music.track = track
+    g.music.heard = false
+    g.music.waiting = 0.0
+    match track {
+        .Off => { w.stop_music() }
+        .Glass => { w.song("../../demos/noctule/sounds/glass-over-the-river.ogg", 64.0, 0.0, gain, g.music.beat) }
+        .Owl => { w.music(124.0, 666, gain) }
+        .Race => { w.music(104.0, 77, gain) }
+        .Air => { w.music(64.0, 1412, gain) }
+    }
+}

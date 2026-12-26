@@ -1,0 +1,255 @@
+namespace noctule
+
+test "timing of a slanting pass is judged in the plane of the ring" {
+    let r = Run.new(Plan.new(), .Bells)
+    let g = r.rings[0]
+    let right = g.way.cross(math.Vec3.Y).normalize_or_zero()
+    let rim = g.at.add(right.scale(g.wide * 1.15))
+    let inside = rim.sub(right.scale(0.8)).sub(g.way.scale(0.2))
+    let outside = rim.add(right.scale(0.8)).add(g.way)
+    assert r.step(outside, inside, 0.09) == .No
+    assert r.step(inside, outside, 0.09) == .Through
+    let next = r.rings[1]
+    let edge = next.at.add(next.way.cross(math.Vec3.Y).normalize_or_zero().scale(next.wide * 1.15))
+    let side = next.way.cross(math.Vec3.Y).normalize_or_zero()
+    assert r.step(edge.add(side.scale(0.8)).sub(next.way.scale(0.2)), edge.sub(side.scale(0.8)).add(next.way), 0.09) == .Missed
+}
+
+test "timing a diagonal pass through an arch works in either direction" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let g = p.g.plan.gaps[WAYS[1]]
+    let side = g.way.cross(math.Vec3.Y).normalize_or_zero()
+    let rim = g.at.add(side.scale(g.wide * 1.15))
+    for dir in [1.0f32, -1.0] {
+        let along = g.way.scale(dir)
+        look_for_ways(mut p.g, mut p.w, rim.add(side).sub(along.scale(0.2)), rim.sub(side).add(along))
+        assert p.g.book.ways == 0
+        look_for_ways(mut p.g, mut p.w, rim.sub(side).sub(along.scale(0.2)), rim.add(side).add(along))
+        assert p.g.book.ways == 2
+        p.g.book.ways = 0
+    }
+}
+
+test "a ghost keeps the same timing on uneven frames" {
+    let plan = Plan.new()
+    for dt in [0.016f32, 0.057, 0.093] {
+        let r = Run.new(plan, .River)
+        r.rings.truncate(2)
+        r.rings[0] = Ring { at: math.Vec3.ZERO, way: math.Vec3.X, wide: 4.0 }
+        r.rings[1] = Ring { at: v3(13.0, 0.0, 0.0), way: math.Vec3.X, wide: 4.0 }
+        let at = v3(-0.3, 0.0, 0.0)
+        for i in 0..200u64 {
+            let seconds = if i % 2 == 0 { dt } else { 0.037f32 }
+            let now = at.add(math.Vec3.X.scale(10.0 * seconds))
+            let _ = r.step(at, now, seconds)
+            at = now
+            if r.over() { break }
+        }
+        dbg("step ${dt}, flight ${r.time} s, ghost starts at ${r.trace[0].x}")
+        assert r.over() && (r.time - 1.3).abs() < 0.0001
+        for i in 0..4u64 { assert (r.trace[i].x - 4.0 * i.to_f32()).abs() < 0.0001 }
+    }
+}
+
+test "timing of new strings does not starve open sky at twenty frames a second" {
+    let plan = Plan.new()
+    let p = Prey.new(11)
+    let got: [Catch; 4] = [Catch { at: math.Vec3.ZERO, gold: false, points: 0, run: 0 }; 4]
+    for _ in 0..9u64 { let _ = p.step(plan, v3(0.0, 105.0, 0.0), math.Vec3.X, 0.05, mut got) }
+    let count: u64 = 0
+    for m in p.moths { if m.live { count += 1 } }
+    dbg("moths after 450 ms at 20 Hz: $count")
+    assert count >= 5 * STRING
+}
+
+test "timing a last hawk moth as the twentieth catch still fills the book" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let here = v3(0.0, 100.0, 0.0)
+    p.g.mode = .Hunt
+    p.g.clock = 0.01
+    p.g.prey.last_light()
+    p.g.prey.caught = 19
+    p.g.prey.run = 19
+    p.g.prey.since = 0.1
+    p.g.prey.hawk = Hawk { live: true, at: here.add(math.Vec3.X) }
+    play(mut p.g, mut p.w, here, here, 0.02)
+    assert p.g.stage == .Over && p.g.prey.run == 20 && p.g.prey.longest == 20
+    assert p.g.prey.caught == 20 && p.g.book.did(DEED_TWENTY) && p.g.book.did(DEED_HAWK)
+}
+
+test "timing a call to shake off a hunting owl fills the book once" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.mode = .Owl
+    p.g.owl = Owl { mood: .Chasing, at: p.g.flight.pos.add(math.Vec3.X.scale(14.0)) }
+    p.g.echo.age = 9.0
+    call(mut p.g, mut p.w, p.g.flight.pos)
+    assert p.g.owl.mood == .Dazzled && p.g.owl.shaken == 1
+    assert p.g.book.did(DEED_OWL)
+    call(mut p.g, mut p.w, p.g.flight.pos)
+    assert p.g.owl.shaken == 1 && p.g.owl.strikes == 0
+}
+
+test "timing of a close pass counts a bowl between two frames" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let at = p.g.plan.bowls[0].at.add(v3(0.0, 4.12, 0.0))
+    play(mut p.g, mut p.w, at.sub(math.Vec3.X), at.add(math.Vec3.X), 0.09)
+    assert p.g.sips == 1 && p.g.bowls.found == 1
+}
+
+test "timing of a chase cannot hit the owl's old position" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.mode = .Owl
+    let here = v3(0.0, 100.0, 0.0)
+    p.g.flight.velocity = math.Vec3.X.scale(10.0)
+    p.g.owl = Owl { mood: .Chasing, at: here.add(math.Vec3.X.scale(2.1)), vel: p.g.flight.velocity }
+    play(mut p.g, mut p.w, here, here.add(math.Vec3.X), 0.1)
+    assert p.g.owl.strikes == 0
+}
+
+test "timing a parallel chase leaves a hawk beyond reach" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let here = v3(0.0, 100.0, 0.0)
+    p.g.prey.hawk = Hawk { at: here.add(math.Vec3.X.scale(3.2)), vel: math.Vec3.X.scale(10.0), live: true }
+    play(mut p.g, mut p.w, here, here.add(math.Vec3.X), 0.1)
+    assert p.g.prey.hawk.live && !p.g.book.did(DEED_HAWK)
+}
+
+test "timing a glancing pass catches a moth between frames" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let here = v3(0.0, 100.0, 0.0)
+    p.g.prey.lead(p.g.plan, 0, here.sub(math.Vec3.X.scale(15.0)), math.Vec3.X, 0.0, 0.0)
+    let at = here.add(v3(0.0, 2.12, 0.0))
+    play(mut p.g, mut p.w, at.sub(math.Vec3.Z), at.add(math.Vec3.Z), 0.09)
+    assert !p.g.prey.moths[0].live && p.g.prey.caught == 1
+}
+
+test "timing a bell after an ambient toll counts the flight alone" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let b = p.g.plan.bells[0]
+    p.w.rig.pos = p.w.rig.pos.add(b.sub(p.w.rig.to_world(p.f.head).pos))
+    set_paused(mut p.g, mut p.w, true)
+    fly_on(mut p, 3)
+    assert p.g.book.bells == 0
+    set_paused(mut p.g, mut p.w, false)
+    p.g.bell_rest[0] = 3.0
+    fly_on(mut p, 2)
+    assert p.g.book.bells & 1 == 1
+}
+
+test "a race guide leads back to the approach after missing the start" {
+    let r = Run.new(Plan.new(), .Bells)
+    let g = r.rings[0]
+    let over = g.at.add(g.way.cross(math.Vec3.Y).normalize_or_zero().scale(g.wide * 2.0))
+    assert r.step(over.sub(g.way), over.add(g.way), 0.08) == .No
+    assert !r.flying && r.circling && g.at.sub(r.aim()).dot(g.way) > 18.0
+    assert r.step(over.add(g.way), over.sub(g.way), 0.08) == .No
+    assert r.circling
+    assert r.step(over.sub(g.way), g.at.sub(g.way.scale(20.0)), 0.08) == .No
+    assert !r.circling && r.aim() == g.at && r.time == 0.0
+}
+
+test "a split follows the forward pass and the ghost holds its place during a penalty" {
+    let across = [math.Vec3.X, math.Vec3.NEG_X, v3(1.0, 0.5, 0.0)]
+    let .Some(t) = ghost_time(across, math.Vec3.ZERO, math.Vec3.X) else { assert false; return }
+    assert (t - 0.6).abs() < 0.001
+    let r = Run.new(Plan.new(), .Bells)
+    let first = r.rings[0]
+    let _ = r.step(first.at.sub(first.way), first.at.add(first.way), 0.1)
+    let g = r.rings[1]
+    let off = g.at.add(g.way.cross(math.Vec3.Y).normalize_or_zero().scale(g.wide * 2.0))
+    let _ = r.step(off.sub(g.way), off.add(g.way), 0.1)
+    for i in 1..8u64 { assert r.trace[i].sub(off).length() < 0.001 }
+    let roof = v3(25.0, 42.0, -3.0)
+    r.record(roof, roof, RESTED)
+    assert (r.time - 8.15).abs() < 0.001 && r.trace[20] == roof
+}
+
+test "the dart stays face on, clears a settled aim and turns back for something behind" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let e = p.g.show.needle
+    for dir in [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y] {
+        p.g.show.point(mut p.w, bxr.input.Pose.IDENTITY, dir.add(math.Vec3.NEG_Z), 1.0, 0xffffffff)
+        assert p.w.shown(e) && p.w.shown(p.g.show.dial)
+        assert p.w.rot(e).mul_vec3(math.Vec3.NEG_Z).dot(dir) > 0.99
+    }
+    p.g.show.point(mut p.w, bxr.input.Pose.IDENTITY, v3(0.0, -0.01, -1.0), 1.0, 0xffffffff)
+    assert !p.w.shown(e) && !p.w.shown(p.g.show.dial)
+    p.g.show.point(mut p.w, bxr.input.Pose.IDENTITY, v3(0.1, 0.0, 1.0), 1.0, 0xffffffff)
+    assert p.w.shown(e) && p.w.rot(e).mul_vec3(math.Vec3.NEG_Z).x > 0.8
+}
+
+test "a moth reaching the inside of a call is heard once and can guide a hunt" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Hunt)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    let at = p.g.flight.pos
+    let way = forward(p.g.flight.heading)
+    p.g.prey.lead(p.g.plan, 0, at, way, 0.0, -0.1)
+    p.g.echo = Echo { at, age: 0.25, reach: 21.5 }
+    fly_on(mut p, 1)
+    assert p.g.prey.moths[0].lit == 5.0 && p.g.prey.marked == 0
+    fly_on(mut p, 2)
+    assert p.g.prey.moths[0].lit < 5.0 && p.g.prey.marked == 0
+    for i in 0..MOTHS { p.g.prey.moths[i].lit = 0.0 }
+    assert p.g.prey.guide(at, way) is .None
+}
+
+test "two missed rings cost six seconds and missing home gives no burst of speed" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .Bells)
+    p.g.run.next = 1
+    p.g.run.flying = true
+    p.g.run.time = 10.0
+    p.g.run.trace.push(p.g.run.rings[0].at)
+    let later = p.g.run.rings[3]
+    play(mut p.g, mut p.w, later.at.sub(later.way), later.at.add(later.way), 0.1)
+    assert p.g.run.next == 4 && p.g.run.missed == 2 && p.g.words.told == 92
+    assert (p.g.run.time - 16.1).abs() < 0.001
+    p.g.run.next = p.g.run.rings.len() - 1
+    let last = p.g.run.rings[p.g.run.next]
+    let past = last.at.add(last.way.cross(math.Vec3.Y).normalize_or_zero().scale(last.wide * 2.0))
+    play(mut p.g, mut p.w, past.sub(last.way), past.add(last.way), 0.1)
+    assert p.g.run.over() && p.g.stage == .Over && p.g.run.missed == 3
+    assert p.g.flight.surge == 0.0 && (p.g.run.time - 19.15).abs() < 0.001
+}
+
+test "meeting one's ghost leaves the next ring in sight" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let eye = p.g.flight.pos
+    let e = p.g.show.ghost
+    for far in [9.0f32, 3.0, 1.0, 0.0, 2.0] {
+        let pos = eye.add(math.Vec3.NEG_Z.scale(far))
+        p.g.show.ghost(mut p.w, .Some(pos), math.Vec3.NEG_Z, eye, 1.0)
+        assert p.w.shown(e) == (far > 1.5)
+        if p.w.shown(e) { assert p.w.scale(e).x <= 0.20 * far }
+        if far == 9.0 { assert p.w.scale(e).x == 1.15 }
+    }
+}
+
+test "both ghost races finish and save on uneven headset frames" {
+    let steps = [1.0f32 / 72.0, 0.09, 0.067, 0.05, 0.085]
+    for mode in [Mode.Bells, Mode.River] {
+        let p = visitor([("learnt", "15"), ("thumbs", "1")])
+        begin(mut p.g, mut p.w, mode)
+        fly_on(mut p, 45)
+        launch(mut p.g, mut p.w)
+        let i: u64 = 0
+        while p.g.stage == .Flying && i < 3400 {
+            let ring = p.g.run.rings[p.g.run.next]
+            let back = std.f32.clamp(ring.at.sub(p.g.flight.pos).dot(ring.way), 0.0, 9.0)
+            stick_to(mut p, ring.at.sub(ring.way.scale(back * 0.8)))
+            p.f.dt = steps[i % steps.len()]
+            frame(mut p)
+            i += 1
+        }
+        let route = p.g.run.route.index()
+        dbg("${mode.name()} home on uneven frames in ${p.g.run.time} s, ${p.g.run.missed} missed")
+        assert p.g.stage == .Over && p.g.run.over() && p.g.run.missed <= 3
+        let .Some(s) = p.w.saved(TRACE_KEYS[route]) else { assert false; return }
+        let ghost = unpack_trace(s)
+        assert ghost.len() == p.g.run.trace.len() && ghost.len() > 100 && s.len() <= 4096
+        assert ghost[0].sub(p.g.run.rings[0].at).length() < 5.5
+        assert ghost[ghost.len() - 1].sub(p.g.run.rings[p.g.run.next - 1].at).length() < 5.5
+    }
+}

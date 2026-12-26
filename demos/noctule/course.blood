@@ -121,8 +121,12 @@ pub struct Run {
     pub rings: Vec<Ring>
     pub next: u64 = 0
     pub time: f32 = 0.0
+    /// Time at the last ring, before the rest of that frame.
+    pub split: f32 = 0.0
     pub missed: u32 = 0
     pub flying: bool = false
+    /// On the far side of the ring. Lead back to its approach until there is room to turn.
+    pub circling: bool = false
     /// Where it was every so often.
     pub trace: Vec<math.Vec3>
     /// Rings in a row taken through the middle.
@@ -138,40 +142,75 @@ pub fn Run.new(plan: Plan, route: Route) -> Run {
 
 pub fn Run.over(r: Run) -> bool { r.next >= r.rings.len() }
 
+/// Record the places at the ghost's own steady beats. Waiting out a penalty has no travel.
+@inline(never)
+fn Run.record(mut r: Run, was: math.Vec3, now: math.Vec3, dt: f32) {
+    if dt <= 0.0 { return }
+    let end = r.time + dt
+    while r.trace.len() < MEMORY {
+        let beat = r.trace.len().to_f32() * BEAT
+        if beat > end { break }
+        r.trace.push(was.lerp(now, unit((beat - r.time) / dt)))
+    }
+    r.time = end
+}
+
 /// Moves on from `was` to `now` in `dt` seconds. The clock starts at the first ring.
 pub fn Run.step(mut r: Run, was: math.Vec3, now: math.Vec3, dt: f32) -> Passed {
-    if r.over() { return .No }
-    if r.flying {
-        r.time += dt
-        while r.trace.len() < MEMORY && r.trace.len().to_f32() * BEAT <= r.time { r.trace.push(now) }
-    }
+    if r.over() || dt <= 0.0 { return .No }
     let at = r.rings[r.next]
     let done: Passed = .No
     let on: u64 = 1
-    if crosses(at, was, now) is .Some(far) {
+    let part: f32 = 0.0
+    if through_plane(at.at, at.way, was, now, false) is .Some((t, far)) {
+        part = t
         if far < at.wide * MIDDLE { done = .Clean } else if far < at.wide * 1.15 { done = .Through } else if far < 26.0 && r.flying { done = .Missed }
     }
     // A later ring taken first: those before it are missed, and the flight goes on.
     for k in 1..3u64 {
         if done != .No || !r.flying || r.next + k >= r.rings.len() { break }
         let later = r.rings[r.next + k]
-        if crosses(later, was, now) is .Some(far) && far < later.wide * 1.15 { done = .Missed; on = k + 1 }
+        if through_plane(later.at, later.way, was, now, false) is .Some((t, far)) && far < later.wide * 1.15 {
+            done = .Missed
+            on = k + 1
+            part = t
+        }
     }
-    if done == .No { return .No }
-    if !r.flying { r.flying = true; r.trace.push(now) }
+    if done == .No {
+        let ahead = at.at.sub(now).dot(at.way)
+        r.circling = ahead < 0.0 || (r.circling && ahead < DRAWS)
+        if r.flying { r.record(was, now, dt) }
+        return .No
+    }
+    r.circling = false
+    let cut = was.lerp(now, part)
+    if r.flying { r.record(was, cut, dt * part) } else { r.flying = true; r.trace.push(cut) }
     if done == .Missed {
         let n = if on == 1 { 1u32 } else { on.to_u32() - 1 }
-        r.time += MISSED * n.to_f32()
+        r.record(cut, cut, MISSED * n.to_f32())
         r.missed += n
     }
+    r.split = r.time
     r.clean = if done == .Clean { r.clean + 1 } else { 0 }
     r.next += on
-    if r.over() { .Home } else { done }
+    if r.over() {
+        // Let the ghost reach home even when the last beat fell just short.
+        if r.trace.len() < MEMORY && (r.trace.len() == 0 || (r.trace.len() - 1).to_f32() * BEAT < r.time) { r.trace.push(cut) }
+        return .Home
+    }
+    r.record(cut, now, dt * (1.0 - part))
+    done
 }
 
 /// Metres before a ring from which its air draws, and the greatest share of a glide's speed it draws with.
 const DRAWS: f32 = 18.0
 const DRAWN: f32 = 0.34
+
+/// The ring, or a place in front of it when the bat has come round the wrong way.
+fn Run.aim(r: Run) -> math.Vec3 {
+    let ring = r.rings[r.next]
+    if r.circling { ring.at.sub(ring.way.scale(DRAWS + ring.wide)) } else { ring.at }
+}
 
 /// The air streams together into the next ring: how it moves somebody at `p` who glides at `cruise`, toward the ring's
 /// middle and never along the flight. Whoever comes close enough gets through, whether they fly by thumb or by arm.
@@ -188,20 +227,29 @@ pub fn Run.draught(r: Run, p: math.Vec3, cruise: f32) -> math.Vec3 {
     side.scale(smaller(far * 0.9, cruise * DRAWN) * much / far)
 }
 
-/// How far from its middle a ring's plane was crossed, the right way.
-priv fn crosses(g: Ring, was: math.Vec3, now: math.Vec3) -> Option<f32> {
-    let a = was.sub(g.at).dot(g.way)
-    let b = now.sub(g.at).dot(g.way)
-    if a >= 0.0 || b < 0.0 { return .None }
-    .Some(now.sub(g.at).sub(g.way.scale(b)).length())
+/// Fraction of the frame at the plane and distance from the middle there. Arches count both ways.
+fn through_plane(at: math.Vec3, way: math.Vec3, was: math.Vec3, now: math.Vec3, both: bool) -> Option<(f32, f32)> {
+    let a = was.sub(at).dot(way)
+    let b = now.sub(at).dot(way)
+    if (a < 0.0) == (b < 0.0) || (!both && a >= 0.0) { return .None }
+    let t = a / (a - b)
+    .Some((t, was.lerp(now, t).sub(at).length()))
+}
+
+/// A finish can fall between beats. Older traces end at the last whole beat.
+priv fn span(i: u64, n: u64, finish: f32) -> f32 {
+    if finish <= 0.0 || i + 2 != n { return BEAT }
+    std.f32.clamp(finish - i.to_f32() * BEAT, 0.0, BEAT)
 }
 
 /// Where a ghost is at `time`, and whether it is still flying.
-pub fn ghost_at(trace: [math.Vec3], time: f32) -> Option<math.Vec3> {
+pub fn ghost_at(trace: [math.Vec3], time: f32, finish: f32 = 0.0) -> Option<math.Vec3> {
     let t = time / BEAT
     if trace.len() < 2 || t < 0.0 || t >= (trace.len() - 1).to_f32() { return .None }
     let i = t.to_u64()
-    .Some(trace[i].lerp(trace[i + 1], t - i.to_f32()))
+    let duration = span(i, trace.len(), finish)
+    if duration <= 0.0 || (finish > 0.0 && time >= finish) { return .None }
+    .Some(trace[i].lerp(trace[i + 1], unit((time - i.to_f32() * BEAT) / duration)))
 }
 
 /// How far a flight along `rings` is, from the first to the last.
@@ -234,19 +282,26 @@ pub fn old_bat(rings: [Ring], time: f32) -> Vec<math.Vec3> {
         out.push(a.at.scale(2.0 * t3 - 3.0 * t2 + 1.0).add(a.way.scale((t3 - 2.0 * t2 + t) * bow)).add(b.at.scale(3.0 * t2 - 2.0 * t3)).add(b.way.scale((t3 - t2) * bow)))
         gone += step
     }
+    if out.len() > 0 && out.len() < MEMORY && (out.len() - 1).to_f32() * BEAT < time { out.push(rings[rings.len() - 1].at) }
     out
 }
 
-/// When the ghost was at `at`, in seconds.
-pub fn ghost_time(trace: [math.Vec3], at: math.Vec3) -> Option<f32> {
+/// When the ghost was at `at`, in seconds. For a split, count only a forward crossing.
+pub fn ghost_time(trace: [math.Vec3], at: math.Vec3, way: math.Vec3 = math.Vec3.ZERO, finish: f32 = 0.0) -> Option<f32> {
     let best: f32 = 30.0
     let when: Option<f32> = .None
     for i in 1..trace.len() {
         let d = trace[i].sub(trace[i - 1])
-        let long = larger(d.dot(d), 0.0001)
-        let t = unit(at.sub(trace[i - 1]).dot(d) / long)
+        let to = at.sub(trace[i - 1])
+        let t: f32 = 0.0
+        if way == math.Vec3.ZERO { t = unit(to.dot(d) / larger(d.dot(d), 0.0001)) } else {
+            let along = d.dot(way)
+            let ahead = to.dot(way)
+            if along <= 0.0 || ahead < 0.0 || ahead > along { continue }
+            t = ahead / along
+        }
         let far = trace[i - 1].add(d.scale(t)).sub(at).length()
-        if far < best { best = far; when = .Some(((i - 1).to_f32() + t) * BEAT) }
+        if far < best { best = far; when = .Some((i - 1).to_f32() * BEAT + t * span(i - 1, trace.len(), finish)) }
     }
     when
 }
@@ -267,6 +322,7 @@ pub fn pack_trace(trace: [math.Vec3]) -> str {
 
 pub fn unpack_trace(s: str) -> Vec<math.Vec3> {
     let bytes: [u8] = s
+    if bytes.len() % 6 != 0 || bytes.len() > MEMORY * 6 { return [] }
     let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(bytes.len() / 6)
     for i in 0..bytes.len() / 6 {
         let v: [f32; 3] = [0.0; 3]
