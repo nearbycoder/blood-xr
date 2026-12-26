@@ -111,6 +111,20 @@ test('Noctule ships decodable sounds and a single score that follows the listene
   assert.deepEqual(errors, []);
 });
 
+test('Noctule cuts off the invitation mid-phrase and never speaks its second half after unmuting', async (t) => {
+  const { page, errors } = await listen(t, { saves: { sounds: '0', music: '0', voice: '1' } });
+  await press(page, fly);
+  await page.waitForFunction(() => window.mix.count('moths') === 1 && window.mix.peak() > 0.01);
+  await setting(page, 'voice', 'off');
+  await frames(page, 3);
+  await page.waitForTimeout(wait(300));
+  assert.ok(await page.evaluate(() => window.mix.peak() < 0.001));
+  await setting(page, 'voice', 'on');
+  await page.waitForTimeout(wait(2000));
+  assert.deepEqual(await page.evaluate(() => window.mix.shots.map((s) => s.name)), ['moths']);
+  assert.deepEqual(errors, []);
+});
+
 test('Noctule keeps earlier mute choices through a touch launch and can enable each channel alone', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await listen(t, { saves: { sounds: '0', music: '0' } });
   const finger = await page.context().newCDPSession(page);
