@@ -1,0 +1,216 @@
+/// The master is the skull on the top shelf. His voice keeps its pitch even when a potion
+/// changes the size of the listener. The bench can be turned down without losing a word.
+namespace apothecary
+
+const SOUND_WISHES: str = "apothecary.audio"
+
+@derive(Copy)
+struct SoundWishes {
+    music: bool = true
+    master: bool = true
+    bench: bool = true
+    captions: bool = true
+}
+
+fn SoundWishes.text(s: SoundWishes) -> str {
+    let a = if s.music { "1" } else { "0" }
+    let b = if s.master { "1" } else { "0" }
+    let c = if s.bench { "1" } else { "0" }
+    let d = if s.captions { "1" } else { "0" }
+    "$a$b$c$d"
+}
+
+fn sound_wishes(s: str) -> SoundWishes {
+    let b: [u8] = s
+    if b.len() != 4 { return SoundWishes {} }
+    for v in b { if v != 48 && v != 49 { return SoundWishes {} } }
+    SoundWishes { music: b[0] == 49, master: b[1] == 49, bench: b[2] == 49, captions: b[3] == 49 }
+}
+
+@inline(never)
+fn Sounds.play(s: Sounds, mut w: bxr.World, id: u32, at: math.Vec3, gain: f32, pitch: f32, carries: f32 = 1.0) {
+    if s.gain <= 0.0 { return }
+    // The little ticks confirming contact are already quiet enough for conversation.
+    let touch = id == bxr.abi.SND_GRAB || id == bxr.abi.SND_CLICK
+    w.sound(id, at, if touch { gain } else { gain * s.gain }, pitch, carries)
+}
+
+const WELCOME: u64 = 0
+const SECRET: u64 = 1
+const HARVEST: u64 = 2
+const DISCOVERY: u64 = 3
+const SALE: u64 = 4
+const QUIET: u64 = 5
+
+const LINES: [str; 5] = [
+    "Come closer, apprentice. Mind the cat."
+    "Try a coin and a pinch of moss."
+    "Oh! Money does grow on trees!"
+    "Ah, that's one for the book!"
+    "Sold! More sand for our hourglass."
+]
+
+// Loudness of the five takes in 50 ms steps. The jaw eases between these,
+// closing for the pauses and opening widest on the stressed syllables.
+priv const JAW: [str; 5] = [
+    "0579608466788788667623775547887200000589999419434686306000"
+    "0775788997075499864468730000008878005468885278788346654899543788877400"
+    "0046999987400000024897676159886414889888554558777885663000"
+    "036788777776665544343000009998406872207998763686930998620563000"
+    "0145599986664000000378956765998864304888887888853775545554000"
+]
+
+struct Audio {
+    words: [u32; 5]
+    plunk: u32
+    plink: u32
+    simmer: u32
+    fizz: u32
+    uncork: u32
+    /// One welcome per visit, across the page, VR and passthrough.
+    started: bool = false
+    said: u32 = 0
+    pending: u64 = QUIET
+    delay: f32 = 0.0
+    line: u64 = QUIET
+    elapsed: f32 = 0.0
+    speaking: bool = false
+    /// A one-shot already in the mixer may still be finishing when a menu is dismissed.
+    breath: f32 = 0.0
+    /// Short sounds are shared by both hands. Both still get the buzz.
+    grab_wait: f32 = 0.0
+    drop_wait: f32 = 0.0
+    fizz_wait: f32 = 0.0
+    bubbling: bool = false
+    song: Song = Song {}
+}
+
+fn Audio.new(mut w: bxr.World) -> Audio {
+    // The loader starts four requests at a time. On a cold visit a player can
+    // already be brewing while the rest of the tower's sounds are decoding.
+    let welcome = w.load_sound("../../demos/apothecary/audio/come-closer.mp3")
+    let plunk = w.load_sound("../../demos/apothecary/audio/plunk.mp3")
+    let plink = w.load_sound("../../demos/apothecary/audio/plink.mp3")
+    let simmer = w.load_sound("../../demos/apothecary/audio/simmer.mp3")
+    Audio {
+        words: [
+            welcome
+            w.load_sound("../../demos/apothecary/audio/pinch-of-moss.mp3")
+            w.load_sound("../../demos/apothecary/audio/money.mp3")
+            w.load_sound("../../demos/apothecary/audio/book.mp3")
+            w.load_sound("../../demos/apothecary/audio/sold.mp3")
+        ]
+        plunk, plink, simmer
+        fizz: w.load_sound("../../demos/apothecary/audio/fizz.mp3")
+        uncork: w.load_sound("../../demos/apothecary/audio/uncork.mp3")
+    }
+}
+
+/// Leave a breath after the chimes. There's only room for the latest news, never a backlog.
+fn Audio.offer(mut a: Audio, line: u64, delay: f32) {
+    if !a.started || a.breath > delay || (a.said & (1u32 << line.to_u32())) != 0 { return }
+    if a.pending == SALE || (a.pending == HARVEST && line == DISCOVERY) { return }
+    a.pending = line
+    a.delay = delay
+}
+
+fn Audio.arrive(mut a: Audio, f: bxr.input.Frame, hand: bxr.interact.Actor, since: u32) {
+    if a.started || f.dt <= 0.0 { return }
+    if f.mode == bxr.abi.MODE_FLAT {
+        if !hand.select.down && !hand.grab.down && f.desktop.keys == 0 && f.desktop.buttons == 0 { return }
+    } else if since < 4 { return }
+    a.started = true
+    a.offer(WELCOME, 0.52)
+}
+
+/// Before the first grab or toss, and once per frame afterwards.
+fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // On a slow phone the clip plays at full speed even when physics takes shorter steps.
+    let dt = if g.menu.up() { 0.0f32 } else { f.dt }
+    let prefs = g.wishes.sound
+    let hear = f.choices.volume > 0.0
+    let on = g.audio.started && prefs.bench && hear
+    g.loco.teleport.cues.sound = on
+    g.snd.gain = if on && dt > 0.0 { 1.0 } else { 0.0 }
+    g.audio.grab_wait = std.f32.max(0.0, g.audio.grab_wait - dt)
+    g.audio.drop_wait = std.f32.max(0.0, g.audio.drop_wait - dt)
+    g.audio.fizz_wait = std.f32.max(0.0, g.audio.fizz_wait - dt)
+    if !g.audio.started { return }
+    g.audio.breath = std.f32.max(0.0, g.audio.breath - f.dt)
+    let singing = on && (g.wonders.on(ARIA) || g.wonders.on(GREAT_WORK) || g.wonders.on(CHORD) || g.finale > 0.0)
+    if dt <= 0.0 {
+        // The master never comes back to finish an old sentence after a break.
+        g.audio.pending = QUIET
+        g.audio.line = QUIET
+        g.audio.speaking = false
+        g.tools.mouth = 0.0
+    } else {
+        if g.audio.pending == SECRET && !g.pot.mix.spent { g.audio.pending = QUIET }
+        if g.audio.pending == WELCOME && g.rush.on { g.audio.pending = QUIET }
+        g.tools.mouth = g.audio.tell(mut w, prefs.master && hear, prefs.captions, singing, dt)
+    }
+    if g.audio.speaking { g.snd.gain *= 0.52 }
+    // The headset's own menu holds the music on its beat. The game's menu does its own holding.
+    let level = if singing { 0.0f32 } else if g.audio.speaking { 0.17 } else { 0.43 }
+    if f.dt > 0.0 { g.audio.song.step(mut w, f.beat, !g.menu.up() && prefs.music && hear, level, dt) }
+}
+
+priv fn Audio.tell(mut a: Audio, mut w: bxr.World, voice: bool, captions: bool, singing: bool, dt: f32) -> f32 {
+    a.elapsed += dt
+    if a.line != QUIET {
+        let jaw: [u8] = JAW[a.line]
+        if a.elapsed > jaw.len().to_f32() * 0.05 + 0.64 { a.line = QUIET; a.speaking = false }
+    }
+    if a.pending != QUIET {
+        a.delay -= dt
+        if a.delay <= 0.0 {
+            let line = a.pending
+            a.pending = QUIET
+            if a.line == QUIET && !singing && (voice || captions) {
+                a.line = line
+                a.elapsed = 0.0
+                a.said |= 1u32 << line.to_u32()
+                a.speaking = voice
+                let jaw: [u8] = JAW[line]
+                a.breath = jaw.len().to_f32() * 0.05 + 0.64
+                if voice { w.sound(a.words[line], SKULL.add(v3(0.0, 0.10, 0.0)), 0.98, 1.0, 3.0) }
+            }
+        }
+    }
+    if a.line == QUIET { return 0.0 }
+    let jaw: [u8] = JAW[a.line]
+    let at = (a.elapsed * 20.0).to_u64()
+    if at < jaw.len() { (jaw[at] - 48).to_f32() / 9.0 } else { 0.0 }
+}
+
+/// One miniature, with a real ending. A fresh shift may call for an encore after it ends.
+struct Song {
+    asked: bool = false
+    heard: bool = false
+    done: bool = false
+    beat: f32 = 0.0
+    wait: f32 = 0.0
+    level: f32 = 0.0
+}
+
+priv fn Song.step(mut s: Song, mut w: bxr.World, beat: f32, on: bool, level: f32, dt: f32) {
+    if s.done { return }
+    if s.asked {
+        if beat != bxr.abi.NO_BEAT {
+            s.beat = std.f32.max(0.0, beat)
+            s.heard = true
+            if level != s.level { w.music_volume(level); s.level = level }
+        } else if s.heard { s.done = true; return } else {
+            // Give up on a slow or missing file before it can start out of context.
+            s.wait += dt
+            if s.wait > 6.0 { w.stop_music(); s.done = true; return }
+        }
+        if !on { w.stop_music(); s.asked = false }
+    } else if on {
+        s.asked = true
+        s.heard = false
+        s.level = level
+        s.wait = 0.0
+        w.song("../../demos/apothecary/audio/moss-and-money.mp3", 80.0, 0.0, level, s.beat)
+    }
+}

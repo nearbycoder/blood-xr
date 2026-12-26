@@ -1,0 +1,479 @@
+/// Whole visits as heard at the bench. Inspect what actually crosses the boundary to the mixer.
+namespace apothecary
+
+priv fn sounds_for(mut s: Sim, id: u32, seconds: f32) -> u32 {
+    let n = 0u32
+    for _ in 0..(seconds / s.f.dt).to_u64() {
+        tick(mut s)
+        n += s.s.heard(bxr.abi.EVENT_SOUND, id)
+    }
+    n
+}
+
+priv fn requests(s: Sim, kind: u32) -> u32 {
+    let count = 0u32
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        if s.s.events[i * bxr.abi.EVENT_STRIDE] == kind { count += 1 }
+    }
+    count
+}
+
+test "audio waits for a press on the page and greets a visitor only once between page and headset" {
+    let s = start(bxr.abi.MODE_FLAT)
+    for _ in 0..60u64 {
+        tick(mut s)
+        assert requests(s, bxr.abi.EVENT_SONG) == 0 && requests(s, bxr.abi.EVENT_SOUND) == 0
+    }
+    cursor(mut s, v3(0.65, 1.85, -1.2))
+    button(mut s, true); tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 1
+    button(mut s, false)
+    s.f.beat = 1.0
+    let welcome = s.g.audio.words[WELCOME]
+    assert sounds_for(mut s, welcome, 1.0) == 1
+    assert s.g.slate.line == WELCOME && s.g.snd.gain < 0.6 && s.g.audio.song.level < 0.2
+    assert s.g.tools.mouth > 0.0 && s.w.shown(s.g.slate.strip)
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_AR, bxr.abi.MODE_FLAT] {
+        s.f = bxr.stage.person(mode)
+        s.f.beat = 2.0
+        for _ in 0..98u64 {
+            tick(mut s)
+            assert requests(s, bxr.abi.EVENT_SONG) == 0
+            assert s.s.heard(bxr.abi.EVENT_SOUND, welcome) == 0
+        }
+    }
+    run(mut s, 1.5)
+    assert s.g.audio.line == QUIET && !s.w.shown(s.g.slate.strip)
+    assert s.g.snd.gain == 1.0 && s.g.audio.song.level > 0.4
+}
+
+test "audio on a slow phone the jaw, caption and music follow the sound clock" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.device = bxr.abi.DEVICE_PHONE
+    s.f.dt = 0.08
+    run(mut s, 0.6)
+    click(mut s, place_of(s, ready(s, MOSS)))
+    s.f.beat = 0.4
+    let welcome = s.g.audio.words[WELCOME]
+    assert sounds_for(mut s, welcome, 0.64) == 1 && s.g.slate.line == WELCOME
+    run(mut s, 3.7)
+    assert s.g.slate.line == QUIET && s.g.tools.mouth == 0.0
+    assert s.g.audio.song.level > 0.4 && s.g.snd.gain == 1.0
+}
+
+test "audio soft contacts keep their level under speech and still obey the bench switch" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 1.0)
+    assert s.g.audio.speaking && s.g.snd.gain < 0.6
+    for on in [true, false] {
+        s.g.wishes.sound.bench = on
+        tick(mut s)
+        let f = s.s.begin(mut s.w, mut s.f)
+        s.g.snd.play(mut s.w, bxr.abi.SND_GRAB, POT, 0.3, 1.0)
+        s.g.snd.play(mut s.w, bxr.abi.SND_CLICK, POT, 0.2, 1.0)
+        s.g.snd.play(mut s.w, s.g.audio.plunk, POT, 0.8, 1.0)
+        s.s.finish(mut s.w, f)
+        if on {
+            assert requests(s, bxr.abi.EVENT_SOUND) == 3
+            assert s.s.events[2] == 0.3f32.to_bits()
+            assert s.s.events[bxr.abi.EVENT_STRIDE + 2] == 0.2f32.to_bits()
+            assert s.s.events[2 * bxr.abi.EVENT_STRIDE + 2] == (0.8f32 * s.g.snd.gain).to_bits()
+        } else { assert requests(s, bxr.abi.EVENT_SOUND) == 0 }
+    }
+}
+
+test "audio leaves one caption for one lone coin or moss, never for two or a known recipe" {
+    for kind in [MOSS, COIN] {
+        let s = start(bxr.abi.MODE_FLAT)
+        run(mut s, 0.25)
+        click(mut s, place_of(s, ready(s, kind)))
+        let hint = s.g.audio.words[SECRET]
+        assert sounds_for(mut s, hint, 6.0) == 1
+        assert s.g.slate.line == SECRET && s.g.found.count() == 0
+        let partner = if kind == MOSS { COIN } else { MOSS }
+        click(mut s, place_of(s, ready(s, partner)))
+        let harvest = s.g.audio.words[HARVEST]
+        assert sounds_for(mut s, harvest, 6.0) == 1
+        assert s.g.found.has(MONEY) && s.g.slate.line == HARVEST
+        run(mut s, 3.0)
+        ring(mut s.g, mut s.w, 1.0)
+        s.g.audio.said = 0
+        s.g.pot.mix.season(kind, 1.0)
+        assert sounds_for(mut s, hint, 5.0) == 0
+    }
+}
+
+test "audio abandons a hint as soon as the other ingredient arrives, or the bell rings" {
+    for tidy in [true, false] {
+        let s = start(bxr.abi.MODE_VR)
+        run(mut s, 4.5)
+        s.g.pot.mix.season(COIN, 1.0)
+        s.g.pot.mix.ready = 0.998
+        tick(mut s)
+        assert s.g.audio.pending == SECRET
+        if tidy { ring(mut s.g, mut s.w, 1.0) } else { s.g.pot.mix.season(MOSS, 1.0) }
+        let hint = s.g.audio.words[SECRET]
+        assert sounds_for(mut s, hint, 1.1) == 0
+        assert s.g.audio.pending == QUIET
+    }
+}
+
+test "audio never gives the lone dose hint to a mixed pot or someone already throwing the partner" {
+    for mixed in [true, false] {
+        let s = start(bxr.abi.MODE_VR)
+        run(mut s, 4.5)
+        s.g.pot.mix.season(COIN, 1.0)
+        if mixed { s.g.pot.mix.season(FROG, 1.0) }
+        s.g.pot.mix.ready = 0.998
+        tick(mut s)
+        if !mixed {
+            assert s.g.audio.pending == SECRET
+            run(mut s, 0.60)
+            let moss = ready(s, MOSS)
+            send(mut s.g, mut s.w, moss)
+        }
+        let hint = s.g.audio.words[SECRET]
+        assert sounds_for(mut s, hint, 1.1) == 0
+    }
+}
+
+fn seat_corks(mut s: Sim, count: u64) {
+    let first = tool_at(s, .Cork)
+    let start = [place_of(s, first), place_of(s, first + 1)]
+    let top = [mouth_of(s.g, 0), mouth_of(s.g, 2)]
+    for n in 0..150u64 {
+        for h in 0..count {
+            let t = n.to_f32()
+            let high = v3(start[h].x, 1.24, start[h].z)
+            let over = v3(top[h].x, 1.24, top[h].z)
+            let p = start[h].lerp(high, smooth_step((t - 24.0) / 42.0))
+                .lerp(over, smooth_step((t - 66.0) / 38.0))
+                .lerp(top[h], smooth_step((t - 104.0) / 41.0))
+            hold(mut s, h, p, math.Quat.IDENTITY, n >= 14)
+        }
+        tick(mut s)
+        if n == 21 { for h in 0..count { assert s.g.held[h] == first + h } }
+    }
+    for h in 0..count {
+        assert s.g.things.all[first + h].plugs == 2 * h
+        assert s.g.grabber.held(h.to_u32()) is .None
+        hold(mut s, h, top[h], math.Quat.IDENTITY, false)
+    }
+    tick(mut s)
+}
+
+test "audio a seated cork does not push its flask across the bench or lose its target" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.35)
+    seat_corks(mut s, 1)
+    let at = place_of(s, 0)
+    run(mut s, 3.0)
+    assert place_of(s, 0).distance(at) < 0.003
+}
+
+test "audio pulling two corks together frees both bottles with a single pop" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.35)
+    let first = tool_at(s, .Cork)
+    seat_corks(mut s, 2)
+    for h in 0..2u64 {
+        assert !s.g.p.held(s.g.things.all[first + h].body)
+        hold(mut s, h, place_of(s, first + h), math.Quat.IDENTITY, true)
+    }
+    tick(mut s)
+    for h in 0..2u64 {
+        assert s.g.held[h] == first + h
+        assert s.g.things.all[first + h].plugs == NONE && !s.g.things.vessels[2 * h].cork
+    }
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.uncork) == 1
+    assert s.g.p.link_count() == 0
+}
+
+test "audio two corks seat at once without allocating and can pop without a pull" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.35)
+    let first = tool_at(s, .Cork)
+    let f = s.s.begin(mut s.w, mut s.f)
+    for h in 0..2u64 {
+        let pos = mouth_of(s.g, 2 * h).add(v3(0.0, 0.018, 0.0))
+        s.g.things.all[first + h].pose = still(pos)
+        s.g.p.teleport(s.g.things.all[first + h].body, pos, math.Quat.IDENTITY)
+    }
+    let before = std.perf.heap_allocs()
+    swallow(mut s.g, mut s.w, f)
+    assert std.perf.heap_allocs() - before == 0
+    assert s.g.p.link_count() == 2
+    for h in 0..2u64 {
+        uncork(mut s.g, mut s.w, first + h, true)
+        assert s.g.p.velocity(s.g.things.all[first + h].body).y > 4.0
+    }
+    s.s.finish(mut s.w, f)
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.snd.cork) == 1
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.uncork) == 1
+    assert s.g.p.link_count() == 0
+}
+
+test "audio a broken flask and the tidy bell both release their corks" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.35)
+    let first = tool_at(s, .Cork)
+    seat_corks(mut s, 2)
+    let at = place_of(s, 0)
+    smash(mut s.g, mut s.w, 0, at)
+    assert s.g.things.all[first].plugs == NONE && !s.g.things.vessels[0].cork
+    assert s.g.p.link_count() == 1
+    ring(mut s.g, mut s.w, 1.0)
+    assert s.g.p.link_count() == 0
+    for h in 0..2u64 {
+        assert s.g.things.all[first + h].plugs == NONE && !s.g.things.vessels[2 * h].cork
+        assert place_of(s, first + h) == s.g.things.all[first + h].home.pos
+    }
+}
+
+test "audio a clicked cork stops at the first flask and a second click pops it" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.35)
+    let first = tool_at(s, .Cork)
+    for v in [0u64, 2] { s.g.things.vessels[v].mix.volume = 0.08 }
+    let at = place_of(s, first)
+    click(mut s, at)
+    assert s.g.things.all[first].fly >= 0.0
+    for _ in 0..100u64 {
+        tick(mut s)
+        if s.g.things.all[first].plugs != NONE { break }
+    }
+    assert s.g.things.all[first].plugs == 0
+    assert s.g.things.all[first].fly < 0.0
+    let flask = place_of(s, 0)
+    run(mut s, 0.8)
+    assert place_of(s, 0).distance(flask) < 0.003
+    let top = place_of(s, first)
+    click(mut s, top)
+    assert s.s.heard(bxr.abi.EVENT_SOUND, s.g.audio.uncork) == 1
+    assert s.g.p.link_count() == 0
+}
+
+test "audio a cork without a full flask stays in reach and leaves orders alone" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.35)
+    let first = tool_at(s, .Cork)
+    let at = place_of(s, first)
+    click(mut s, at)
+    run(mut s, 0.9)
+    assert place_of(s, first).distance(at) < 0.02
+    assert s.g.things.all[first].hand == 9 && s.g.things.all[first].fly < 0.0
+    let shop = opened_shop()
+    let want = shop.g.rush.want
+    let words = shop.g.slate.written
+    click(mut shop, at)
+    assert shop.g.rush.want == want && shop.g.slate.written == words
+}
+
+test "audio a tap dips the mouth of a flask, scoops with a splash and leaves it ready for a cork" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.device = bxr.abi.DEVICE_PHONE
+    s.f.dt = 1.0 / 45.0
+    run(mut s, 0.35)
+    let start = s.g.pot.mix.volume
+    let at = place_of(s, 0)
+    click(mut s, at)
+    let count = sounds_for(mut s, s.g.snd.pour, 3.2)
+    assert count > 0
+    let volume = s.g.things.vessels[0].mix.volume
+    assert volume > 0.18 && volume <= start - s.g.pot.mix.volume + 0.001
+    assert place_of(s, 0).distance(at) < 0.02
+    let first = tool_at(s, .Cork)
+    let here = place_of(s, first)
+    click(mut s, here)
+    run(mut s, 0.9)
+    assert s.g.things.all[first].plugs == 0
+}
+
+test "audio a dragged empty flask scoops once without pouring it straight back" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.35)
+    let from = place_of(s, 0)
+    let to = s.g.pot.surface()
+    cursor(mut s, from); tick(mut s); tick(mut s)
+    button(mut s, true); tick(mut s)
+    for n in 0..30u64 { cursor(mut s, from.lerp(to, n.to_f32() / 29.0)); tick(mut s) }
+    run(mut s, 1.9)
+    let volume = s.g.things.vessels[0].mix.volume
+    assert volume > 0.15
+    run(mut s, 1.0)
+    assert s.g.things.vessels[0].mix.volume == volume
+    assert mouth_of(s.g, 0).y > POT.y + POT_RIM
+}
+
+test "audio plays one simmer and one reveal, with no new page speech for repeats or previews" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 4.5)
+    let line = s.g.audio.words[DISCOVERY]
+    let simmer = s.g.audio.simmer
+    let fizz = s.g.audio.fizz
+    wonder(mut s.g, mut s.w, VINES, 1.0, POT, true)
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_SOUND, fizz) == 0 && s.g.audio.pending == QUIET
+    for i in 0..2u64 {
+        ring(mut s.g, mut s.w, 1.0)
+        s.g.pot.mix.season(MOSS, 2.0)
+        let bubbles = 0u32
+        let bursts = 0u32
+        let book = 0u32
+        for _ in 0..(8.5 / s.f.dt).to_u64() {
+            tick(mut s)
+            bubbles += s.s.heard(bxr.abi.EVENT_SOUND, simmer)
+            bursts += s.s.heard(bxr.abi.EVENT_SOUND, fizz)
+            book += s.s.heard(bxr.abi.EVENT_SOUND, line)
+        }
+        assert bubbles == 1 && bursts == 1 && s.g.found.has(VINES)
+        assert book == (if i == 0 { 1u32 } else { 0 })
+    }
+}
+
+test "audio celebrates the first paid order, never a wrong brew or an elapsed shift" {
+    let s = opened_shop()
+    let sale = s.g.audio.words[SALE]
+    let wrong = (s.g.rush.want + 1) % FINDINGS
+    wonder(mut s.g, mut s.w, wrong, 1.0, POT)
+    assert s.g.audio.pending == QUIET
+    let wanted = s.g.rush.want
+    s.g.rush.left = s.f.dt * 0.5
+    wonder(mut s.g, mut s.w, wanted, 1.0, POT)
+    assert sounds_for(mut s, sale, 1.2) == 1
+    assert s.g.slate.line == SALE && s.g.rush.left > 10.0 && s.g.rush.served == 1
+    assert s.w.shown(s.g.slate.strip) && s.g.rush.portrait.who == s.g.rush.who
+    run(mut s, 3.0)
+    let next = s.g.rush.want
+    wonder(mut s.g, mut s.w, next, 1.0, POT)
+    assert sounds_for(mut s, sale, 1.2) == 0
+    s.g.rush.left = s.f.dt * 0.5
+    tick(mut s)
+    assert !s.g.rush.on
+    let late = s.g.rush.want
+    wonder(mut s.g, mut s.w, late, 1.0, POT)
+    assert sounds_for(mut s, sale, 1.2) == 0
+}
+
+test "audio can be silent with captions and keeps the old wishes, the book and settings across rebuilds" {
+    let s = start(bxr.abi.MODE_VR)
+    s.w.restore(SOUND_WISHES, "0001")
+    s.w.restore(WISHED, "110")
+    s.w.restore(MEMORY, "64")
+    for _ in 0..90u64 {
+        tick(mut s)
+        assert requests(s, bxr.abi.EVENT_SONG) == 0 && requests(s, bxr.abi.EVENT_SOUND) == 0
+    }
+    assert s.g.slate.line == WELCOME && s.w.shown(s.g.slate.strip)
+    assert s.g.wishes.sound.text() == "0001" && !s.g.wishes.naughty && s.g.found.has(VINES)
+    let other = start(bxr.abi.MODE_VR)
+    let saved = keep(s.g)
+    let _ = tool(mut other.g, mut other.w, "@load", saved)
+    assert other.g.wishes.sound.text() == "0001" && !other.g.wishes.naughty
+    assert other.g.audio.said == s.g.audio.said && other.g.audio.started
+    assert sound_wishes("0").text() == "1111" && sound_wishes("1x01").text() == "1111"
+    assert sound_wishes("1010").text() == "1010"
+}
+
+test "audio respects master mute and keeps bench, voice, music and captions independent" {
+    let s = start(bxr.abi.MODE_VR)
+    s.f.choices.volume = 0.0
+    run(mut s, 1.0)
+    assert !s.g.audio.song.asked && !s.g.audio.speaking && s.g.slate.line == WELCOME
+    assert s.g.snd.gain == 0.0
+    s.f.choices.volume = 0.8
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 1 && !s.g.audio.speaking
+    run(mut s, 4.0)
+    s.g.wishes.sound = sound_wishes("0100")
+    wonder(mut s.g, mut s.w, MONEY, 1.0, POT)
+    let harvest = s.g.audio.words[HARVEST]
+    assert sounds_for(mut s, harvest, 1.4) == 1
+    assert s.g.slate.line == QUIET && !s.g.audio.song.asked && s.g.snd.gain == 0.0
+}
+
+test "audio holds the song on pause, resumes from that beat and never loops the last note" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.4)
+    s.f.beat = 17.25
+    s.g.menu.open(mut s.w, .Main)
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_MUSIC) == 1 && s.g.audio.pending == QUIET
+    s.f.beat = bxr.abi.NO_BEAT
+    run(mut s, 1.0)
+    assert requests(s, bxr.abi.EVENT_MUSIC) == 0 && !s.g.audio.song.asked
+    s.g.menu.open(mut s.w, .None)
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_SONG) == 1
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if s.s.events[at] == bxr.abi.EVENT_SONG { assert s.s.events[at + 5] == 17.25f32.to_bits() }
+    }
+    s.f.beat = 18.0
+    tick(mut s)
+    s.f.dt = 0.0
+    tick(mut s)
+    assert requests(s, bxr.abi.EVENT_MUSIC) == 0 && requests(s, bxr.abi.EVENT_SONG) == 0
+    s.f.dt = 1.0 / 90.0
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    assert s.g.audio.song.done
+    for _ in 0..90u64 { tick(mut s); assert requests(s, bxr.abi.EVENT_SONG) == 0 }
+}
+
+test "audio a new shift can ask for exactly one encore when the tune has finished" {
+    let s = knows(bxr.abi.MODE_VR, [VINES, SNOWFALL, BUBBLES, RAINBOW, MIDAS])
+    s.f.beat = 65.2
+    tick(mut s)
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    assert s.g.audio.song.done && s.g.audio.song.heard
+    turn_over(mut s.g, mut s.w)
+    tick(mut s)
+    assert s.g.rush.on && requests(s, bxr.abi.EVENT_SONG) == 1 && s.g.audio.song.beat == 0.0
+    s.f.beat = 0.2
+    turn_over(mut s.g, mut s.w)
+    ring(mut s.g, mut s.w, 1.0)
+    for _ in 0..90u64 {
+        tick(mut s)
+        assert requests(s, bxr.abi.EVENT_SONG) == 0 && requests(s, bxr.abi.EVENT_MUSIC) == 0
+    }
+}
+
+test "audio the singing skull waits for the current sentence to finish" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 1.0)
+    assert s.g.audio.speaking
+    let sing = s.g.snd.aah
+    wonder(mut s.g, mut s.w, ARIA, 1.0, POT)
+    assert sounds_for(mut s, sing, 2.5) == 0
+    assert sounds_for(mut s, sing, 1.6) > 0 && !s.g.audio.speaking
+}
+
+test "audio gives the skull's aria its own space and drops late loads" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 4.5)
+    s.f.beat = 3.0
+    wonder(mut s.g, mut s.w, ARIA, 1.0, POT)
+    let page = s.g.audio.words[DISCOVERY]
+    assert sounds_for(mut s, page, 1.4) == 0 && s.g.audio.song.level == 0.0
+    ring(mut s.g, mut s.w, 1.0)
+    // A stopped wonder has 50 ms left to settle.
+    run(mut s, 0.12)
+    assert s.g.audio.song.level > 0.4 && s.g.audio.line == QUIET
+    let late = start(bxr.abi.MODE_VR)
+    run(mut late, 6.5)
+    assert late.g.audio.song.done && !late.g.audio.song.heard
+}
+
+test "audio captions keep clear of the skull and fit the little board without allocation" {
+    let s = start(bxr.abi.MODE_FLAT)
+    tick(mut s)
+    for i in 0..QUIET {
+        let before = std.perf.heap_allocs()
+        s.g.slate.subtitle(mut s.w, i)
+        assert std.perf.heap_allocs() == before
+        assert s.g.slate.caption.block.width < 0.70 && s.g.slate.caption.block.lines == 1
+        assert s.w.pos(s.g.slate.strip).z > SKULL.z + 0.08
+    }
+}
