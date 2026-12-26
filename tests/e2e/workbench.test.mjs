@@ -153,6 +153,12 @@ test('in VR a controller stacks blocks', async (t) => {
   await page.screenshot({ path: 'dist/shots/workbench-vr-tower.png' });
   const best = await saved(page);
   assert.ok(best > 95 && best < 105, `two cubes stand 10 cm tall, not ${best} mm`);
+  await page.evaluate(() => window.app.session.end());
+  await page.waitForFunction(() => !window.app.session);
+  // Give the opening show time to restart if it forgot that someone was building.
+  await page.waitForTimeout(wait(2400));
+  await drag(page, [0.19, 0.095, -0.02], RING);
+  await until(async () => (await saved(page)) === 150, 'a third cube on the same tower after leaving VR', wait(3500));
   assert.deepEqual(errors, []);
 });
 
@@ -170,12 +176,15 @@ for (const blend of ['alpha-blend', 'additive']) {
         const floor = await session.requestReferenceSpace('local-floor');
         const planeSpace = floor.getOffsetReferenceSpace(new XRRigidTransform({ x: pos[0], y: pos[1], z: pos[2] }));
         const polygon = [[-x, -z], [x, -z], [x, z], [-x, z]].map(([x, z]) => ({ x, y: 0, z }));
-        planes.add({ planeSpace, polygon, semanticLabel, orientation: 'horizontal', lastChangedTime: 1 });
+        const surface = [...planes].find((p) => p.semanticLabel === semanticLabel) ?? {};
+        Object.assign(surface, { planeSpace, polygon, semanticLabel, orientation: 'horizontal', lastChangedTime: performance.now() });
+        planes.add(surface);
       };
       window.furnish = async (session) => {
         await plane(session, [0, 0, 0], 3, 3, 'floor');
         await plane(session, [0.1, 0.72, -1.05], 1.0, 0.55, 'table');
       };
+      window.refine = (session) => plane(session, [0.1, 0.775, -1.05], 1.0, 0.55, 'table');
       Object.defineProperty(XRFrame.prototype, 'detectedPlanes', { get: () => planes });` });
     await page.reload();
     await lookDown(page);
@@ -192,9 +201,29 @@ for (const blend of ['alpha-blend', 'additive']) {
     await page.screenshot({ path: `dist/shots/workbench-ar-${blend}-tower.png` });
     const best = await saved(page);
     assert.ok(best > 95 && best < 105, `two cubes stand 10 cm tall, not ${best} mm`);
+    await page.evaluate(() => window.refine(window.app.session));
+    await page.waitForTimeout(wait(1200));
+    const raised = [bench[0], bench[1] + 0.055, bench[2]];
+    await carry(page, raised, [0.19, 0.075, -0.02], [0.47, 0.125, 0.205]);
+    await until(async () => (await saved(page)) === 150, 'a third cube at the refined tabletop height', wait(3500));
     assert.deepEqual(errors, []);
   });
 }
+
+test('the corners, full ruler and buttons fit after resizing from a narrow phone to a wide desktop', async (t) => {
+  const { page, errors, close } = await visit('workbench');
+  t.after(close);
+  for (const [width, height] of [[320, 840], [360, 800], [768, 1024], [960, 960], [1000, 800], [1280, 720], [1920, 740]]) {
+    await page.setViewportSize({ width, height });
+    await frames(page, 6);
+    const points = [[-0.7, 0.022, 0.35], [0.7, 0.022, 0.35], [0.671, 0.70, 0.155], [-0.30, -0.012, 0.40], [0.16, -0.012, 0.40]];
+    for (const p of points) {
+      const { x, y } = await onPage(page, p);
+      assert.ok(x > 0 && x < width && y > 0 && y < height, `${p} projected to ${x},${y} at ${width}×${height}`);
+    }
+  }
+  assert.deepEqual(errors, []);
+});
 
 test('on a phone the whole bench is in view, and a finger can stack blocks', async (t) => {
   const { page, errors, close } = await visit('workbench', { viewport: { width: 390, height: 780 } });

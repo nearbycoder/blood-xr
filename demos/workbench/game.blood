@@ -90,6 +90,8 @@ pub struct Game {
     /// The person has put the bench somewhere, so it stays there.
     chosen: bool = false
     pub on_real: bool = false
+    /// Follow refinements of this table without following the player's head around it.
+    table_id: Option<u32> = .None
     root: bxr.Entity
     legs: Vec<bxr.Entity>
     apron: bxr.Entity
@@ -279,12 +281,12 @@ pub fn setup(mut w: bxr.World) -> Game {
     let r = rule()
     for i in 1..35u64 {
         let long = i % 5 == 0
-        let wide: f32 = if long { 0.017 } else { 0.010 }
+        let wide: f32 = if long { 0.013 } else { 0.008 }
         let mark = still(v3(r.pos.x - r.half.x + wide * 0.5, i.to_f32() * 0.02, r.pos.z + r.half.z + 0.0004))
         let _ = fix(mut w, root, look.unit, look.wood, mark, v3(wide, 0.0018, 0.0008), tint(0x3a2417, false, false, 1.0))
     }
-    let slider = fix(mut w, root, look.cube, look.metal, still(r.pos), v3(1.35, 0.13, 0.42), brass)
-    let marker = fix(mut w, root, look.cube, look.wood, still(r.pos), v3(1.45, 0.09, 0.36), tint(0xb93a22, false, false, 1.0))
+    let slider = fix(mut w, root, look.cube, look.metal, still(r.pos), v3(0.60, 0.14, 0.27), brass)
+    let marker = fix(mut w, root, look.cube, look.wood, still(r.pos), v3(0.54, 0.12, 0.24), tint(0xb93a22, false, false, 1.0))
 
     // Legs and apron, for a room without a table.
     let leg = w.mesh(timber(v3(0.055, 1.0, 0.055), 0.006, 1, 0.2))
@@ -477,7 +479,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     walk_about(mut g, mut w, f, hands)
     if f.mode == bxr.abi.MODE_FLAT { hands[1].aim = f.sight() }
 
-    if f.mode == bxr.abi.MODE_AR { find_surfaces(mut g, f) }
+    if f.mode == bxr.abi.MODE_AR { find_surfaces(mut g, mut w, f) }
     glide(mut g, mut w, f)
     press_buttons(mut g, mut w, f, hands)
     if f.mode == bxr.abi.MODE_FLAT {
@@ -494,6 +496,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.with_guest = g.guests.carry(mut w, mut g.p, hands, busy, f.dt)
     for i in 0..2u64 { holding[i] = holding[i] || g.with_guest[i] }
     //-agent
+    // The return flight pauses physics. A hand can cross the whole layout before it resumes.
+    if g.stage == .Tidying || g.stale || g.moving_stand { g.hands.rest() }
     g.hands.update(mut w, mut g.p, f, hands, g.stand, holding, f.mode != bxr.abi.MODE_FLAT)
 
     direct(mut g, mut w, f)
@@ -536,6 +540,7 @@ priv fn walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bx
     // Whoever carries the bench would walk into it.
     if g.moving_stand { return }
     if g.loco.step(mut w, g.tracker, f).jumped {
+        g.hands.rest()
         g.grabber.jumped()
         g.poke.jumped()
     }
@@ -572,7 +577,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !g.resumed {
         g.since = 0
         g.shows = 0
-        g.touched = false
+        // Putting on or taking off a headset is still the same visit.
         g.chosen = false
         g.on_real = false
         w.rig = bxr.input.Rig {}
@@ -582,6 +587,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.moving_stand = false
     g.glide = .None
     g.floor_y = 0.0
+    g.table_id = .None
     for e in g.room { w.set_shown(e, !real) }
     for i in 0..g.found.len() { g.p.remove(g.found[i].body) }
     g.found.clear()
@@ -593,16 +599,34 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     set_stand(mut g, mut w, stand)
 }
 
+/// Keep the ruler, near corners and button strip in view. The page in index.html looks down
+/// one metre for every two forward. Pull back along that sightline just far enough for the
+/// limiting point, including some room above for the page controls.
+priv fn page_view(proj: math.Mat4) -> bxr.input.Rig {
+    let back = v3(0.0, 1.0, 2.0).normalize_or_zero()
+    let up = v3(0.0, back.z, -back.y)
+    let eye = v3(0.0, 1.64, 0.3).sub(FIRST.pos)
+    let r = rule()
+    let top = r.pos.add(r.half).sub(eye)
+    let edge = v3(BOARD.x, 0.022, BOARD.y).sub(eye)
+    let strip = strip_pose().point(v3(0.40, -0.045, 0.010)).sub(eye)
+    let across = proj.x_axis.x / 0.96
+    let side = std.f32.max(top.x * across + top.dot(back), edge.x * across + edge.dot(back))
+    let high = top.dot(up) * proj.y_axis.y / 0.79 + top.dot(back)
+    let low = -strip.dot(up) * proj.y_axis.y / 0.90 + strip.dot(back)
+    let distance = std.f32.max(std.f32.max(side, 0.0), std.f32.max(high, low))
+    bxr.input.Rig { pos: back.scale(distance) }
+}
+
 /// The first few frames in a headset, once the head is where it really is.
 priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.since < 1000 { g.since += 1 }
     if f.mode == bxr.abi.MODE_FLAT {
-        // A tall screen sees less to each side, so it stands further back.
-        let aspect = f.views[0].proj.y_axis.y / std.f32.max(f.views[0].proj.x_axis.x, 0.01)
-        if (aspect - g.aspect).abs() > 0.01 || g.since == 1 {
+        let proj = f.views[0].proj
+        let aspect = proj.y_axis.y / std.f32.max(proj.x_axis.x, 0.01)
+        if (aspect - g.aspect).abs() > 0.002 || g.since == 1 {
             g.aspect = aspect
-            let back = std.f32.clamp(1.25 - aspect, 0.0, 0.85)
-            w.rig = bxr.input.Rig { pos: v3(0.0, back * 0.45, back * 0.95) }
+            w.rig = page_view(proj)
         }
         return
     }
@@ -627,23 +651,59 @@ priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 }
 
+/// Take a place at the table once. If the room scan settles at a different height, ease to it
+/// without turning the bench or re-centring it on a player who has since walked around.
+priv fn at_table(mut g: Game, f: bxr.input.Frame) {
+    if g.since < 4 || g.moving_stand { return }
+    if !g.on_real {
+        if g.chosen { return }
+        if nearest_table(f) is .Some(i) {
+            let p = f.plane(i)
+            g.glide = .Some(on_table(p, f.head.pos))
+            g.table_id = .Some(p.id)
+            g.on_real = true
+        }
+        return
+    }
+    let to = g.glide ?? Spot { pos: g.stand.pos, yaw: bxr.input.heading(g.stand) }
+    // A room scan can also replace a plane. Only accept a replacement under the bench.
+    let at: Option<u64> = .None
+    for i in 0..f.plane_count {
+        if g.table_id == .Some(f.plane(i).id) && is_table(f.plane(i)) { at = .Some(i); break }
+    }
+    if at.is_none() { at = plane_under(f, to.pos) }
+    let .Some(i) = at else { return }
+    let p = f.plane(i)
+    g.table_id = .Some(p.id)
+    let y = table_height(p.pose, to.pos) + LIE
+    if (to.pos.y - y).abs() > 0.005 {
+        to.pos.y = y
+        g.glide = .Some(to)
+    }
+}
+
 /// Turns the headset's planes into solid ones, and lays the bench on the first table it finds.
-priv fn find_surfaces(mut g: Game, f: bxr.input.Frame) {
+priv fn find_surfaces(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    at_table(mut g, f)
+    let floor = g.floor_y
     for i in 0..f.plane_count {
         let q = f.plane(i)
         let level = is_level(q)
-        if level && q.label == LABEL_FLOOR { g.floor_y = q.pose.pos.y }
+        let support = level && g.on_real && g.table_id == .Some(q.id)
+        if g.since < 4 && is_table(q) { continue }
+        if level && q.label == LABEL_FLOOR && (q.pose.pos.y - floor).abs() >= 0.004 { g.floor_y = q.pose.pos.y }
         if !level && q.label != LABEL_WALL { continue }
         let at: Option<u64> = .None
         for k in 0..g.found.len() { if g.found[k].id == q.id { at = .Some(k) } }
         if at is .Some(k) {
             let was = g.found[k]
-            let same = was.half == q.half && was.pose.pos.distance(q.pose.pos) < 0.004 && was.pose.rot.dot(q.pose.rot).abs() > 0.99999
+            let same = was.half.sub(q.half).length() < 0.004 && was.pose.pos.distance(q.pose.pos) < 0.004
+                && was.pose.rot.dot(q.pose.rot).abs() > 0.99999
             if same { continue }
             g.p.remove(was.body)
-            g.found[k] = solid_plane(mut g.p, q, g.stand, level)
+            g.found[k] = solid_plane(mut g.p, q, g.stand, level, support)
         } else if g.found.len().to_u32() < bxr.abi.MAX_PLANES.to_u32() {
-            g.found.push(solid_plane(mut g.p, q, g.stand, level))
+            g.found.push(solid_plane(mut g.p, q, g.stand, level, support))
         }
     }
     let k: u64 = 0
@@ -656,15 +716,27 @@ priv fn find_surfaces(mut g: Game, f: bxr.input.Frame) {
         g.found[k] = g.found[last]
         g.found.truncate(last)
     }
-    if g.chosen || g.on_real || g.since < 5 || g.moving_stand { return }
-    if nearest_table(f) is .Some(i) {
-        g.glide = .Some(on_table(f.plane(i), f.head.pos))
-        g.on_real = true
+    // A late floor measurement also changes the fallback floor beyond the scanned polygon.
+    if g.floor_y != floor {
+        g.stale = true
+        let here = g.stand
+        set_stand(mut g, mut w, here)
     }
 }
 
-priv fn solid_plane(mut p: bxr.phys.Physics, q: bxr.input.Plane, stand: bxr.input.Pose, level: bool) -> Found {
-    let at = stand.relative(bxr.input.Pose { pos: q.pose.point(v3(0.0, -0.04, 0.0)), rot: q.pose.rot })
+/// While gliding up onto a table, its collider must stay under the board. A noisy tilt of the
+/// supporting plane should never put a corner through the level playing surface.
+priv fn plane_pose(pose: bxr.input.Pose, stand: bxr.input.Pose, support: bool) -> bxr.input.Pose {
+    let top = pose
+    if support {
+        top.pos.y = std.f32.min(table_height(pose, stand.pos), stand.pos.y - LIE)
+        top.rot = math.Quat.from_rotation_y(bxr.input.heading(pose))
+    }
+    stand.relative(bxr.input.Pose { pos: top.point(v3(0.0, -0.04, 0.0)), rot: top.rot })
+}
+
+priv fn solid_plane(mut p: bxr.phys.Physics, q: bxr.input.Plane, stand: bxr.input.Pose, level: bool, support: bool) -> Found {
+    let at = plane_pose(q.pose, stand, support)
     let half = v3(std.f32.max(q.half.x, 0.02), 0.04, std.f32.max(q.half.y, 0.02))
     let body = p.add(bxr.phys.Body { shape: .Box { half }, kind: .Static, pos: at.pos, rot: at.rot, layer: LAYER_FIXED, friction: 0.7 })
     Found { id: q.id, body, half: q.half, pose: q.pose, level }
@@ -691,11 +763,19 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     let same = was.pos == to.pos && was.rot == to.rot
     if same && !g.stale { return }
     if !same {
+        let turn = to.rot.conjugate().mul(was.rot)
         for i in 0..g.ids.len() {
-            let (pos, rot) = g.p.pose(g.ids[i])
-            if on_bench(pos) || g.p.held(g.ids[i]) { continue }
+            let id = g.ids[i]
+            let (pos, rot) = g.p.pose(id)
+            if on_bench(pos) || g.p.held(id) { continue }
             let at = to.relative(was.compose(bxr.input.Pose { pos, rot }))
-            g.p.teleport(g.ids[i], at.pos, at.rot)
+            // A teleport clears velocity. Change the coordinates of a throw as well as its pose.
+            let v = g.p.velocity(id)
+            let spin = g.p.angular_velocity(id)
+            g.p.teleport(id, at.pos, at.rot)
+            if v != math.Vec3.ZERO || spin != math.Vec3.ZERO {
+                g.p.set_velocity(id, turn.mul_vec3(v), turn.mul_vec3(spin))
+            }
         }
     }
     g.stand = to
@@ -711,7 +791,7 @@ priv fn set_stand(mut g: Game, mut w: bxr.World, to: bxr.input.Pose) {
     }
     for i in 0..g.found.len() {
         let q = g.found[i]
-        let at = to.relative(bxr.input.Pose { pos: q.pose.point(v3(0.0, -0.04, 0.0)), rot: q.pose.rot })
+        let at = plane_pose(q.pose, to, q.level && g.on_real && g.table_id == .Some(q.id))
         g.p.teleport(q.body, at.pos, at.rot)
     }
 
@@ -825,6 +905,8 @@ priv fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr
             if e == g.handle { g.moving_stand = true; g.glide = .None; g.chosen = true; g.on_real = false; g.stale = true }
         }
         if what.released[i] is .Some(t) {
+            // A release and the other hand's grip can arrive in the same frame.
+            if g.grabber.held((1 - i).to_u32()) == .Some(t.entity) { continue }
             noticed(mut g)
             if t.entity == g.handle { put_down(mut g, mut w, f); continue }
             let k = piece_of(g, .Some(t.entity))
@@ -867,6 +949,15 @@ priv fn carry_stand(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let pos = t.pose.pos.sub(rot.mul_vec3(grip))
     pos.y = std.f32.clamp(pos.y, g.floor_y + BOARD_THICK + 0.01, g.floor_y + 1.4)
     let next = bxr.input.Pose { pos: g.stand.pos.lerp(pos, bxr.anim.damp_factor(18.0, f.dt)), rot }
+    if f.mode == bxr.abi.MODE_AR {
+        g.on_real = false
+        if plane_under(f, next.pos) is .Some(i) {
+            let p = f.plane(i)
+            next.pos.y = std.f32.max(next.pos.y, table_height(p.pose, next.pos) + LIE)
+            g.table_id = .Some(p.id)
+            g.on_real = true
+        }
+    }
     set_stand(mut g, mut w, next)
 }
 
@@ -876,8 +967,11 @@ priv fn put_down(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     w.sound(bxr.abi.SND_DROP, g.stand.pos, 0.6, 0.7)
     if f.mode != bxr.abi.MODE_AR { return }
     if plane_under(f, g.stand.pos) is .Some(i) {
-        let ahead = g.stand.rot.mul_vec3(math.Vec3.Z)
-        g.glide = .Some(Spot { pos: v3(g.stand.pos.x, f.plane(i).pose.pos.y + LIE, g.stand.pos.z), yaw: std.f32.atan2(ahead.x, ahead.z) })
+        let p = f.plane(i)
+        let pos = g.stand.pos
+        pos.y = table_height(p.pose, pos) + LIE
+        g.glide = .Some(Spot { pos, yaw: bxr.input.heading(g.stand) })
+        g.table_id = .Some(p.id)
         g.on_real = true
         g.stale = true
     }
@@ -1263,9 +1357,10 @@ priv fn score(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let r = rule()
     let front = r.pos.z + 0.001
     let y = std.f32.clamp(g.slide.step(height, f.dt), 0.003, RULE_HEIGHT)
-    w.set_pos(g.slider, v3(r.pos.x, y + ROOT_DOWN, front))
+    // The two clips meet the scale from opposite edges, leaving the graduations readable.
+    w.set_pos(g.slider, v3(r.pos.x - 0.032, y + ROOT_DOWN, front))
     let mark = std.f32.clamp(g.record.best, 0.003, RULE_HEIGHT)
-    w.set_pos(g.marker, v3(r.pos.x, mark + ROOT_DOWN, front))
+    w.set_pos(g.marker, v3(r.pos.x + 0.038, mark + ROOT_DOWN, front))
     w.set_shown(g.marker, g.record.best > 0.0)
 
     if g.cheer > 0.0 {
