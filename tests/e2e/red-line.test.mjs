@@ -5,7 +5,7 @@ import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { wait } from './browser.mjs';
-import { ask, enter, frames, onPage as placeOnPage, until, visit } from './play-kit.mjs';
+import { ask, button, enter, frames, onPage as placeOnPage, saved, until, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -88,7 +88,10 @@ test('red-line: a mouse catches rings by pointing where they go by', async (t) =
   const { page, errors, close } = await visit('red-line');
   t.after(close);
   await ready(page);
-  await ask(page, 'ride');
+  await listen(page);
+  await page.waitForTimeout(wait(400));
+  await page.mouse.click(...await onPage(page, RIDE));
+  await until(async () => (await ride(page)).go === 1, 'the lever is ahead', wait(3000));
   await ask(page, 'scene', { metres: 246 });
   await ask(page, 'ride');
   // Metres along the line, to the right of the seat and up from the rails, as in rings.blood.
@@ -104,6 +107,10 @@ test('red-line: a mouse catches rings by pointing where they go by', async (t) =
   }
   const bits = (await ride(page)).rings.toString(2).replaceAll('0', '').length;
   assert.ok(bits >= 5, `${bits} rings`);
+  await until(async () => (await ride(page)).at > 299, 'the overhead hand rattles', wait(4000));
+  const brass = await page.evaluate(() => window.heard);
+  assert.equal(brass.filter((file) => file === 'sounds/catch.mp3').length, bits);
+  assert.equal(brass.filter((file) => file === 'sounds/rack.mp3').length, 2);
   assert.deepEqual(errors, []);
 });
 
@@ -281,3 +288,180 @@ for (const kind of ['controllers', 'hands']) {
     assert.deepEqual(errors, []);
   });
 }
+
+// Tap the host's final mix without connecting a second output. Record actual spatial playback and
+// the song requests separately, so a dropped sound or a late second request cannot pass unnoticed.
+async function listen(page) {
+  await page.evaluate((A) => {
+    const { x, audio } = window.app;
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (to, ...rest) {
+      if (to instanceof AudioDestinationNode && to.context instanceof AudioContext) {
+        const ear = to.context.createAnalyser();
+        ear.fftSize = 4096;
+        connect.call(this, ear);
+        const data = new Float32Array(ear.fftSize);
+        window.level = () => { ear.getFloatTimeDomainData(data); return Math.max(...data.map(Math.abs)); };
+      }
+      return connect.call(this, to, ...rest);
+    };
+    window.heard = [];
+    window.songs = [];
+    const play = audio.play.bind(audio);
+    audio.play = (...args) => {
+      const ok = play(...args);
+      if (ok) window.heard.push(x.loads.get(`${A.LOAD_SOUND} ${args[0]}`));
+      return ok;
+    };
+    const frame = x.frame.bind(x);
+    x.frame = (...args) => {
+      const result = frame(...args);
+      for (let i = 0; i < x.out[A.OUT_EVENTS]; i++) {
+        const k = i * A.EVENT_STRIDE;
+        if (x.events[k] === A.EVENT_SONG) window.songs.push([x.text(x.events[k + 1]), x.eventFloats[k + 5]]);
+      }
+      return result;
+    };
+    window.beat = () => x.input[A.IN_BEAT];
+  }, { ...abi });
+}
+
+test('red-line: sound files decode with headroom, the conductor waits for a press and the lever resumes his line', async (t) => {
+  const { page, errors, close } = await visit('red-line');
+  t.after(close);
+  await listen(page);
+  const lengths = { 'last-train': 3.68, 'mind-the-drop': 3.53, 'still-breathing': 3.20, 'all-five': 3.77, 'under-the-line': 26, catch: 0.49, rack: 1.28, 'rose-bell': 5.84 };
+  const mixes = await page.evaluate(async (files) => {
+    const { RATE, loudness, peak } = await import('/host/audio/dsp.js');
+    const ctx = new OfflineAudioContext(1, 1, RATE);
+    const out = [];
+    for (const name of files) {
+      const response = await fetch(`sounds/${name}.mp3`);
+      const buffer = await ctx.decodeAudioData(await response.arrayBuffer());
+      const samples = buffer.getChannelData(0);
+      out.push([name, buffer.duration, peak(samples), loudness(samples)]);
+    }
+    return out;
+  }, Object.keys(lengths));
+  for (const [file, seconds, peak, loud] of mixes) {
+    assert.ok(Math.abs(seconds - lengths[file]) < 0.04, `${file} lasts ${seconds} s`);
+    assert.ok(peak < 0.97 && loud > -25 && loud < -13, `${file} peaks at ${peak}, loudest 200 ms ${loud} LUFS`);
+  }
+  await ready(page);
+  assert.deepEqual(await page.evaluate(() => [window.app.audio.running, window.heard, window.songs]), [false, [], []]);
+  await page.mouse.click(...await onPage(page, RIDE));
+  await page.waitForFunction(() => window.beat() > 0.2 && window.level() > 0.04);
+  await ask(page, 'stop');
+  await page.waitForFunction((no) => window.beat() === no, abi.NO_BEAT);
+  const volume = (value) => page.evaluate(async ([key, value]) => (await import('/host/settings.js')).settings.choose(key, value), [abi.CHOICE_VOLUME, value]);
+  await volume(0);
+  await page.waitForFunction(() => window.level() < 0.0001);
+  await ask(page, 'ride');
+  await page.waitForFunction(() => window.beat() > 0.55);
+  assert.ok(await page.evaluate(() => window.level() < 0.0001), 'master mute includes the conductor');
+  await volume(0.8);
+  await page.waitForFunction(() => window.level() > 0.03);
+  const songs = await page.evaluate(() => window.songs);
+  assert.deepEqual(songs.map(([s]) => s), ['sounds/last-train.mp3', 'sounds/last-train.mp3']);
+  assert.ok(songs[0][1] === 0 && songs[1][1] > 0.1);
+  await ask(page, 'scene', { metres: 363, stay: 2.4 });
+  await page.waitForFunction(() => window.heard.includes('sounds/rose-bell.mp3'));
+  await frames(page, 8);
+  assert.equal(await page.evaluate(() => window.heard.filter((file) => file === 'sounds/rose-bell.mp3').length), 1);
+  assert.deepEqual(errors, []);
+});
+
+test('red-line: sound settings on a phone survive a reload, a late warning cannot start in the next room', async (t) => {
+  const { page, errors, close } = await visit('red-line', { viewport: { width: 390, height: 844 } });
+  t.after(close);
+  await ready(page);
+  const cdp = await page.context().newCDPSession(page);
+  await page.waitForTimeout(wait(600));
+  const x = await page.evaluate((v) => 1.22 * 0.95 / window.app.x.input[v + 16] - 0.33, abi.IN_VIEWS);
+  const tap = async (dx, y) => {
+    const yaw = Math.atan2(-x, 1.22);
+    const [a, b] = await onPage(page, [x + dx * Math.cos(yaw), y, -1.22 - dx * Math.sin(yaw)]);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: a, y: b }] });
+    await frames(page, 4);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await frames(page, 8);
+  };
+  await tap(0.125, 1.64);
+  // The next screen ignores held fingers for its first 300 ms.
+  await page.waitForTimeout(wait(400));
+  for (const [y, mask] of [[1.835, 1], [1.73, 3], [1.625, 7], [1.52, 15], [1.52, 7]]) {
+    await tap(0, y);
+    assert.equal(await saved(page, 'quiet'), String(mask));
+  }
+  await listen(page);
+  await tap(0, 1.41);
+  await page.waitForTimeout(wait(400));
+  assert.equal((await ride(page)).quiet, 7);
+  await tap(0, 1.84);
+  await until(async () => (await ride(page)).at > 6.5, 'a silent departure', wait(6000));
+  assert.deepEqual(await page.evaluate(() => window.songs), []);
+  assert.ok(await page.evaluate(() => !window.heard.some((name) => name?.startsWith('sounds/'))));
+  await page.reload();
+  await ready(page);
+  await page.waitForTimeout(wait(600));
+  assert.equal((await ride(page)).quiet, 7);
+  await listen(page);
+  await tap(0.125, 1.64);
+  await page.waitForTimeout(wait(400));
+  await tap(0, 1.73);
+  assert.equal(await saved(page, 'quiet'), '5');
+  await tap(0, 1.41);
+  let release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  await page.route('**/mind-the-drop.mp3', async (route) => { await waiting; await route.continue(); });
+  await ask(page, 'scene', { metres: 222.43 });
+  await ask(page, 'ride');
+  await page.waitForFunction(() => window.songs.length === 1);
+  await until(async () => (await ride(page)).at > 223.5, 'the warning deadline passed', wait(8000));
+  const arrived = page.waitForResponse('**/mind-the-drop.mp3');
+  release();
+  await arrived;
+  await page.waitForTimeout(450);
+  assert.equal(await page.evaluate(() => window.beat()), abi.NO_BEAT);
+  assert.deepEqual(await page.evaluate(() => window.songs), [['sounds/mind-the-drop.mp3', 0]]);
+  assert.deepEqual(errors, []);
+});
+
+test('red-line: sound follows a headset menu, returning to the page and boarding another train', async (t) => {
+  const { page, errors, close } = await visit('red-line', { headset: true });
+  t.after(close);
+  // The standalone game has no hall to prefetch when its headset menu opens.
+  await page.locator('blood-xr').evaluate((el) => el.setAttribute('home', ''));
+  await listen(page);
+  await enter(page);
+  await ask(page, 'scene', { metres: 106.95 });
+  await ask(page, 'ride');
+  await page.waitForFunction(() => window.beat() > 0.4 && window.level() > 0.005);
+  await button(page, 'controllers.left', 1, 'menu');
+  await page.waitForFunction(() => window.app.menu.open);
+  await button(page, 'controllers.left', 0, 'menu');
+  await frames(page, 6);
+  const held = await page.evaluate(() => window.beat());
+  await frames(page, 15);
+  assert.equal(await page.evaluate(() => window.beat()), held);
+  await page.evaluate(() => window.app.menu.show(false));
+  await page.waitForFunction((before) => window.beat() > before + 0.2, held);
+  await page.evaluate(() => window.app.session.end());
+  await page.waitForFunction((before) => !window.app.session && window.beat() > before + 0.5, held);
+  // Scrolling away from the player suspends the audio clock. Returning must not replay the cue.
+  const player = page.locator('blood-xr');
+  await player.evaluate((el) => { el.style.transform = 'translateY(130vh)'; });
+  await page.waitForFunction(() => !window.app.audio.running);
+  const offscreen = await page.evaluate(() => window.app.audio.now());
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => window.app.audio.now()), offscreen);
+  await player.evaluate((el) => { el.style.transform = ''; });
+  await page.waitForFunction((paused) => window.app.audio.now() > paused + 0.25, offscreen);
+  await ask(page, 'scene', { metres: 400.95 });
+  await page.waitForFunction(() => window.songs.length >= 2 && window.beat() > 0.2);
+  await until(async () => (await ride(page)).home, 'the carriage returns', wait(10000));
+  await ask(page, 'ride');
+  await page.waitForFunction(() => window.songs.length >= 3 && window.beat() > 0.2);
+  assert.deepEqual(await page.evaluate(() => window.songs), [['sounds/under-the-line.mp3', 0], ['sounds/still-breathing.mp3', 0], ['sounds/last-train.mp3', 0]]);
+  assert.deepEqual(errors, []);
+});
