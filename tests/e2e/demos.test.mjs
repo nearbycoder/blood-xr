@@ -10,7 +10,8 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/ind
     const { page, errors, close } = await open(`/demos/${name}/`, { viewport: { width: 640, height: 360 } });
     t.after(close);
     const app = () => window.app ?? document.querySelector('blood-xr')?.app;
-    await page.waitForFunction(`(${app})()?.frames > 5`, null, { timeout: 120_000 });
+    // Shaders compile beside the frames, and the first page of a run finds none of them kept. Nothing is drawn until then.
+    await page.waitForFunction(`(({ frames, renderer } = {}) => frames > 5 && renderer.stats.draws > 0)((${app})() ?? undefined)`, null, { timeout: 120_000 });
     const { draws, triangles } = await page.evaluate(`(({ draws, triangles }) => ({ draws, triangles }))((${app})().renderer.stats)`);
     assert.ok(draws > 0 && triangles > 0, `${draws} draws, ${triangles} triangles`);
     assert.deepEqual(errors, []);

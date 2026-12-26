@@ -34,13 +34,18 @@ async function stage(t, body, { options = {}, viewport, touch = false, ...how } 
     const input = new Float32Array(1024);
     const s = (window.stage = { canvas, controls, input, log: [], frames: 0 });
     let last = 0;
-    const tick = (now) => {
-      requestAnimationFrame(tick);
-      controls.write(input, canvas.clientWidth, canvas.clientHeight, last ? (now - last) / 1000 : 0);
-      last = now;
+    const write = (dt) => {
+      controls.write(input, canvas.clientWidth, canvas.clientHeight, dt);
       s.frames++;
       s.log.push(Array.from(input));
     };
+    const tick = (now) => {
+      requestAnimationFrame(tick);
+      if (!s.held) write(last ? (now - last) / 1000 : 0);
+      last = now;
+    };
+    // Once held, frames come only when asked for, and take as long as they are told.
+    s.step = (dt, n = 1) => { s.held = true; for (let i = 0; i < n; i++) write(dt); };
     requestAnimationFrame(tick);
   }, options);
   // `n` whole frames, after which every event sent so far has been seen.
@@ -50,6 +55,8 @@ async function stage(t, body, { options = {}, viewport, touch = false, ...how } 
     poll();
   }), n);
   s.input = async (n) => { await s.frames(n); return page.evaluate(() => Array.from(window.stage.input)); };
+  // The pointer's last event has arrived by the second of these animation frames.
+  s.step = async (dt, n) => { await drawn(page); await page.evaluate(([dt, n]) => window.stage.step(dt, n), [dt, n]); };
   s.clear = () => page.evaluate(() => { window.stage.log.length = 0; });
   s.log = async () => { await s.frames(); return page.evaluate(() => window.stage.log); };
   s.touch = (type, ...points) => s.cdp.send('Input.dispatchTouchEvent', {
@@ -270,15 +277,20 @@ for (const pointerType of ['mouse', 'touch']) {
 }
 
 test('flat: an upward flick throws up and forwards, and velocity settles', async (t) => {
-  const { page, input, clear, log } = await stage(t, FULL);
+  const { page, step, clear } = await stage(t, FULL);
+  // How fast a flick is depends on the time between its frames, so that is given: on a busy machine 50 pixels a frame
+  // would be a slower hand.
+  const FRAME = 1 / 60;
+  const last = (n) => page.evaluate((n) => window.stage.log.slice(-n), n);
   await page.mouse.move(640, 560);
-  await input();
+  await step(FRAME, 12);
   await clear();
   for (let i = 1; i <= 7; i++) {
     await page.mouse.move(640, 560 - i * 50);
-    await input(1);
+    await step(FRAME);
   }
-  const frames = await log();
+  const frames = await last(7);
+  assert.equal(frames.length, 7);
   let peak = frames[0];
   for (const f of frames) if (len(pos(f, RIGHT + abi.HAND_LINEAR_VEL)) > len(pos(peak, RIGHT + abi.HAND_LINEAR_VEL))) peak = f;
   const v = pos(peak, RIGHT + abi.HAND_LINEAR_VEL);
@@ -287,14 +299,18 @@ test('flat: an upward flick throws up and forwards, and velocity settles', async
   assert.ok(v[1] > 0.8 && v[2] < -0.4 && Math.abs(v[0]) < 0.2 && len(v) < 15);
   assert.ok(w[0] > 0.5, 'tips backwards, about +X');
 
-  const still = await input(12);
+  await step(FRAME, 12);
+  const [still] = await last(1);
   assert.ok(len(pos(still, RIGHT + abi.HAND_LINEAR_VEL)) < 1e-3);
   assert.ok(len(pos(still, RIGHT + abi.HAND_ANGULAR_VEL)) < 1e-3);
 
   // A sweep turns about +Y the other way: right is negative.
   await clear();
-  await page.mouse.move(900, 210, { steps: 6 });
-  const sweep = await log();
+  for (let i = 1; i <= 6; i++) {
+    await page.mouse.move(640 + (i * 260) / 6, 210);
+    await step(FRAME);
+  }
+  const sweep = await last(6);
   assert.ok(Math.min(...sweep.map((f) => f[RIGHT + abi.HAND_ANGULAR_VEL + 1])) < -0.5);
 });
 

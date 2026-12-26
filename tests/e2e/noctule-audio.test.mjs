@@ -130,7 +130,8 @@ test('Noctule keeps earlier mute choices through a touch launch and can enable e
   const finger = await page.context().newCDPSession(page);
   const tap = async ({ x, y }) => {
     await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 0 }] });
-    await page.waitForTimeout(wait(100));
+    // A tap is under a quarter of a second to the game, so a slow machine's patience must not stretch it.
+    await page.waitForTimeout(100);
     await finger.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   };
   await tap(fly);

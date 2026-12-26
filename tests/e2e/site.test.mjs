@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
 import { allWorlds, assemble, serveSite } from '../../tools/site.mjs';
-import { drawn, open } from './browser.mjs';
+import { drawn, open, wait } from './browser.mjs';
 import { inside, travel } from './menu-kit.mjs';
 
 const SITE = 'dist/site';
@@ -317,9 +317,21 @@ test('worlds wake as they are reached, never more than two at once', async (t) =
       await p.mouse.move(2, 360);
       await world.locator('.about [data-open]').focus();
     }
-    await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i).catch(async (e) => {
+    // A page that found this machine too slow for its blood wakes nothing by itself: a world keeps its picture until it is pointed at.
+    const rests = await p.waitForFunction((n) => {
+      const w = document.querySelectorAll('.world')[n];
+      if (w.dataset.live !== undefined) return 'awake';
+      return document.documentElement.classList.contains('tired') && w.classList.contains('first') && w.querySelector('blood-xr').state === 'idle' && 'rests';
+    }, i).then((found) => found.jsonValue(), () => 'neither') === 'rests';
+    if (rests) {
+      t.diagnostic(`world ${i} waits to be pointed at, as the page is tired`);
+      await p.waitForTimeout(600);
+      assert.equal(await world.locator('blood-xr').evaluate((v) => v.state), 'idle');
+      await chamber.hover();
+    }
+    await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i, { timeout: wait(rests ? 30_000 : 1000) }).catch(async (e) => {
       const all = await p.evaluate(() => [...document.querySelectorAll('.world')].map((w) => [w.id, w.querySelector('blood-xr').state, w.dataset.live, Math.round(w.querySelector('.chamber').getBoundingClientRect().top), w.matches(':hover'), w.matches(':focus-within')].join(' ')));
-      throw new Error(`World ${i} never woke: ${JSON.stringify({ all, seen: await p.evaluate(() => [document.visibilityState, document.hasFocus()]), errors })}`, { cause: e });
+      throw new Error(`World ${i} never woke: ${JSON.stringify({ all, seen: await p.evaluate(() => [document.visibilityState, document.hasFocus(), document.documentElement.className]), errors })}`, { cause: e });
     });
     assert.ok(await running() <= 2);
   }
