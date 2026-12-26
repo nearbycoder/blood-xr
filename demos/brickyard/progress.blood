@@ -1,0 +1,90 @@
+/// The player's own table and the plans that borrow it.
+namespace brickyard
+
+/// A loose brick in a hand or a wall in mid-collapse is not a change to keep.
+@inline(never)
+fn standing(t: bxr.bricks.Table) -> str {
+    if t.stage != .Building { return t.before() }
+    for i in 0..2u64 { if t.hold[i].part != bxr.bricks.NONE { return t.hold[i].before.clone() } }
+    t.text()
+}
+
+/// What somebody built, even when a plan, fort or practice castle has the table.
+pub fn mine(g: Game) -> str { if g.guest { g.own.clone() } else { standing(g.t) } }
+
+@inline(never)
+fn borrow_table(mut g: Game, mut w: bxr.World) {
+    if g.guest { return }
+    g.own = standing(g.t)
+    g.past = std.mem.take(mut g.t.past)
+    g.ahead = std.mem.take(mut g.t.ahead)
+    g.guest = true
+    g.save_in = 0.0
+    w.save("build", g.own)
+}
+
+@inline(never)
+fn go_home(mut g: Game) {
+    if !g.guest { return }
+    g.guest = false
+    let _ = g.t.load(g.own, 0.5, 0.004)
+    g.t.past = std.mem.take(mut g.past)
+    g.t.ahead = std.mem.take(mut g.ahead)
+    g.t.stocked = !g.life
+    g.save_in = 0.6
+}
+
+/// Each unfinished plan keeps its own bricks and score conditions. Only the plan left open
+/// comes back on entry. Choosing a completed plan again starts a new attempt.
+@inline(never)
+fn checkpoint(mut g: Game, mut w: bxr.World, open: bool) {
+    let i = g.model.at
+    if i == NOWHERE { return }
+    let bit = 1u32 << i
+    let keep = open || !g.model.done() && g.t.b.count > 0
+    if keep {
+        let ms = std.f32.ceil(std.f32.min(g.clock, 86400.0) * 1000.0).to_u32()
+        w.save("time$i", "$ms")
+        w.save("help$i", if g.helped { "1" } else { "0" })
+        w.save("draft$i", standing(g.t))
+        g.drafts |= bit
+    } else {
+        w.save("draft$i", "")
+        g.drafts &= ~bit
+    }
+    w.save("plan", if open { "$i" } else { "" })
+    g.save_in = 0.0
+}
+
+fn recall_plans(mut g: Game, mut w: bxr.World) {
+    for i in 0..PLANS {
+        if w.saved("draft${i.to_u32()}") is .Some(text) { if text.len() > 0 { g.drafts |= 1u32 << i.to_u32() } }
+    }
+    let i = w.saved_number("plan", NOWHERE, PLANS.to_u32())
+    if i.to_u64() >= PLANS || (g.drafts & (1u32 << i)) == 0 { return }
+    g.menu.open(mut w, .Plans)
+    start_plan(mut g, mut w, i)
+}
+
+@inline(never)
+pub fn start_plan(mut g: Game, mut w: bxr.World, i: u32) {
+    if g.smash.on || i.to_u64() >= PLANS { return }
+    if g.battle.on() { leave_battle(mut g, mut w) }
+    skip_lesson(mut g)
+    if g.model.at == i && !g.model.done() { return }
+    if g.model.at != NOWHERE { checkpoint(mut g, mut w, false) }
+    borrow_table(mut g, mut w)
+    let draft = w.saved("draft$i") ?? ""
+    g.clock = if draft.len() > 0 { w.saved_number("time$i", 0).to_f32() * 0.001 } else { 0.0 }
+    g.helped = draft.len() > 0 && w.saved_number("help$i", 0) != 0
+    g.t.calm = true
+    let _ = g.t.load(draft, 0.3, 0.0)
+    g.t.forget()
+    g.model.open(mut w, g.t, i)
+    let _ = g.model.follow(mut w, mut g.t)
+    g.cheered = g.model.done()
+    if g.life && !g.cheered { g.turning = true }
+    g.sign.hush()
+    g.save_in = 0.3
+    w.sound(bxr.abi.SND_CHIME, g.t.out(MODEL), 0.5, 0.75)
+}

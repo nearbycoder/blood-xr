@@ -79,6 +79,7 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await page.mouse.up();
   await until(page, 'build', /(^| )3,0,\d,\d+,4,\d+( |;|$)/);
   assert.match(await saved(page, 'build'), PUT);
+  const intact = await saved(page, 'build');
   await press(page, await onPage(page, BUTTON));
   await page.waitForTimeout(250);
   for (const [x, y] of [[-0.2, 0.05], [0.24, 0.05], [0, 0.05], [-0.1, 0.05], [0.1, 0.05], [-0.2, 0.02], [0.24, 0.02], [-0.05, 0.03], [0.05, 0.02], [0.12, 0.02], [-0.12, 0.02], [0, 0.02], [0.2, 0.02], [-0.16, 0.02]]) {
@@ -91,7 +92,15 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await press(page, await onPage(page, BUTTON));
   await page.waitForTimeout(3800);
   await page.screenshot({ path: 'dist/shots/brickyard-rewound.png' });
-  assert.match(await saved(page, 'build'), PUT, 'a demolition changes nothing that was built');
+  assert.equal(await saved(page, 'build'), intact, 'a demolition changes nothing that was built');
+  // After rewind a ball may reuse the physics slot of a brick. Hit a tower again, keep the
+  // partial collapse and take it back. A restarted world would have lost the demolition.
+  await press(page, await onPage(page, [-0.21, 0.06, 0]));
+  await frames(page, 24);
+  await press(page, { x: 145, y: 226 });
+  await until(page, 'build', /; loose /);
+  await press(page, { x: 51, y: 190 });
+  await until(page, 'build', new RegExp(`^${intact}$`));
   assert.deepEqual(errors, []);
 });
 
@@ -122,6 +131,48 @@ test('a quarter turn beside a wall and on two floors saves just the bricks set d
   await page.reload();
   await settled(page);
   assert.equal(await saved(page, 'build'), build);
+  assert.deepEqual(errors, []);
+});
+
+test('a half-built Heart survives reload and a full-size visit, then Keep can be undone', async (t) => {
+  const build = 'board 5,1,0,10,0,8 5,2,0,14,0,8';
+  const { page, errors, close } = await visit('brickyard', { saves: { build } });
+  t.after(close);
+  const step = () => press(page, { x: 65, y: 226 });
+  await press(page, { x: 112, y: 89 });
+  await press(page, { x: 52, y: 140 });
+  for (let i = 0; i < 3; i++) await step();
+  const part = /^board 10,13,0,14,0,8 3,1,0,15,1,9 14,0,1,16,4,9 14,0,3,14,4,9$/;
+  await until(page, 'draft0', part);
+  const elapsed = Number(await saved(page, 'time0'));
+  assert.ok(elapsed > 0);
+  assert.equal(await saved(page, 'build'), build);
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 35);
+  // A step can add several bricks. Undo takes just that step back.
+  await step();
+  await until(page, 'draft0', /^board( [^ ]+){7}$/);
+  await press(page, { x: 145, y: 226 });
+  await until(page, 'draft0', part);
+  assert.ok(Number(await saved(page, 'time0')) > elapsed);
+  for (let i = 0; i < 6; i++) await step();
+  await until(page, 'stars', /^10{14}$/);
+  await until(page, 'draft0', /^board( [^ ]+){20}$/);
+  const complete = await saved(page, 'draft0');
+  const table = await light(page);
+  // The completed plan offers a visit at full scale in place of the placement button.
+  await step();
+  await frames(page, 48);
+  const inside = await light(page);
+  assert.ok(inside.draws < table.draws - 15, JSON.stringify({ inside, table }));
+  assert.equal(await saved(page, 'build'), build);
+  await step();
+  await frames(page, 48);
+  await press(page, { x: 225, y: 226 });
+  await until(page, 'build', new RegExp(`^${complete}$`));
+  assert.equal(await saved(page, 'draft0'), '');
+  await press(page, { x: 51, y: 190 });
+  await until(page, 'build', new RegExp(`^${build}$`));
   assert.deepEqual(errors, []);
 });
 
