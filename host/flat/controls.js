@@ -717,7 +717,9 @@ class FlatControls {
     const hand = this.#hands[index];
     // The first frame of a touch only aims, so whatever is touched gets to notice the hand first.
     if (hand.waiting) {
-      hand.waitTime += dt;
+      // On the first frame dt includes time before the touch. Give the second finger
+      // the full pinch window, even when the preceding frame was slow.
+      if (hand.waitFrames > 0) hand.waitTime += dt;
       const ready = hand.lifted || hand.moved || (!hand.waitForLift && hand.waitTime >= TOUCH_WAIT);
       if (hand.waitFrames++ > 0 && ready) {
         hand.waiting = false;

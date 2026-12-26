@@ -441,7 +441,7 @@ test('flat: one finger points and presses, after it has aimed', async (t) => {
 test('flat: two fingers look and walk without pressing', async (t) => {
   const { page, touch, clear, log, input } = await stage(t, FULL, { touch: true, viewport: { width: 390, height: 844 } });
   await clear();
-  await touch('touchStart', [150, 400]);
+  // Place both points in one input event. A debugger round trip can outlast the pinch window.
   await touch('touchStart', [150, 400], [250, 400]);
   for (let i = 1; i <= 8; i++) await touch('touchMove', [150 - i * 10, 400], [250 - i * 10, 400]);
   let now = await input();
