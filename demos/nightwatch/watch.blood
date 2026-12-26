@@ -1,0 +1,194 @@
+/// The part of a snapshot that travels from the player into a live build.
+namespace nightwatch
+
+priv fn thousandths(x: f32) -> i64 { (std.f32.max(x, 0.0) * 1000.0 + 0.5).to_i64() }
+
+/// These figures travel with a live watch only. Keep the permanent book and older snapshots readable.
+fn Game.progress(g: Game) -> str {
+    let n = g.night
+    let v: [i64; 129] = [0; 129]
+    v[0] = n.shots.to_i64()
+    v[1] = n.hits.to_i64()
+    v[2] = n.double.to_i64()
+    v[3] = n.streak.to_i64()
+    v[4] = n.longest.to_i64()
+    v[5] = thousandths(n.lighting)
+    v[6] = thousandths(n.dark_for)
+    v[7] = g.quiver.on.index().to_i64()
+    v[8] = n.came.to_i64()
+    v[9] = thousandths(n.due - n.time)
+    v[10] = n.next.to_i64()
+    for i in 0..4u64 { v[11 + i] = n.waiting[i].to_i64() }
+    for i in 0..g.lanterns.all.len() {
+        v[15 + 2 * i] = g.lanterns.all[i].oil.to_i64()
+        v[16 + 2 * i] = thousandths(g.lanterns.all[i].light)
+    }
+    let end = g.gather(mut v)
+    listed(v[0..end])
+}
+
+@inline(never)
+fn listed(v: [i64]) -> str {
+    let row = std.text.with_capacity(v.len() * 5)
+    for i in 0..v.len() {
+        if i > 0 { std.text.push_byte(mut row, ',') }
+        std.text.push_i64(mut row, v[i])
+    }
+    row
+}
+
+fn Game.read_progress(mut g: Game, row: str) {
+    let v: [i64; 129] = [0; 129]
+    let end = numbers(row, mut v)
+    if end < 25 { return }
+    g.returning.reserve(end - 25)
+    for i in 25..end { g.returning.push(v[i]) }
+    g.night.shots = v[0].to_u32()
+    g.night.hits = v[1].to_u32()
+    g.night.double = v[2].to_u32()
+    g.night.streak = v[3].to_u32()
+    g.night.longest = v[4].to_u32()
+    g.night.lighting = std.f32.min(v[5].to_f32() * 0.001, 2.6)
+    g.night.dark_for = std.f32.min(v[6].to_f32() * 0.001, LAST_CHANCE)
+    let point = POINTS[std.num.min(v[7], 2).to_u64()]
+    if g.quiver.has(point) { g.quiver.on = point }
+    g.night.came = v[8].to_u64()
+    g.night.due = g.night.time + v[9].to_f32() * 0.001
+    g.night.next = v[10].to_u64()
+    for i in 0..4u64 { g.night.waiting[i] = v[11 + i].to_u64() }
+    for i in 0..g.lanterns.all.len() {
+        if g.night.which == ENDLESS { g.lanterns.all[i].oil = std.num.min(v[15 + 2 * i].to_u64(), OIL) }
+        if g.lanterns.all[i].lit { g.lanterns.all[i].light = std.f32.clamp(v[16 + 2 * i].to_f32() * 0.001, 0.001, 1.0) }
+    }
+}
+
+// Up to thirteen active groups follow the 25 figures above. Each has eight numbers:
+// place in the cast, door, lantern, action, elapsed milliseconds and three particulars.
+// Remember the attack, not the old room's coordinates or the pose of every wing.
+priv const DIVER_AT: u64 = SWARMS
+priv const THIEF_AT: u64 = DIVER_AT + DIVERS
+priv const STONE_AT: u64 = THIEF_AT + THIEVES
+priv const COUNT_AT: u64 = STONE_AT + STONES
+
+@inline(never)
+priv fn record(mut v: [i64], at: u64, slot: u64, door: u64, goal: u64, action: i64, time: f32, a: i64, b: i64, c: i64 = 0) -> u64 {
+    v[at] = slot.to_i64()
+    v[at + 1] = door.to_i64()
+    v[at + 2] = goal.to_i64()
+    v[at + 3] = action
+    v[at + 4] = thousandths(time)
+    v[at + 5] = a
+    v[at + 6] = b
+    v[at + 7] = c
+    at + 8
+}
+
+priv fn Game.gather(g: Game, mut v: [i64]) -> u64 {
+    let end: u64 = 25
+    // A second rebuild can arrive before the first one has drawn the new room.
+    if g.returning.len() > 0 {
+        for x in g.returning { v[end] = x; end += 1 }
+        return end
+    }
+    for i in 0..g.creatures.swarms.len() {
+        let s = g.creatures.swarms[i]
+        if s.left == 0 { continue }
+        let act: i64 = match s.doing { .Feeding => 1, .Turning => 2, _ => 0 }
+        end = record(mut v, end, i, s.door, s.goal, act, s.time, s.left.to_i64(), if !s.will_turn { 0 } else if g.lord { 2 } else { 1 })
+    }
+    for i in 0..g.creatures.divers.len() {
+        let d = g.creatures.divers[i]
+        if d.doing == .Away { continue }
+        let act: i64 = match d.doing { .Hovering => 1, .Diving => 2, .Climbing => 3, _ => 0 }
+        end = record(mut v, end, DIVER_AT + i, d.door, d.goal, act, d.time, thousandths(d.wait), if d.side > 0.0 { 1 } else { 0 })
+    }
+    for i in 0..g.creatures.thieves.len() {
+        let t = g.creatures.thieves[i]
+        if t.doing == .Away { continue }
+        let act: i64 = match t.doing { .Fleeing => 1, .Homing => 2, _ => 0 }
+        end = record(mut v, end, THIEF_AT + i, t.door, t.goal, act, t.time, if t.side > 0.0 { 1 } else { 0 }, 0)
+    }
+    for i in 0..g.creatures.stones.len() {
+        let s = g.creatures.stones[i]
+        if s.doing == .Away { continue }
+        let act: i64 = match s.doing { .Rearing => 1, .Sweeping => 2, .Leaving => 3, _ => 0 }
+        end = record(mut v, end, STONE_AT + i, s.door, s.goal, act, s.time, s.cracks.to_i64(), thousandths(s.way), s.swept.to_i64())
+    }
+    let c = g.creatures.count
+    if c.doing != .Away {
+        let seals: u32 = 0
+        for i in 0..SEALS { if c.seals[i] { seals |= 1u32 << i.to_u32() } }
+        let act: i64 = match c.doing { .Gliding => 1, .Standing => 2, _ => 0 }
+        end = record(mut v, end, COUNT_AT, c.door, c.goal, act, c.time, c.gems.to_i64(), seals.to_i64(), thousandths(c.reach))
+    }
+    end
+}
+
+fn Game.restore_wave(mut g: Game, mut w: bxr.World) {
+    for k in 0..(g.returning.len() / 8) {
+        let j = k * 8
+        let slot = g.returning[j].to_u64()
+        let door = g.returning[j + 1].to_u64()
+        let goal = g.returning[j + 2].to_u64()
+        if door >= ENTRIES || slot > COUNT_AT || goal > LANTERNS || (slot < COUNT_AT && goal == LANTERNS) { continue }
+        let act = g.returning[j + 3]
+        let time = g.returning[j + 4].to_f32() * 0.001
+        let a = g.returning[j + 5]
+        let b = g.returning[j + 6]
+        let c = g.returning[j + 7]
+        let from = g.stage.entry(door)
+        let at = g.lanterns.all[std.num.min(goal, LANTERNS - 1)].at
+        if slot < DIVER_AT {
+            let target = g.swarm_target(at, door, b != 0)
+            let u = std.f32.min(1.0, 7.5 * g.stage.pace * time / std.f32.max(0.01, from.distance(target)))
+            let doing: SwarmDoing = match act { 1 => .Feeding, 2 => .Turning, _ => .Coming }
+            g.creatures.swarms[slot].send(std.num.min(a.to_u64(), BATS), door, if doing == .Coming { from.lerp(target, u) } else { target }, doing)
+            g.creatures.swarms[slot].goal = goal
+            for i in 0..g.creatures.swarms[slot].left { g.creatures.swarms[slot].grown[i] = 1.0 }
+            g.creatures.swarms[slot].will_turn = b != 0
+            g.creatures.swarms[slot].time = time
+            if b != 0 { g.lord = b == 2 }
+        } else if slot < THIEF_AT {
+            let perch = g.stage.at(DOORS[door] * 0.75, 14.0, 7.5)
+            let d = Diver {}
+            d.send(from, door, goal, perch, a.to_f32() * 0.001, if b == 1 { 1.0 } else { -1.0 })
+            d.doing = match act { 1 => .Hovering, 2 => .Diving, 3 => .Climbing, _ => .Rising }
+            d.time = time
+            d.grown = 1.0
+            d.cried = d.doing == .Hovering && time > d.wait - 0.75
+            d.aim = at.add(math.Vec3.Y.scale(0.25 * g.stage.size))
+            if d.doing == .Diving { d.from = perch }
+            if d.doing == .Climbing { d.from = d.aim }
+            g.creatures.divers[slot - DIVER_AT] = d
+        } else if slot < STONE_AT {
+            let t = Thief {}
+            t.send(if act == 0 { from } else { at }, door, goal, if a == 1 { 1.0 } else { -1.0 })
+            t.doing = match act { 1 => .Fleeing, 2 => .Homing, _ => .Coming }
+            t.time = time
+            t.grown = 1.0
+            g.creatures.thieves[slot - THIEF_AT] = t
+        } else if slot < COUNT_AT {
+            let s = Stone {}
+            s.send(if act == 3 { at } else { from }, door, goal)
+            s.doing = match act { 1 => .Rearing, 2 => .Sweeping, 3 => .Leaving, _ => .Coming }
+            s.time = time
+            s.grown = 1.0
+            s.cracks = std.num.min(a, 1).to_u32()
+            s.way = std.f32.min(b.to_f32() * 0.001, 1.0)
+            s.swept = std.num.min(c, 3).to_u64()
+            g.creatures.stones[slot - STONE_AT] = s
+        } else {
+            let lord = Count {}
+            lord.appear(g.stage, g.swarm_target(at, door, true), door, if a == 5 { SEALS } else { 3 })
+            lord.doing = match act { 1 => .Gliding, 2 => .Standing, _ => .Forming }
+            lord.time = time
+            lord.grown = 1.0
+            lord.reach = c.to_f32() * 0.001
+            lord.goal = goal
+            for i in 0..lord.gems { lord.seals[i] = ((b.to_u32() >> i.to_u32()) & 1) != 0 }
+            g.creatures.count = lord
+        }
+    }
+    g.returning.clear()
+    g.move_creatures(mut w, 0.0)
+}

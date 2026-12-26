@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { open, wait } from './browser.mjs';
-import { button, enter, frames, visit } from './play-kit.mjs';
+import { button, drag, enter, frames, press, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -81,6 +81,47 @@ test('nightwatch: a thumb on a phone begins the night', async (t) => {
     await page.waitForTimeout(500);
   });
   await page.screenshot({ path: 'dist/shots/nightwatch-phone.png' });
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: the lantern respects the same lock as the button below it', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { frames: 80, viewport: { width: 1280, height: 720 } });
+  t.after(close);
+  const [x, y] = lantern(page.viewportSize());
+  for (const [arrow, which] of [[782, 1], [498, 0]]) {
+    await press(page, { x: arrow, y: 527 });
+    assert.equal((await night(page)).which, which);
+    await drag(page, { x, y }, { x, y: y + 151 });
+    await frames(page, 30);
+    const state = await night(page);
+    assert.equal(state.night, which === 0);
+    assert.equal(Boolean(state.lit), which === 0);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: a fresh build takes over a paused wave and waits for Escape', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { frames: 65 });
+  t.after(close);
+  await tool(page, 'begin', { night: 4 });
+  await until(async () => (await night(page)).time > 3.1, wait(12), () => frames(page, 6));
+  await page.keyboard.press('Escape');
+  await frames(page, 5);
+  const before = await night(page);
+  assert.ok(before.paused && before.lit === 31);
+  const carried = await page.evaluate(() => {
+    const { x } = window.app;
+    const fresh = x.constructor.of(x.module);
+    const report = fresh.resume(fresh.snapshot(), x.snapshot());
+    window.app.swap(fresh).free();
+    return report.ok;
+  });
+  assert.equal(carried, true);
+  await frames(page, 15);
+  assert.deepEqual(await night(page), before);
+  await page.keyboard.press('Escape');
+  await until(async () => (await night(page)).time > before.time + 0.1, wait(10), () => frames(page, 5));
+  assert.equal((await night(page)).paused, false);
   assert.deepEqual(errors, []);
 });
 

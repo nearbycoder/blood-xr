@@ -34,6 +34,8 @@ pub struct Game {
     pub night: Night
     pub stage: Stage = Stage {}
     pub creatures: Creatures
+    /// Arrivals from a live watch, placed once the new room and lantern positions are known.
+    returning: Vec<i64> = []
     pub lanterns: Lanterns
     priv pools: Pools
     pub arrows: Arrows
@@ -76,12 +78,15 @@ pub struct Game {
 /// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
 pub fn keep(g: Game) -> str {
     let lit: u32 = 0
-    for i in 0..LANTERNS { if g.lanterns.all[i].lit { lit += 1u32 << i.to_u32() } }
+    for i in 0..g.lanterns.all.len() { if g.lanterns.all[i].lit { lit += 1u32 << i.to_u32() } }
     let q = g.quiver
-    "{\"night\":${g.night.phase == .Night},\"time\":${g.night.time},\"score\":${g.night.score},\"best\":${g.book.most()},\"rate\":${g.night.rate},\"lit\":${lit},\"which\":${g.night.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.pause.on},\"book\":\"${g.book.write()}\"}"
+    let n = g.night
+    let progress = if n.phase == .Night { g.progress() } else { "" }
+    "{\"night\":${n.phase == .Night},\"time\":${n.time},\"score\":${n.score},\"best\":${g.book.most()},\"rate\":${n.rate},\"lit\":${lit},\"which\":${n.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.pause.on},\"book\":\"${g.book.write()}\",\"settings\":\"${g.set.write()}\",\"progress\":\"$progress\"}"
 }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    //+agent
     if name == "begin" {
         if bxr.live.number_arg(args, "night") is .Some(n) { g.night.which = (std.f32.clamp(n, 1.0, 8.0) - 1.0).to_u64() }
         g.start(mut w)
@@ -135,22 +140,27 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         return if on { "Paused." } else { "It goes on after a count of three." }
     }
     if name == "@busy" { return if g.night.phase == .Night { "the night" } else { "" } }
-    // The two that carry the game through a hot reload.
+    //-agent
+    // The hand editor also needs to resume a watch.
     if name == "@load" {
         if bxr.live.text_arg(args, "book") is .Some(b) { g.book = read_book(b) } else {
             g.book = old_book((bxr.live.number_arg(args, "best") ?? 0.0).to_i64())
         }
-        g.night.rate = bxr.live.number_arg(args, "rate") ?? 1.0
-        g.night.which = std.num.min((bxr.live.number_arg(args, "which") ?? 0.0).to_u64(), ENDLESS)
-        let lit = (bxr.live.number_arg(args, "lit") ?? 0.0).to_u32()
-        let time = bxr.live.number_arg(args, "time") ?? 0.0
-        if lit != 0 {
+        if bxr.live.text_arg(args, "settings") is .Some(s) { g.read_settings(s) }
+        g.night.rate = std.f32.clamp(bxr.live.number_arg(args, "rate") ?? 1.0, 0.1, 4.0)
+        g.night.which = std.f32.clamp(bxr.live.number_arg(args, "which") ?? 0.0, 0.0, ENDLESS.to_f32()).to_u64()
+        let lit = std.f32.clamp(bxr.live.number_arg(args, "lit") ?? 0.0, 0.0, 31.0).to_u32()
+        let time = std.f32.max(bxr.live.number_arg(args, "time") ?? 0.0, 0.0)
+        // A watch can be dark and a dawn can still be lit. Only the oldest saves lack a phase.
+        if args.contains("\"night\":true") || (!args.contains("\"night\"") && lit != 0) {
             g.begin(mut w)
-            g.night.lighting = 0.0
+            g.night.lighting = std.f32.max(2.6 - time, 0.0)
             g.night.score = (bxr.live.number_arg(args, "score") ?? 0.0).to_i64()
             g.quiver.stock = [std.num.min((bxr.live.number_arg(args, "ember") ?? 0.0).to_u32(), FULL), std.num.min((bxr.live.number_arg(args, "silver") ?? 0.0).to_u32(), FULL)]
             g.night.skip_to(time)
-            for i in 0..LANTERNS { if ((lit >> i.to_u32()) & 1) != 0 { g.lanterns.all[i].kindle() } }
+            for i in 0..g.lanterns.all.len() { if ((lit >> i.to_u32()) & 1) != 0 { g.lanterns.all[i].kindle() } }
+            if bxr.live.text_arg(args, "progress") is .Some(row) { g.read_progress(row) }
+            if g.night.dark_for > 0.0 && !g.all_spent() { g.say(mut w, "Quick. Light one.") }
             if args.contains("\"paused\":true") { g.set_paused(mut w, true) }
         } else { g.menu.show_night(mut w, g.night.which, g.book) }
         return "loaded"
@@ -249,19 +259,22 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let now = g.hits.step(mut w, dt, 1.0, still)
 
     let waiting = g.night.phase == .Waiting
-    let beckon = waiting && g.settled > 1.0 && (!g.menu.up() || g.menu.low())
+    let beckon = g.settled > 1.0 && g.can_begin()
     g.town.stand(mut w, g.stage)
     g.town.step(mut w, g.mood(), g.time, g.clock, g.night.day, g.night.dim, dt)
     g.clock = bxr.anim.damp(g.clock, g.night.share(), 1.6, dt)
-    g.lanterns.step(mut w, g.stage, g.eye, beckon, g.bow.guiding, g.time, g.night.day, dt)
+    g.lanterns.step(mut w, g.stage, g.eye, g.time, g.night.day, dt)
     g.pools.step(mut w, g.stage, g.lanterns, g.night.day)
+    //+live
+    if g.returning.len() > 0 { g.restore_wave(mut w) }
+    //-live
     if !still {
         g.run_night(mut w, now)
         if g.night.phase == .Night { g.listen(mut w, now) }
     }
 
     g.creatures.list(g.stage, now)
-    for i in 0..LANTERNS {
+    for i in 0..g.lanterns.all.len() {
         let l = g.lanterns.all[i]
         // Unlit ones are what an aim should find. Lit ones only swing when something goes by.
         if (l.lit && g.night.phase != .Night) || l.spent() { continue }
@@ -279,7 +292,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !still {
         g.arrows.fly(now)
         g.strike(mut w, f)
+        if g.night.phase == .Night { g.check_lights(mut w, now) }
     }
+    g.rings(mut w, beckon && g.night.phase == .Waiting)
 
     let doors: [f32; 3] = [0.0; 3]
     if g.stage.room {
@@ -298,9 +313,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 /// Lights the middle lantern and begins, as an arrow into it does.
 fn Game.start(mut g: Game, mut w: bxr.World) {
-    g.lanterns.all[MIDDLE].kindle()
     g.begin(mut w)
     g.kindle(mut w, MIDDLE, 1.0)
+}
+
+/// From the results a replay is always allowed, just like the Again button.
+fn Game.can_begin(g: Game) -> bool {
+    if g.night.phase != .Waiting || (g.menu.up() && !g.menu.low()) { return false }
+    (g.menu.screens.screen == .Results && g.night.which == g.outcome.night) || g.book.opened(g.night.which)
 }
 
 /// Which look the sky has: that of the night that is, or is chosen.
@@ -339,7 +359,7 @@ fn Game.obey_menu(mut g: Game, mut w: bxr.World, act: Act) {
             g.pause.clear()
             g.page.count(mut w, 0)
             g.clear_sky()
-            for i in 0..LANTERNS { g.lanterns.all[i].rest() }
+            for i in 0..g.lanterns.all.len() { g.lanterns.all[i].rest() }
             g.quiver.stock = [0; 2]
             g.quiver.on = .Plain
             g.night.phase = .Waiting
@@ -436,7 +456,7 @@ priv fn Game.loose(mut g: Game, s: Shot) {
 // ── What is kept from one visit to the next ────────────────────────────────────────────────────
 
 /// Whole numbers with commas between them, which is all that is ever saved.
-priv fn numbers(s: str, mut out: [i64]) -> u64 {
+fn numbers(s: str, mut out: [i64]) -> u64 {
     let b: [u8] = s
     let n: u64 = 0
     let v: i64 = 0
@@ -455,9 +475,10 @@ priv fn numbers(s: str, mut out: [i64]) -> u64 {
 }
 
 pub fn Book.write(b: Book) -> str {
-    let s = "${b.credit}"
-    for i in 0..8u64 { s = "$s,${b.stars[i]},${b.best[i]}" }
-    s
+    let v: [i64; 17] = [0; 17]
+    v[0] = b.credit.to_i64()
+    for i in 0..8u64 { v[1 + i * 2] = b.stars[i].to_i64(); v[2 + i * 2] = b.best[i] }
+    listed(v)
 }
 
 pub fn read_book(s: str) -> Book {
@@ -488,20 +509,26 @@ fn Game.write_book(mut g: Game, mut w: bxr.World) {
     w.save("best", "${g.book.most()}")
 }
 
-priv fn digit(on: bool) -> u32 { if on { 1 } else { 0 } }
+priv fn digit(on: bool) -> i64 { if on { 1 } else { 0 } }
 
-fn Game.write_settings(mut g: Game, mut w: bxr.World) {
-    let s = g.set
-    w.save("settings", "${s.bow},${digit(s.gentle)},${digit(s.line)},${digit(s.calm)},${digit(s.heart)}")
+priv fn Settings.write(s: Settings) -> str {
+    listed([s.bow.to_i64(), digit(s.gentle), digit(s.line), digit(s.calm), digit(s.heart)])
+}
+
+fn Game.write_settings(mut g: Game, mut w: bxr.World) { w.save("settings", g.set.write()) }
+
+priv fn Game.read_settings(mut g: Game, s: str) {
+    let v: [i64; 5] = [0; 5]
+    if numbers(s, mut v) == 5 {
+        g.set = Settings { bow: std.num.min(v[0], 1).to_u64(), gentle: v[1] != 0, line: v[2] != 0, calm: v[3] != 0, heart: v[4] != 0 }
+        g.night.gentle = g.set.gentle
+        g.use_settings()
+    }
 }
 
 priv fn Game.remember(mut g: Game, mut w: bxr.World) {
     if w.saved("book") is .Some(s) { g.book = read_book(s) } else if w.saved("best") is .Some(s) { g.book = old_book(std.num.parse_i64(s) ?? 0) }
-    let v: [i64; 5] = [0; 5]
-    if w.saved("settings") is .Some(s) { if numbers(s, mut v) == 5 {
-        g.set = Settings { bow: std.num.min(v[0], 1).to_u64(), gentle: v[1] != 0, line: v[2] != 0, calm: v[3] != 0, heart: v[4] != 0 }
-        g.use_settings()
-    } }
+    if w.saved("settings") is .Some(s) { g.read_settings(s) }
     // Whoever comes back finds the first night they haven't held.
     if g.night.phase != .Waiting { return }
     g.night.which = 0
