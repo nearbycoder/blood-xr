@@ -162,6 +162,43 @@ test('a visitor plays a classic round with the mouse, from the menu to the resul
   assert.deepEqual(errors, []);
 });
 
+test('ending on the frame of a sweep saves the combo and unlocks the next blades once', async (t) => {
+  const { page, errors } = await visit(t, { saves: { blood: '0', cuts: '117' } });
+  await page.mouse.move(120, 195);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'Playing (Calm');
+  await page.evaluate((dt) => {
+    const { x } = window.app;
+    const { frame } = x;
+    let i = 0;
+    window.ask('throw', { what: 'brain', count: 3 });
+    x.frame = function () {
+      // Let the row reach the mouse, then allow for a slow machine to send the swing.
+      this.input[dt] = ++i <= 46 ? 1 / 60 : 1 / 300;
+      frame.call(this);
+      if (i === 46) window.ready = true;
+      if (i >= 46 && !window.said().includes('cut 0,')) {
+        x.frame = frame;
+        window.contact = window.said();
+        window.result = window.ask('round', { action: 'end' });
+      }
+    };
+  }, abi.IN_DT);
+  await page.waitForFunction(() => window.ready);
+  await page.mouse.move(1160, 195);
+  await page.waitForFunction(() => window.result, null, { timeout: 10_000 });
+  const [contact, result] = await page.evaluate(() => [window.contact, window.result]);
+  assert.equal(cuts(contact), 3, contact);
+  const total = Number(contact.match(/score (\d+)/)[1]) + 18;
+  assert.ok(result.includes(`score ${total}, cut 3, missed 0, most in one swing 3`), result);
+  await page.waitForFunction((n) => window.saved('best calm') === String(n) && window.saved('cuts') === '120', total);
+  assert.match(await page.evaluate(() => window.ask('blades', { which: 'cleavers' })), /hold cleavers/);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'score 0, cut 0');
+  assert.equal(await page.evaluate(() => window.saved('cuts')), '120');
+  assert.deepEqual(errors, []);
+});
+
 test('two fingers are two blades', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t);
   const finger = await fingers(page);

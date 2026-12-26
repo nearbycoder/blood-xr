@@ -75,6 +75,7 @@ pub struct Game {
     bodies: Vec<bxr.Entity>
     /// What each body was last drawn as.
     drawn: Vec<u32>
+    warnings: bxr.play.Pool
     pub gore: Gore
     looks: Looks
     place: Place
@@ -200,6 +201,8 @@ pub fn setup(mut w: bxr.World) -> Game {
     let streak = w.material(bxr.Material { flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TUBE, emissive: math.Vec3.splat(1.2), params: math.Vec4.new(0.0, 1.0, 1.5, 0.0), ..shine })
     let streaks = w.spawn_batch(w.mesh(rope_mesh()), streak, WAKE * 2)
     w.show_first(streaks, 0)
+    let brass = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: bxr.ui.light(0xffca3c, EXPOSURE) })
+    let warnings = bxr.play.Pool.new(mut w, w.mesh(bxr.geo.quad(1.0, 1.0)), brass, PIECES * 4)
 
     // Gloves, for a theatre.
     let skin = w.material(gloves(0.0))
@@ -236,7 +239,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
         strikes: Vec.with_capacity<Strike>(2 * PIECES)
         mode: 99, blend: 0, home: here, eye: 1.6, placed: false, time: 0.0
-        field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), gore, looks, place, crowd, menu, idle: 0.4
+        field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), warnings, gore, looks, place, crowd, menu, idle: 0.4
         steels, wields: 0, knives, handles, guards, streaks, glows: bxr.play.Glows.new(mut w, 4, true)
         score, line, big, news, news_age: 9.0, news_low: false, times, called, told_act: 1, told_want: NOTHING, told_times: 1, pops, told: (NOTHING, 0, 0), sign: here, sign_scale: 1.0
         sounds, turn: 0, beat: 0.5, second: false, hush: 0.0, tune: 99
@@ -286,17 +289,21 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     move_blades(mut g, mut w, f, actors, dt)
     if g.stage == .Playing && !still {
-        g.round.step(now, dt)
+        g.round.step(now, dt, g.flock.whole() == 0)
         while g.round.next() is .Some(t) { launch(mut g, mut w, t, false) }
-        combos(mut g, mut w, dt)
-        announce(mut g, mut w)
+        let elapsed = dt
+        while g.round.combo(elapsed) is .Some(c) {
+            combo(mut g, mut w, c)
+            elapsed = 0.0
+        }
     } else if g.stage != .Playing {
         show_off(mut g, mut w, dt)
     }
     if now > 0.0 {
         fly(mut g, mut w, l, now)
-        if g.stage == .Playing { cut_all(mut g, mut w, dt) }
+        if g.stage == .Playing && !g.round.over { cut_all(mut g, mut w, dt) }
     }
+    if g.stage == .Playing && !still && !g.round.over { announce(mut g, mut w) }
     if g.stage == .Playing && g.round.over && !still {
         if g.ending == 0.0 {
             tell(mut g, mut w, "Curtain!", BONE_WHITE)
@@ -332,7 +339,7 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.placed = false
     if first { recall(mut g, mut w) }
     dress(mut g, mut w)
-    if g.stage == .Playing && g.round.score > 0 { keep_best(mut g, mut w) }
+    if g.stage == .Playing { keep_best(mut g, mut w) }
     to_menu(mut g, mut w)
 }
 
@@ -465,13 +472,16 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
 
 /// Keeps this round's score if it is the best. Says whether it was.
 priv fn keep_best(mut g: Game, mut w: bxr.World) -> bool {
+    g.round.close()
     if g.shown { return false }
     if !g.counted {
         g.counted = true
         g.before = g.total
-        g.total += g.round.cut
-        w.save("cuts", "${g.total}")
-        g.menu.show_steels(mut w, g.set.steel, g.total)
+        if g.round.cut > 0 {
+            g.total += g.round.cut
+            w.save("cuts", "${g.total}")
+            g.menu.show_steels(mut w, g.set.steel, g.total)
+        }
     }
     let i = g.round.mode.index()
     let n = g.round.score
@@ -531,6 +541,8 @@ priv fn announce(mut g: Game, mut w: bxr.World) {
             tell(mut g, mut w, "Points x$times", BRASS)
             w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, g.eye, -1.5)), 0.45 * volume(g), 0.9 + 0.12 * times.to_f32())
             g.crowd.applaud(0.25 + 0.1 * times.to_f32())
+        } else {
+            tell(mut g, mut w, "Streak lost", RED)
         }
         g.told_times = times
         g.told = (NOTHING, 0, 0)
@@ -555,12 +567,13 @@ priv fn many(kind: u32) -> str {
 }
 
 fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
-    if g.stage == .Playing && g.round.score > 0 { let _ = keep_best(mut g, mut w) }
+    if g.stage == .Playing { let _ = keep_best(mut g, mut w) }
     g.rounds += 1
     // Different every time, also after the page is opened again.
     g.round = Round.new(mode, g.rounds * 7919 + (g.time * 1000.0).to_u64())
     g.round.together = steel_of(g.set.steel).together
     g.counted = false
+    g.before = g.total
     g.shows = 0.0
     g.shown = false
     g.told_act = 1
@@ -571,6 +584,9 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
     g.pause.clear()
     g.ending = 0.0
     g.wet = [0.0; 2]
+    g.rests = [0.0; 2]
+    g.air = [0.0; 2]
+    for i in 0..2u64 { g.blades[i].live = false }
     clear_air(mut g, mut w)
     g.gore.clear()
     g.gore.wash()
@@ -605,6 +621,7 @@ priv fn count_down(mut g: Game, mut w: bxr.World, n: u32) {
 }
 
 fn finish(mut g: Game, mut w: bxr.World) {
+    if g.stage != .Playing { return }
     let better = keep_best(mut g, mut w)
     g.stage = .Over
     g.pause.clear()
@@ -841,6 +858,7 @@ priv fn cut_all(mut g: Game, mut w: bxr.World, dt: f32) {
         }
     }
     for j in 0..g.strikes.len() {
+        if g.round.over { break }
         let s = g.strikes[j]
         let p = g.flock.all[s.slot]
         // An earlier strike may have split this piece, or reused its slot for a fragment.
@@ -914,11 +932,14 @@ fn hack(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math
     w.haptic(hand.to_u32(), 0.75 + 0.25 * more, 45.0)
     g.hits.pace.hold(0.030)
     g.crowd.applaud(0.25 + 0.4 * more)
-    // One number that goes up beside it, and not a dozen of them.
-    let beside = clear_of_sign(g, at_home(g, v3(0.60, g.field.over + 0.06, -g.field.plane)), 2, 6.2)
-    g.pops.count(mut w, beside, "", hits.to_i64(), bxr.ui.Pop { degrees: 3.6 + 2.6 * more, color: BONE_WHITE, same: 1 })
-    if hits >= HACKS { fell(mut g, mut w, k) }
+    if hits >= HACKS { fell(mut g, mut w, k); return }
+    // A single countdown beside it, replaced by the bonus at the last hit.
+    let left = TO_GO[(HACKS - hits - 1).to_u64()]
+    let beside = clear_of_sign(g, at_home(g, v3(0.60, g.field.over + 0.06, -g.field.plane)), left.len(), 3.6)
+    g.pops.say(mut w, beside, left, bxr.ui.Pop { degrees: 2.9 + 0.7 * more, color: if hits >= 9 { BRASS } else { BONE_WHITE }, same: 1 })
 }
+
+const TO_GO: [str; 11] = ["One more!", "2 to go", "3 to go", "4 to go", "5 to go", "6 to go", "7 to go", "8 to go", "9 to go", "10 to go", "11 to go"]
 
 priv fn stain(mut g: Game, much: f32) { g.stain = smaller(g.stain + much * smaller(g.gore.amount + 0.3, 1.4), 1.0) }
 
@@ -958,7 +979,7 @@ fn fell(mut g: Game, mut w: bxr.World, k: u64) {
     }
     stain(mut g, 0.35 * share)
     g.hits.pace.hold(0.11)
-    g.pops.count(mut w, place, if hits >= HACKS { "Burst " } else { "Torn " }, bonus.to_i64(), bxr.ui.Pop { degrees: 4.2, color: 0xffc040 })
+    g.pops.count(mut w, place, if hits >= HACKS { "Burst +" } else { "Torn +" }, bonus.to_i64(), bxr.ui.Pop { degrees: 4.2, color: 0xffc040, same: 1 })
 }
 
 /// Blade `hand` goes through piece `k`.
@@ -968,9 +989,10 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
     let whole = was.whole()
     let place = at_home(g, was.pos)
     if deadly(was.kind) {
+        let had = g.round.score
         let _ = g.round.slice(was.kind, hand, 1.0)
         g.flock.all[k].used = false
-        burst(mut g, mut w, was, place)
+        burst(mut g, mut w, was, place, if had > g.round.score { had - g.round.score } else { 0 })
         w.haptic(hand.to_u32(), 1.0, 160.0)
         return
     }
@@ -1028,7 +1050,7 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
     }
     let (word, tone) = match was.kind {
         9 => ("Double points +", 0xffc040u32)
-        10 => (if g.round.mode == .Timed { "Five seconds +" } else { "Fresh blood +" }, RED)
+        10 => (if g.round.mode == .Timed { "More time +" } else { "Fresh blood +" }, RED)
         13 => ("Time slows +", 0x9fd8ffu32)
         _ => if gain.critical { ("Dead centre +", BRASS) } else { ("+", BONE_WHITE) }
     }
@@ -1076,13 +1098,13 @@ fn on_page(l: Field, eye: f32, p: math.Vec3, half: f32) -> math.Vec3 {
 }
 
 /// What mustn't be cut goes off.
-priv fn burst(mut g: Game, mut w: bxr.World, p: Piece, at: math.Vec3) {
+priv fn burst(mut g: Game, mut w: bxr.World, p: Piece, at: math.Vec3, loss: u32) {
     let mine = p.kind == MINE
     g.crowd.gasp()
     gasp(mut g, mut w, 0.6, 0.85)
     if mine {
         w.sound(bxr.abi.SND_BURST, at, 0.95 * volume(g), 0.6)
-        g.glows.flash(at, 1.3, v3(1.0, 0.62, 0.30), 1.6, 0.5)
+        g.glows.flash(at, 0.82, v3(1.0, 0.50, 0.20), 0.78, 0.4)
         // Everything near is thrown aside.
         for i in 0..PIECES {
             let q = g.flock.all[i]
@@ -1093,19 +1115,23 @@ priv fn burst(mut g: Game, mut w: bxr.World, p: Piece, at: math.Vec3) {
         for i in 0..8u64 { g.gore.puff(at.add(v3((i % 3).to_f32() * 0.12 - 0.12, (i / 3).to_f32() * 0.12 - 0.12, 0.0)), v3((i % 3).to_f32() - 1.0, (i / 3).to_f32() - 0.6, 0.2), 0.7, 0.8) }
     } else {
         say(mut g, mut w, S_HISS, at, 0.9, 1.0)
-        g.glows.flash(at, 0.85, v3(0.35, 1.0, 0.08), 1.1, 0.9)
+        g.glows.flash(at, 0.62, v3(0.35, 1.0, 0.08), 0.62, 0.5)
     }
     w.sound(bxr.abi.SND_FAIL, at, 0.5 * volume(g), if mine { 0.7 } else { 0.9 })
-    match g.round.mode {
-        .Classic => {}
-        _ => { g.pops.say(mut w, clear_of_sign(g, at, 8, 2.4), if mine { "Minus 50" } else { "Minus 25" }, bxr.ui.Pop { degrees: 2.4, color: 0x9cf060 }) }
+    let here = clear_of_sign(g, at.add(v3(0.0, p.size * 1.15, 0.0)), 12, 2.4)
+    let look = bxr.ui.Pop { degrees: 2.4, color: BONE_WHITE }
+    if g.round.mode == .Classic {
+        g.pops.say(mut w, here, if mine { "Mine!" } else { "Vial -1 life" }, look)
+    } else if loss > 0 {
+        g.pops.count(mut w, here, if mine { "Mine -" } else { "Vial -" }, loss.to_i64(), look)
+    } else {
+        g.pops.say(mut w, here, if mine { "Mine!" } else { "Vial!" }, look)
     }
 }
 
-priv fn combos(mut g: Game, mut w: bxr.World, dt: f32) {
-    let .Some(c) = g.round.combo(dt) else { return }
+priv fn combo(mut g: Game, mut w: bxr.World, c: Combo) {
     let at = g.last_cut[c.hand].add(v3(0.0, 0.16, 0.0))
-    let words = match c.count { 3 => "Three at once ", 4 => "Four at once ", 5 => "Five at once ", _ => "All at once " }
+    let words = match c.count { 3 => "Three at once +", 4 => "Four at once +", 5 => "Five at once +", _ => "All at once +" }
     let tall = 2.8 + 0.4 * smaller(c.count.to_f32() - 3.0, 4.0)
     g.pops.count(mut w, clear_of_sign(g, at, words.len() + 2, tall), words, c.bonus.to_i64(), bxr.ui.Pop { degrees: tall, color: 0xff8a5c })
     g.crowd.applaud(0.15 + 0.17 * smaller(c.count.to_f32() - 2.0, 5.0))
@@ -1151,7 +1177,7 @@ fn launch(mut g: Game, mut w: bxr.World, t: Throw, show: bool) {
     if t.big {
         w.sound(bxr.abi.SND_WHOOSH, at, 0.5 * volume(g), 0.5)
         gasp(mut g, mut w, 0.35, 1.0)
-        tell(mut g, mut w, if g.round.last_one { "The last one!" } else { "Hack at it!" }, 0xff8a5c)
+        tell(mut g, mut w, if g.round.last_one { "12 hits to finish" } else { "Hack it 12 times!" }, 0xff8a5c)
         g.news_low = true
     }
     if t.kind == MINE { w.sound(bxr.abi.SND_BEAT, at, 0.4 * volume(g), 2.0) }
@@ -1180,7 +1206,7 @@ priv fn fly(mut g: Game, mut w: bxr.World, l: Field, dt: f32) {
             g.hush = 0.08
             continue
         }
-        if fate == .Spent && !p.show {
+        if fate == .Spent && !p.show && g.round.hacking() && !g.round.over {
             fell(mut g, mut w, i)
             continue
         }
@@ -1252,12 +1278,17 @@ priv fn draw_pieces(mut g: Game, mut w: bxr.World, eye: math.Vec3) {
         if p.big > 0.0 { size *= 1.0 + 0.09 * p.hurt * std.f32.sin(p.hurt * 14.0) }
         // They come up out of the well and don't appear from nothing.
         size *= if p.cuts == 0 { 0.35 + 0.65 * ramp(0.0, 0.16, p.age) } else { 1.0 }
+        if deadly(p.kind) && !p.show && !g.round.over && !g.pause.still() {
+            let centre = at_home(g, p.pos)
+            warning(mut g.warnings, eye, centre, size)
+        }
         w.set_scale(e, math.Vec3.splat(size))
         w.set_rot(e, g.home.rot.mul(p.rot))
         w.set_pos(e, at_home(g, p.pos.sub(p.rot.mul_vec3(p.middle.scale(size)))))
         w.set_color(e, p.one.tint())
         w.set_param(e, p.two.param())
     }
+    g.warnings.draw(mut w)
 }
 
 priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
@@ -1359,7 +1390,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let r = g.round
     // 0 the name, 1 the score.
     let kind: u32 = if playing { 1 } else { 0 }
-    let (what, n): (u32, u32) = if !playing { (0, 0) } else if r.double > 0.0 { (1, r.double.to_u32() + 1) } else if r.slow > 0.0 { (2, r.slow.to_u32() + 1) } else if r.mode == .Timed { (3, std.f32.ceil(r.left).to_u32()) } else { (0, 0) }
+    let (what, n): (u32, u32) = if !playing { (0, 0) } else if r.double > 0.0 { (1, std.f32.ceil(r.double).to_u32()) } else if r.slow > 0.0 { (2, std.f32.ceil(r.slow).to_u32()) } else if r.mode == .Timed { (3, std.f32.ceil(r.left).to_u32()) } else { (0, 0) }
     let now = (kind * 100_000_000 + if playing { r.score } else { 0 }, what, n)
     if now != g.told {
         let size = 0.36 * g.sign_scale
