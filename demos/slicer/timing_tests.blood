@@ -1,0 +1,215 @@
+namespace slicer
+
+// A 36 cm stroke beginning from rest. Only the division into frames changes.
+priv fn sampled(intervals: [f32]) -> u32 {
+    let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+    let time: f32 = 0.0
+    let i: u64 = 0
+    while time < 1.2 {
+        let dt = intervals[i % intervals.len()]
+        time += dt
+        i += 1
+        across_seam(mut p, 1, std.f32.clamp(3.0 * (time - 0.994), -0.36, 0.4))
+        frame(mut p, dt)
+    }
+    assert p.g.tally.cut == 1 && p.g.tally.combo == 1
+    p.g.tally.score
+}
+
+test "timing of contact gives the same stroke the same score across frame rates" {
+    let score = sampled([1.0f32 / 120.0])
+    for hz in [15.0f32, 30.0, 60.0, 72.0, 90.0] {
+        let got = sampled([1.0f32 / hz])
+        assert got == score
+    }
+    let uneven = sampled([0.008f32, 0.015, 0.052, 0.011, 0.027])
+    assert near(uneven.to_f32(), score.to_f32(), 1.0)
+    assert score >= 82 && score <= 86
+}
+
+test "ordinary frame jitter costs at most a point on a straight swing" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    let intervals = [0.0f32; 13]
+    for i in 0..13u64 { intervals[i] = rng.range(0.006, 0.055) }
+    assert near(sampled(intervals).to_f32(), sampled([1.0f32 / 90.0]).to_f32(), 1.0)
+}
+
+test "timing of pause on the last reachable frame cannot tax the streak" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let p = practice(mode, RIGHT)
+        p.g.tally = Tally { combo: 8, longest: 8, cut: 8, score: 900, raw: 800 }
+        // Stop just before the uncut shape would drop.
+        let l = layout(p.g, p.f)
+        let end = 1.0 + (l.plane - TOO_CLOSE) / l.speed
+        wait(mut p, (end / DT).to_u64())
+        let was = p.g.clock.beat
+        assert p.g.tally.missed == 0
+        if mode == bxr.abi.MODE_FLAT { p.f.desktop.keys = bxr.abi.KEY_P } else { p.f.hands[1].buttons = bxr.abi.BTN_SECONDARY }
+        frame(mut p)
+        assert p.g.stage == .Paused
+        assert p.g.clock.beat == was && p.g.tally.missed == 0 && p.g.tally.combo == 8
+    }
+}
+
+test "timing of repeated pauses during a count never rewinds more than once" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    wait(mut p, 48)
+    let was = p.g.clock.beat
+    let n = p.g.next
+    set_paused(mut p.g, mut p.w, true)
+    for _ in 0..3u64 {
+        set_paused(mut p.g, mut p.w, false)
+        let prior = p.g.clock.beat
+        wait(mut p, 95)
+        assert p.g.stage == .Counting && p.g.clock.beat <= prior
+        set_paused(mut p.g, mut p.w, true)
+    }
+    set_paused(mut p.g, mut p.w, false)
+    for _ in 0..180u64 { if p.g.stage != .Counting { break }; frame(mut p) }
+    let back = (was - p.g.clock.beat) * p.g.clock.spb
+    assert p.g.stage == .Playing && near(back, REWIND, 0.001)
+    assert p.g.next == n && p.g.tally.cut == 0 && p.g.tally.missed == 0
+    wait(mut p, 140)
+    assert p.g.tally.cut == 0 && p.g.tally.missed == 1
+}
+
+test "timing of a focus gap in the count returns to pause even without a beat" {
+    let p = practice(bxr.abi.MODE_FLAT, RIGHT)
+    wait(mut p, 40)
+    set_paused(mut p.g, mut p.w, true)
+    set_paused(mut p.g, mut p.w, false)
+    wait(mut p, 40)
+    let beat = p.g.clock.beat
+    p.f.time += 1.5
+    frame(mut p)
+    assert p.g.stage == .Paused && p.g.clock.beat == beat
+}
+
+test "timing of an aborted round cannot leave its numbers on the next one" {
+    let p = practice(bxr.abi.MODE_VR, RIGHT)
+    for i in 0..76u64 {
+        across_seam(mut p, 1, 2.0 * (i.to_f32() * DT - 1.0))
+        frame(mut p)
+    }
+    assert p.g.tally.combo == 1 && p.g.pop_age[0] < 0.7
+    set_paused(mut p.g, mut p.w, true)
+    play(mut p.g, mut p.w, p.f)
+    frame(mut p)
+    assert p.g.tally.combo == 0 && p.g.tally.score == 0 && p.g.tally.longest == 0
+    assert p.g.pop_age[0] > 0.7 && p.g.next_pop == 0
+}
+
+test "a resumed pair cannot score the first half again and the streak survives" {
+    let p = practice(bxr.abi.MODE_VR, LEFT)
+    p.g.notes[0].x = -0.68
+    p.g.notes.push(Note { beat: 4.0, hand: RIGHT, shape: LANTERN, x: 0.68, y: 0.0, angle: 0.0 })
+    p.g.tally = Tally { combo: 6, longest: 6, cut: 6, raw: 600, score: 600 }
+    across_seam(mut p, 1, 0.70)
+    for i in 0..71u64 {
+        across_seam(mut p, 0, -0.34 + 2.0 * (i.to_f32() * DT - 1.0))
+        frame(mut p)
+    }
+    assert p.g.tally.combo == 7 && p.g.tally.cut == 7
+    let points = p.g.tally.score
+    set_paused(mut p.g, mut p.w, true)
+    wait(mut p, 45)
+    set_paused(mut p.g, mut p.w, false)
+    while p.g.stage == .Counting { frame(mut p) }
+    assert p.g.tally.combo == 7 && p.g.tally.score == points
+    for _ in 0..90u64 {
+        let time = (p.g.clock.beat - 4.0) * p.g.clock.spb
+        across_seam(mut p, 0, -0.34 + 2.0 * time)
+        across_seam(mut p, 1, 0.34 - 2.0 * time)
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 8 && p.g.tally.combo == 8 && p.g.tally.times() == 2
+    assert p.g.tally.score > points && p.g.tally.missed == 0
+}
+
+test "timing of a backwards clock correction cannot offer a scored seam again" {
+    let p = mid_song(bxr.abi.MODE_VR)
+    p.g.late = false
+    for _ in 0..350u64 { swing(mut p); frame(mut p) }
+    assert p.g.tally.cut > 0
+    let beat = p.g.clock.beat
+    let from = p.g.next
+    let graded = p.g.tally.cut + p.g.tally.missed
+    p.f.beat = beat - 2.0 / p.g.clock.spb
+    frame(mut p)
+    assert p.g.clock.beat == p.f.beat
+    assert p.g.next == from
+    while p.f.beat + DT / p.g.clock.spb < beat {
+        p.f.beat += DT / p.g.clock.spb
+        frame(mut p)
+    }
+    assert p.g.tally.cut + p.g.tally.missed == graded
+}
+
+test "timing of a forward clock correction keeps a visible seam still to come" {
+    let p = practice(bxr.abi.MODE_VR, RIGHT)
+    wait(mut p, 3)
+    p.g.deaf = 0.0
+    p.f.beat = 4.0 - 0.28 / p.g.clock.spb
+    frame(mut p)
+    assert p.g.clock.beat == p.f.beat
+    assert p.g.flying.any { s => s.used && s.note.beat == 4.0 }
+    for i in 0..32u64 {
+        p.f.beat += DT / p.g.clock.spb
+        across_seam(mut p, 1, 2.0 * (i.to_f32() * DT - 0.28))
+        frame(mut p)
+    }
+    assert p.g.tally.cut == 1 && p.g.tally.missed == 0
+}
+
+test "the goal counts streak breaks from a wrong blade and recognises a tie" {
+    let p = practice(bxr.abi.MODE_VR, RIGHT)
+    let c = Cut { slant: 0.0, swing: 1.0, off: 0.0, right_hand: true }
+    for _ in 0..19u64 { let _ = p.g.tally.add(c) }
+    let _ = p.g.tally.add(Cut { right_hand: false, ..c })
+    assert !p.g.tally.full() && p.g.tally.missed == 0 && p.g.tally.percent() == 97
+    assert next_goal(p.g) == "Match the blade to the shape"
+    p.g.tally.miss()
+    assert next_goal(p.g) == "2 from a full cut"
+    p.g.before = p.g.tally.score
+    assert verdict(p.g) == ("Matched your best", true)
+}
+
+// Three consecutive attempts at the same horizontal seam, with the advice held until the end.
+priv fn advice(mode: u32, when: f32, vertical: bool = false, still: bool = false, hand: u64 = 1) -> str {
+    let p = practice(mode, RIGHT)
+    p.g.coach = Coach { said: 1, quiet: 9.0 }
+    let n = p.g.notes[0]
+    for i in 1..3u64 { p.g.notes.push(Note { beat: n.beat + 1.5 * i.to_f32() / p.g.clock.spb, ..n }) }
+    for i in 0..324u64 {
+        let time = (i % 108).to_f32() * DT
+        let pos = if still { 0.50 } else { std.f32.clamp((time - when) * 4.0, -0.50, 0.50) }
+        if vertical { across_seam(mut p, hand, 0.0, pos) } else { across_seam(mut p, hand, pos) }
+        frame(mut p)
+    }
+    assert p.g.tally.cut + p.g.tally.missed == 3
+    p.g.coach.speak(p.g.one, false, 10.0) ?? ""
+}
+
+test "advice separates early, late and sideways cuts on a page" {
+    assert advice(bxr.abi.MODE_FLAT, 0.80) == "Early, wait for the beat"
+    assert advice(bxr.abi.MODE_FLAT, 1.15) == "Late, swing a bit sooner"
+    assert advice(bxr.abi.MODE_FLAT, 1.00, true) == "Swing along the seam"
+    assert advice(bxr.abi.MODE_FLAT, 1.00) == ""
+}
+
+test "advice notices an early swing out of reach but never guesses timing for an idle hand" {
+    assert advice(bxr.abi.MODE_VR, 0.76) == "Early, wait for the beat"
+    assert advice(bxr.abi.MODE_VR, 1.00, false, true) == "Swing right through them"
+    assert advice(bxr.abi.MODE_VR, 1.00, false, false, 0) == "Round shapes go right"
+}
+
+test "advice forgets a corrected mistake before the coach speaks" {
+    let c = Coach { said: 1 }
+    let good = Cut { slant: 0.0, swing: 1.0, off: 0.0, right_hand: true }
+    for _ in 0..3u64 { c.cut(Cut { slant: 1.3, ..good }, LEFT, -0.16) }
+    c.cut(good, LEFT, -0.04)
+    assert c.speak(false, false, 1.0).is_none()
+    c.done = true
+    for _ in 0..4u64 { c.cut(good, RIGHT, 0.10) }
+    assert c.speak(false, true, 1.0).is_none()
+}

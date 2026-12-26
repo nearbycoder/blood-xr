@@ -403,9 +403,10 @@ fn verdict(g: Game) -> (str, bool) {
         let far = std.f32.clamp(g.stop / g.track.beats.to_f32(), 0.0, 1.0) * 100.0
         return ("The light went out ${far.to_u32()}% through", false)
     }
-    if !g.fair { return ("Not counted: the shapes were resized", false) }
+    if !g.fair { return ("Practice round", false) }
     if g.better && g.before > 0 { return ("A new best, by ${t.score - g.before}", true) }
     if g.better { return ("Your first score here", true) }
+    if t.score == g.before { return if g.before == 0 { ("Try for your first score", false) } else { ("Matched your best", true) } }
     ("${g.before - t.score} short of your best", false)
 }
 
@@ -416,7 +417,9 @@ fn next_goal(g: Game) -> str {
     if t.full() { return "Full cut" }
     let p = t.percent()
     let (letter, at) = if p >= 92 { ("", 0u32) } else if p >= 82 { ("S", 92u32) } else if p >= 68 { ("A", 82u32) } else if p >= 50 { ("B", 68u32) } else { ("C", 50u32) }
-    if t.missed > 0 && t.missed <= 5 { return if t.missed == 1 { "One from a full cut" } else { "${t.missed} from a full cut" } }
+    if t.crossed > 0 && t.missed == 0 { return "Match the blade to the shape" }
+    let breaks = t.missed + t.crossed
+    if breaks > 0 && breaks <= 5 { return if breaks == 1 { "One from a full cut" } else { "${breaks} from a full cut" } }
     if at == 0 { "Now without a miss" } else { "${at - p}% more for ${letter}" }
 }
 
@@ -462,7 +465,10 @@ fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
         let counting = g.stage == .Counting
         if !go(mut g, mut w, .Paused) { return }
         // A pause during the count is the same pause.
-        if !counting { g.sounding = sounding || g.wait >= 0.0 }
+        if !counting {
+            g.count_from = g.clock.beat
+            g.sounding = sounding || g.wait >= 0.0
+        }
         w.stop_music()
         g.lyrics.clear(mut w)
         g.wait = -1.0
@@ -474,7 +480,7 @@ fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     }
     if !go(mut g, mut w, .Counting) { return }
     g.count_in = COUNT * 3.0
-    g.count_from = g.clock.beat
+    g.count_at = g.clock.beat
 }
 
 /// Counts, and draws everything a little way back up the nave meanwhile.
@@ -487,7 +493,8 @@ priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
     let over = g.count_from >= ends
     if !over {
         let u = std.f32.clamp(1.0 - g.count_in / (COUNT * 3.0), 0.0, 1.0)
-        g.clock.beat = std.f32.max(g.count_from - REWIND / g.clock.spb * bxr.anim.ease(.InOutSine, u), std.f32.min(g.count_from, -g.track.run_up()))
+        let target = std.f32.max(g.count_from - REWIND / g.clock.spb, std.f32.min(g.count_from, -g.track.run_up()))
+        g.clock.beat = g.count_at + (target - g.count_at) * bxr.anim.ease(.InOutSine, u)
     }
     if now != was && now > 0.0 { w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.5 * g.loud(), 0.8) }
     if g.count_in > 0.0 || !go(mut g, mut w, .Playing) { return }
@@ -527,8 +534,18 @@ priv fn rays_of(g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) ->
 }
 
 /// Looks after whatever is on screen: buttons, sticks, keys, and hands on what is written there.
-priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
+priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) -> [Ray; 2] {
     let flat = f.mode == bxr.abi.MODE_FLAT
+    g.idle += dt
+    if flat {
+        let c = f.desktop.cursor
+        // Where the cursor starts is not a movement.
+        if (c != g.cursor && g.seen) || actors[1].select.held { g.idle = 0.0 }
+        g.cursor = c
+        g.seen = true
+    } else if actors[0].active || actors[1].active {
+        g.idle = 0.0
+    }
     let pressed = f.desktop.keys & (g.keys ^ 0xffff_ffff)
     g.keys = f.desktop.keys
     if pressed != 0 { g.idle = 0.0 }
@@ -591,8 +608,11 @@ priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.int
         g.idle = 0.0
         do_act(mut g, mut w, f, act, arg)
     }
-    if g.menu.dirty { compose_screen(mut g, mut w, f) }
+    rays
+}
 
+priv fn draw_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, rays: [Ray; 2], dt: f32) {
+    if g.menu.dirty { compose_screen(mut g, mut w, f) }
     g.menu.begin()
     g.menu.draw(mut g.kit, mut w, g.time, g.mood.kick, dt)
     match g.stage {

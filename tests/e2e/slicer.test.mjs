@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { decode } from '../../tools/songs/score.mjs';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
 import { fingers } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -343,7 +343,47 @@ test('a song in progress can be paused and ended, and never changed', { timeout:
   await arrives(page, 'playing');
   await page.waitForFunction(() => window.look().beat > 0, null, { timeout: 15_000 });
 
-  // Hiding the page pauses it as well. A hidden page has no sound and gets no frames.
+  // The song used to continue when focus moved to another window without hiding this one.
+  const score = () => page.evaluate(() => JSON.parse(app.x.command('{"op":"tool","name":"round","args":{"action":"score"}}')).result);
+  await page.evaluate(() => window.dispatchEvent(new FocusEvent('blur')));
+  await arrives(page, 'paused');
+  const frozen = await score();
+  assert.match(frozen, /^Paused, beat/);
+  await frames(page, 24);
+  assert.equal(await score(), frozen);
+  assert.ok(await beat(page) < -100);
+
+  // Leaving during a count needs another explicit resume. There is no audio clock to detect this one.
+  await press(page, 'resume');
+  await page.waitForFunction(() => window.screenNow().screen === 'counting');
+  await hideFor(page, wait(600));
+  await arrives(page, 'paused');
+  await press(page, 'resume');
+  await arrives(page, 'playing');
+  await page.waitForFunction(() => window.look().beat > 0);
+  await hideFor(page, 2600);
+  await arrives(page, 'paused');
+
+  await press(page, 'restart');
+  await press(page, 'sure');
+  await arrives(page, 'playing');
+  assert.match(await score(), /score 0, cut 0, missed 0, 0 in a row/);
+  assert.equal(await page.evaluate(() => window.saved('song')), file);
+  await key(page, 'p');
+  await arrives(page, 'paused');
+
+  // Ending it takes two presses, and leads back to the same song.
+  await press(page, 'end');
+  await find(page, 'sure');
+  assert.equal((await screen(page)).screen, 'paused');
+  await press(page, 'sure');
+  await arrives(page, 'songs');
+  assert.equal(await page.evaluate(() => window.saved('song')), file);
+  assert.deepEqual(errors, []);
+});
+
+/** A hidden page has no sound and gets no frames. */
+async function hideFor(page, ms) {
   await page.evaluate(() => {
     const next = window.requestAnimationFrame;
     const waiting = [];
@@ -356,24 +396,14 @@ test('a song in progress can be paused and ended, and never changed', { timeout:
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForTimeout(2600);
+  await page.waitForTimeout(ms);
   await page.evaluate(() => {
     delete document.hidden;
     delete document.visibilityState;
     document.dispatchEvent(new Event('visibilitychange'));
     window.show();
   });
-  await arrives(page, 'paused');
-
-  // Ending it takes two presses, and leads back to the same song.
-  await press(page, 'end');
-  await find(page, 'sure');
-  assert.equal((await screen(page)).screen, 'paused');
-  await press(page, 'sure');
-  await arrives(page, 'songs');
-  assert.equal(await page.evaluate(() => window.saved('song')), file);
-  assert.deepEqual(errors, []);
-});
+}
 
 test('settings are kept for the next visit', async (t) => {
   const { page, errors } = await visit(t);
