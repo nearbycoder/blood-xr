@@ -525,3 +525,229 @@ test "grain waits for its picture, and what is made of wood splinters" {
         assert post == 1
     }
 }
+
+test "touch and mouse trade hints without a click or a change of task" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let first = p.g.page.lines.letters(p.w)
+    p.f.device = bxr.abi.DEVICE_PHONE
+    p.frame()
+    assert p.g.page.lines.letters(p.w) > 0 && p.g.page.lines.letters(p.w) != first
+    p.point(p.g.guns[0].middle())
+    p.shoot(1)
+    let tap = p.g.page.lines.letters(p.w)
+    p.f.device = bxr.abi.DEVICE_DESKTOP
+    p.frame()
+    assert tap > 0 && p.g.page.lines.letters(p.w) != tap
+    p.f.device = bxr.abi.DEVICE_PHONE
+    p.frame()
+    assert p.g.page.lines.letters(p.w) == tap && p.g.fired == 0
+}
+
+test "the page points through the same place as the sights, even on a quick tap" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.point(p.g.guns[0].middle())
+    p.shoot(1)
+    p.run(40)
+    for n in 0..3u64 {
+        p.f.device = if n == 0 { bxr.abi.DEVICE_DESKTOP } else { bxr.abi.DEVICE_PHONE }
+        p.point(p.g.targets.paper().pos)
+        if n == 0 { p.run(15) }
+        p.f.hands[1].trigger = 1.0
+        p.frame()
+        p.f.hands[1].trigger = 0.0
+        p.run(35)
+        assert p.g.targets.holes.len() == n + 1 && p.g.targets.last >= 9
+        p.point(p.g.targets.plates[0].at)
+        p.run(20)
+    }
+    // The rail can be all the way in without taking the other targets with it.
+    p.g.targets.far = 5.0
+    p.g.targets.goal = 5.0
+    for i in [5u64, 0, 3] {
+        p.point(p.g.targets.plates[i].at)
+        p.f.hands[1].trigger = 1.0
+        p.frame()
+        p.f.hands[1].trigger = 0.0
+        p.run(24)
+        assert p.g.targets.plates[i].down == 1.0
+    }
+}
+
+test "a toss ends at the switch to XR and never catches itself on return" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.point(p.g.guns[0].middle())
+    p.shoot(1)
+    p.run(35)
+    p.f.desktop.keys = bxr.abi.KEY_E
+    p.frame()
+    p.f.desktop.keys = 0
+    assert p.g.page.tossed == 0
+    p.f.mode = bxr.abi.MODE_VR
+    p.run(110)
+    assert p.g.page.tossed == NOBODY
+    p.f.mode = bxr.abi.MODE_FLAT
+    p.run(24)
+    assert p.g.hands[1].has == .Nothing && p.g.guns[0].main == NOBODY && p.g.fired == 0
+    assert p.g.guns[0].pose.pos.distance(p.g.guns[0].home.pos) < 0.02
+}
+
+test "the last frame before leaving saves a new streak even when time is stopped" {
+    let p = player(bxr.abi.MODE_VR)
+    for _ in 0..3u64 { let at = p.g.targets.paper().pos; p.snipe(at) }
+    assert p.g.longest == 3
+    p.w.restore("@keep", "now")
+    p.f.dt = 0.0
+    p.w.begin()
+    update(mut p.g, mut p.w, p.f)
+    assert p.w.saved("streak") == .Some("3")
+    assert p.g.streak == 3 && p.g.fired == 0
+}
+
+test "on a narrow page the score and the drill buttons fit, and turn back with it" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let wide = p.f.views[0].proj
+    let home = p.g.panel.holder.pose().pos
+    let slim = math.Mat4.perspective_rh_no(1.5, 390.0 / 844.0, 0.05, 200.0)
+    p.f.views[0].proj = slim
+    p.frame()
+    let eye = v3(0.0, 1.6, 0.85)
+    let left = p.g.panel.holder.pose().pos.sub(eye)
+    assert left.x < 0.0 && left.x.abs() + 0.23 < -left.z / slim.x_axis.x
+    let board = p.w.pos(p.g.board.frame[0]).sub(eye)
+    assert left.y > 0.4 && board.x + 0.58 < -board.z / slim.x_axis.x
+    assert (left.x + 0.23) / -left.z < (board.x - 0.58) / -board.z
+    assert p.g.panel.hit(eye, BELL.sub(eye).normalize_or_zero()) is .None
+    p.f.views[0].proj = wide
+    p.frame()
+    assert p.g.panel.holder.pose().pos.distance(home) < 0.001
+    assert p.g.board.at.pos == BOARD
+    // A player who moved the panel keeps their choice.
+    let mine = v3(-0.17, 1.42, -0.7)
+    p.g.panel.holder.pin_at(still(mine), 0.73)
+    p.f.views[0].proj = slim
+    p.frame()
+    assert p.g.panel.holder.pose().pos.distance(mine) < 0.001 && p.g.panel.holder.size() == 0.73
+}
+
+test "a firework trail leaves room for a barrel pair at either refresh rate" {
+    for hz in [180u64, 60] {
+        let p = player(bxr.abi.MODE_VR)
+        for i in 0..3u64 { p.g.show.rocket(0.38 + 0.15 * i.to_f32(), 0xffc650) }
+        for _ in 0..hz / 5 { p.g.show.step(mut p.w, p.f.head.pos, p.g.targets.gongs, 1.0 / hz.to_f32()) }
+        let trails = p.g.show.flies.len()
+        p.g.show.blast(v3(4.0, 0.0, -7.0))
+        p.g.show.blast(v3(-4.0, 0.0, -16.0))
+        assert p.g.show.flies.len() == trails + 168
+        assert trails >= 15 && trails <= 27
+    }
+}
+
+test "a flash at the eye stays out of the view without hiding a distant burst" {
+    let p = player(bxr.abi.MODE_VR)
+    let eye = p.f.head.pos
+    let fire = Flashes.new(mut p.w, p.g.look.fire)
+    fire.burst(.Muzzle, eye, math.Vec3.Z.neg(), 1.0, 0)
+    fire.burst(.Barrel, v3(0.0, 0.0, -9.0), math.Vec3.Y, 1.0, 0)
+    fire.step(mut p.w, eye, true, DT)
+    // The barrel, light on the ground, and the burnt spot.
+    assert fire.cards.len() == 3
+    fire.burst(.Muzzle, eye.sub(math.Vec3.Z), math.Vec3.Z.neg(), 1.0, 0)
+    fire.step(mut p.w, eye, true, DT)
+    assert fire.cards.len() == 6
+}
+
+test "a button already down on the first frame of a new device cannot take a prop" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let grip = p.g.guns[1].pose.compose(p.g.guns[1].arm.grip)
+    p.put(1, grip)
+    p.f.hands[1].squeeze = 1.0
+    p.f.mode = bxr.abi.MODE_VR
+    p.run(6)
+    assert p.g.hands[1].has == .Nothing
+    p.f.hands[1].squeeze = 0.0
+    p.run(5)
+    p.f.hands[1].squeeze = 1.0
+    p.run(8)
+    assert p.g.hands[1].has == .Gun
+    p.f.mode = bxr.abi.MODE_FLAT
+    p.point(p.g.guns[0].middle())
+    p.f.hands[1].trigger = 1.0
+    p.run(24)
+    assert p.g.hands[1].has == .Nothing
+    p.f.hands[1].trigger = 0.0
+    p.run(8)
+    p.shoot(1)
+    assert p.g.hands[1].has == .Gun && p.g.hands[1].gun == 0 && p.g.fired == 0
+}
+
+test "the first page press after loading still lands on the cursor" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.point(p.g.guns[0].middle())
+    p.shoot(1)
+    p.g.begin(mut p.w, .Paper)
+    p.wait_for_it()
+    p.point(p.g.targets.paper().pos)
+    p.run(30)
+    p.shoot(1)
+    p.run(30)
+    assert p.g.targets.holes.len() == 1
+    p.f.desktop.keys = bxr.abi.KEY_R
+    p.frame()
+    p.f.desktop.keys = 0
+    assert p.g.guns[0].auto.on
+    for _ in 0..200u64 { if !p.g.guns[0].auto.on { break }; p.frame() }
+    assert !p.g.guns[0].auto.on
+    p.f.hands[1].trigger = 1.0
+    p.frame()
+    p.f.hands[1].trigger = 0.0
+    p.run(20)
+    assert p.g.fired == 2
+    assert p.g.targets.holes.len() == 2 && p.g.targets.last >= 9
+}
+
+test "an empty prop explains how to load during a timed drill on either page input" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.point(p.g.guns[0].middle())
+    p.shoot(1)
+    p.g.begin(mut p.w, .Paper)
+    p.wait_for_it()
+    p.point(p.g.targets.paper().pos)
+    for _ in 0..9u64 { p.shoot(1); p.run(24) }
+    assert p.g.drill.shots == 9 && p.g.guns[0].works.count(p.g.guns[0].arm) == 0
+    let mouse = p.g.page.lines.letters(p.w)
+    assert mouse > 0 && p.w.shown(p.g.page.card)
+    p.f.device = bxr.abi.DEVICE_PHONE
+    p.frame()
+    let phone = p.g.page.lines.letters(p.w)
+    assert phone > 0 && phone != mouse
+    p.shoot(1)
+    p.run(160)
+    assert p.g.drill.shots == 9 && !p.w.shown(p.g.page.card)
+    p.shoot(1)
+    p.run(50)
+    assert p.g.drill.phase == .Done && p.g.drill.medal == 3 && p.g.targets.holes.len() == 10
+}
+
+test "arriving above the course button with a trigger down waits for a new press" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let rect = p.g.panel.pages[0].rect(p.g.panel.course)
+    let at = p.g.panel.pages[0].pose().point(v3(rect.x, rect.y, 0.0).scale(p.g.panel.holder.size()))
+    p.put(1, still(at.add(v3(0.0, 0.0, 0.5))))
+    p.f.hands[1].trigger = 1.0
+    p.f.mode = bxr.abi.MODE_VR
+    p.run(10)
+    p.f.hands[1].trigger = 0.0
+    p.run(5)
+    assert p.g.drill.phase == .Idle
+    let tracked = p.f.hands[1].tracked
+    p.f.hands[1].tracked = 0
+    p.run(8)
+    p.f.hands[1].tracked = tracked
+    p.f.hands[1].trigger = 1.0
+    p.run(8)
+    p.f.hands[1].trigger = 0.0
+    p.run(5)
+    assert p.g.drill.phase == .Idle
+    p.shoot(1)
+    assert p.g.drill.phase == .Wait && p.g.drill.course
+}

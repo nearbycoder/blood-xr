@@ -30,6 +30,7 @@ const GOLD: [f32; 6] = [0.0, 5.5, 8.5, 12.0, 92.0, 30.0]
 pub const MEDALS: [str; 4] = ["", "Bronze", "Silver", "Gold"]
 /// Plates that may get away before a rush is over.
 const LIVES: u32 = 3
+const MASTER_POINTS: u32 = 340
 /// Seconds for which a rush waits while somebody loads.
 const PATIENCE: f32 = 5.0
 
@@ -333,7 +334,7 @@ pub fn Drill.read(mut d: Drill, w: bxr.World) {
 
 /// Points of a whole course, in words.
 pub fn grade(points: u32) -> str {
-    if points >= 340 { "Master" } else if points >= 270 { "Expert" } else if points >= 190 { "Marksman" } else if points >= 100 { "Good shot" } else { "Keep at it" }
+    if points >= MASTER_POINTS { "Master" } else if points >= 270 { "Expert" } else if points >= 190 { "Marksman" } else if points >= 100 { "Good shot" } else { "Keep at it" }
 }
 
 // ── The board above the lanes ──────────────────────────────────────────────────────────────────
@@ -347,6 +348,9 @@ pub enum Talk { Closed, Take, Grip, Grasp, Release, Trigger, Try, Sign, Paper, S
 priv struct Reads { talk: Talk, phase: Phase, task: Task, a: u32, b: u32, c: u32, paused: bool = false, course: bool = false }
 
 pub struct Board {
+    frame: Vec<bxr.Entity>
+    at: bxr.input.Pose
+    moved: bool = false
     title: bxr.ui.Text
     big: bxr.ui.Text
     note: bxr.ui.Text
@@ -362,8 +366,10 @@ priv fn chalk(size: f32) -> bxr.ui.TextStyle { bxr.ui.TextStyle { size, color: 0
 pub fn Board.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Board {
     let lean = math.Quat.from_rotation_y(0.30).mul(math.Quat.from_rotation_x(0.16))
     let at = bxr.input.Pose { pos: BOARD, rot: lean }
+    let frame: Vec<bxr.Entity> = []
     for (size, back, hex) in [(v3(1.16, 0.50, 0.024), 0.0f32, 0x7a5230u32), (v3(1.10, 0.44, 0.026), 0.002f32, 0x1b2422u32)] {
         let e = w.spawn(l.box, l.dull, at.point(v3(0.0, 0.0, back)))
+        frame.push(e)
         w.set_rot(e, lean)
         w.set_scale(e, size)
         w.set_param(e, 0.004)
@@ -371,15 +377,31 @@ pub fn Board.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Board {
     }
     for x in [-0.45f32, 0.45] {
         let e = w.spawn(l.stick, l.metal, at.point(v3(x, 0.50, 0.0)))
+        frame.push(e)
         w.set_scale(e, v3(0.008, 0.56, 0.008))
         w.set_param(e, 0.002)
         w.set_color(e, tint(0x55585e))
     }
     Board {
-        title: bxr.ui.Text.new(mut w, kit, "Dry Fire", line(at, 0.155), chalk(0.040))
-        big: bxr.ui.Text.new(mut w, kit, "Free range", line(at, 0.03), chalk(0.078))
-        note: bxr.ui.Text.new(mut w, kit, "", line(at, -0.135), chalk(0.032))
+        frame, at
+        title: bxr.ui.Text.new(mut w, kit, "Dry Fire", line(at, 0.155), chalk(0.046), 36)
+        big: bxr.ui.Text.new(mut w, kit, "Free range", line(at, 0.02), chalk(0.086), 28)
+        note: bxr.ui.Text.new(mut w, kit, "", line(at, -0.135), chalk(0.042), 48)
     }
+}
+
+/// Hang the score over the range when there isn't room beside it.
+fn Board.fit(mut b: Board, mut w: bxr.World, compact: bool) {
+    let pos = if compact { v3(0.34, BOARD.y, BOARD.z) } else { BOARD }
+    if b.at.pos == pos { return }
+    let rot = math.Quat.from_rotation_y(if compact { 0.0 } else { 0.30 }).mul(math.Quat.from_rotation_x(0.16))
+    b.at = bxr.input.Pose { pos, rot }
+    for i in 0..2u64 {
+        w.set_pos(b.frame[i], b.at.point(v3(0.0, 0.0, 0.002 * i.to_f32())))
+        w.set_rot(b.frame[i], rot)
+        w.set_pos(b.frame[i + 2], b.at.point(v3(if i == 0 { -0.45 } else { 0.45 }, 0.50, 0.0)))
+    }
+    b.moved = true
 }
 
 /// Writes only when something reads differently.
@@ -392,9 +414,16 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
             _ => Reads { talk, phase: .Idle, task: .Free, a: 0, b: 0, c: 0 }
         }
     } else { Reads { talk: .Closed, phase: d.phase, task: d.task, a: if d.task.counts() { d.worth } else { tenths }, b: d.down * 16 + d.missed * 4 + d.stage, c: if d.phase == .Run { d.shots } else { d.points }, paused: d.paused, course: d.course } }
-    if now == b.last { return }
-    let new_task = now.task != b.last.task || now.phase != b.last.phase || now.course != b.last.course
+    if now == b.last && !b.moved { return }
+    let new_task = b.moved || now.task != b.last.task || now.phase != b.last.phase || now.course != b.last.course
+    b.moved = false
     b.last = now
+    let course_end = d.course && d.task == .Paper
+    let award = d.phase == .Done && !course_end
+    let gold = if course_end { d.phase == .Done && d.points >= MASTER_POINTS } else { award && d.medal == 3 }
+    let urgent = d.phase == .Run && !d.paused && (d.loading() || (d.task == .Rush && d.missed == LIVES - 1))
+    b.big.set_color(mut w, if gold { 0xffd461 } else if award && d.medal == 1 { 0xffb27d } else { 0xfff5df })
+    b.note.set_color(mut w, if urgent { 0xffaf49 } else { 0xe9e6da })
     let k = d.task.number()
     // An empty title leaves the one that hangs there.
     let title: str = ""
@@ -463,7 +492,13 @@ pub fn Board.write(mut b: Board, mut w: bxr.World, d: Drill, t: Targets, talk: T
 
 @inline(never)
 priv fn Board.say(mut b: Board, mut w: bxr.World, title: str, big: str, note: str) {
-    if title.len() > 0 { b.title.set(mut w, title) }
-    b.big.set(mut w, big)
-    b.note.set(mut w, note)
+    if title.len() > 0 { write_row(mut w, mut b.title, line(b.at, 0.155), title) }
+    write_row(mut w, mut b.big, line(b.at, 0.02), big)
+    write_row(mut w, mut b.note, line(b.at, -0.135), note)
+}
+
+@inline(never)
+priv fn write_row(mut w: bxr.World, mut row: bxr.ui.Text, pose: bxr.input.Pose, s: str) {
+    row.set(mut w, s)
+    row.place_at(mut w, pose, 1.04 / std.f32.max(row.block.width, 1.04))
 }

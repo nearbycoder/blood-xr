@@ -145,6 +145,7 @@ priv fn lying(x: f32, z: f32, turn: f32, high: f32) -> bxr.input.Pose {
 }
 
 pub fn setup(mut w: bxr.World) -> Game {
+    w.saves_late()
     let look = Look.new(mut w)
     w.env = evening()
     let range = Range.new(mut w, look)
@@ -199,7 +200,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let noise = Noise.new(mut w)
     let board = Board.new(mut w, look, ink)
     let panel = Panel.new(mut w, kit, guns)
-    let page = Page.new(mut w, kit)
+    let page = Page.new(mut w, kit, look)
     let pops = Pops.new(mut w, look, kit)
     let loco = bxr.interact.Locomotion.new(mut w, bxr.interact.Look.new(mut w))
     // The hall and the yard outside the roller door. The bench and the wall behind it stop everybody.
@@ -425,6 +426,11 @@ priv fn Game.obey_page(mut g: Game, mut w: bxr.World, order: str) {
 // ── A frame ────────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // The last frame before leaving has no time in it.
+    if w.must_save() && g.note_in > 0.0 {
+        w.save("streak", "${g.longest}")
+        g.note_in = 0.0
+    }
     let dt = std.f32.min(f.dt, 0.05)
     if g.mode != f.mode { g.arrive(mut w, f) }
     g.tracker.update(f)
@@ -480,11 +486,28 @@ priv fn Game.arrive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.best_trick = w.saved_number("trick", 0)
         g.panel.set_helpers(g.hints, g.easy)
         g.panel.tell_drills(mut w, g.drill)
+    } else {
+        // A throw on the page can't be caught by a hand in the headset, or vice versa.
+        if g.page.tossed != NOBODY { g.send_home(g.page.tossed.to_u64()); g.page.tossed = NOBODY }
+        g.page.up = 0.0
+        g.page.work = 0.0
+        g.page.keys = f.desktop.keys
+        g.page.let_go = false
+        g.panel.wait_for_release = [true; 2]
+        for i in 0..2u64 {
+            g.hands[i].swing = math.Vec3.ZERO
+            g.hands[i].twist = math.Vec3.ZERO
+            if g.hands[i].has == .Gun || g.hands[i].has == .Hold { g.send_home(g.hands[i].gun.to_u64()) }
+            else if g.hands[i].has != .Nothing { g.let_go(mut w, i) }
+            // Treat the first new pose like a return from tracking loss.
+            g.hands[i] = Hand { now: HandIn { gap: bxr.input.GRACE } }
+            g.accel[i] = math.Vec3.ZERO
+            g.was[i] = math.Vec3.ZERO
+            g.buttons[i] = 0
+        }
     }
-    for i in 0..2u64 { if g.hands[i].has != .Nothing { g.let_go(mut w, i) } }
     g.mode = f.mode
     g.flat = f.mode == bxr.abi.MODE_FLAT
-    if g.flat { w.rig = bxr.input.Rig {} }
     // A page sees less at once, so it stands back until the bench is in the picture.
     w.rig.stand(f.head, v3(0.0, 0.0, if g.flat { 0.85 } else { 0.12 }), 0.0)
 }
@@ -664,7 +687,7 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
         g.rng = rng
         // All the pellets on paper make one number.
         let points: u32 = 0
-        let on_paper: Option<math.Vec3> = .None
+        let on_paper = false
         let warned: u32 = 0
         for i in 0..g.flight.hits.len() {
             let h = g.flight.hits[i]
@@ -695,14 +718,15 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
             let small: f32 = if h.mass < 0.0025 { 0.45 } else { 1.0 }
             let quiet = i > 5
             match h.met {
-                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) }; on_paper = .Some(h.at) }
+                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) }; on_paper = true }
                 .Gong => {
                     if !quiet { g.noise.play(mut w, g.noise.ear.gong, h.at, 0.95 * small, 0.20 / std.f32.max(g.targets.gongs[h.index].radius, 0.1) * 0.95) }
                     if g.targets.gongs[h.index].flash < 0.8 { g.pops.say(mut w, "${(-g.targets.gongs[h.index].at.z).to_u32()} m", g.targets.gongs[h.index].at.add(v3(0.0, 0.16, 0.0)), 0xffd45a) }
                 }
                 .Plate => {
                     if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) }
-                    let at = g.targets.plates[h.index].at.add(v3(0.0, 0.48, 0.0))
+                    // Keep the split clear of both the next plate and the sign as it rises.
+                    let at = g.targets.plates[h.index].at.add(v3(0.0, 1.87, 0.0))
                     let counts = h.mass * h.speed > 0.35
                     if timed && counts && g.drill.task == .Rush {
                         g.drill.down += 1
@@ -740,7 +764,10 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
             }
         }
         g.tally(mut w)
-        if on_paper is .Some(at) { g.pops.say(mut w, "$points", at.add(v3(PAPER.x + 0.16, 0.0, 0.05)), if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 }) }
+        if on_paper {
+            let at = g.targets.paper().pos.add(v3(PAPER.x + 0.055 * g.targets.far, 0.048 * g.targets.far, 0.05))
+            g.pops.say(mut w, "$points", at, if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 })
+        }
     }
     for i in 0..g.targets.barrels.len() { if g.targets.barrels[i].step(mut w, dt) { g.blow(mut w, i) } }
     g.targets.sign.offered = g.drill.over()
@@ -833,7 +860,8 @@ priv fn Game.count(mut g: Game, mut w: bxr.World, h: Credit) {
     }
     if g.streak % 5 == 0 && g.drill.phase != .Run {
         g.talk = .Streak
-        g.pops.say(mut w, "${g.streak} in a row", h.at.add(v3(0.0, 0.35, 0.0)), 0xffb43a, 1.25)
+        let rise = if h.met == .Plate { 1.87 } else { 0.35 + 0.06 * h.at.distance(g.head.pos) }
+        g.pops.say(mut w, "${g.streak} in a row", h.at.add(v3(0.0, rise, 0.0)), 0xffb43a, 1.25)
         let up = std.f32.min(g.streak.to_f32() * 0.03, 0.9)
         g.noise.soon(g.noise.ear.bell, 0.45, 1.0 + up, 0.05)
         g.noise.soon(g.noise.ear.bell, 0.45, 1.26 + up, 0.15)

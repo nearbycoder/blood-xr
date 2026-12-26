@@ -5,7 +5,7 @@ import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { open, wait } from './browser.mjs';
-import { frames } from './play-kit.mjs';
+import { enter, fingers, frames, onPage, press, saved, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 const shot = (page, name) => page.screenshot({ path: `dist/shots/dry-fire-${name}.png` });
@@ -215,16 +215,22 @@ test('bare fingers pick up a magazine and let it go', { timeout: 60_000 }, async
   assert.deepEqual(errors, []);
 });
 
+// The page chooses its first hint from the primary pointer before the first tap.
+async function touchScreen(page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+}
+
 for (const phone of [false, true]) {
   test(`${phone ? 'a finger on a phone' : 'a mouse'} starts the course at the sign, knocks down six plates and reloads between pairs`, { timeout: wait(60_000) }, async (t) => {
-    const { page, errors } = await visit(t, phone ? { viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true } : {});
-    const cdp = phone && await page.context().newCDPSession(page);
+    const { page, errors } = await visit(t, phone ? { viewport: { width: 844, height: 390 }, before: touchScreen } : {});
+    const finger = phone && await fingers(page);
     const click = async (place) => {
       const [x, y] = await page.evaluate((p) => window.onPage(p), place);
-      if (phone) await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 0 }] });
+      if (phone) await finger('touchStart', [{ x, y }]);
       else { await page.mouse.move(x, y); await page.waitForTimeout(60); await page.mouse.down(); }
       await page.waitForTimeout(70);
-      if (phone) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      if (phone) await finger('touchEnd');
       else await page.mouse.up();
       await page.waitForTimeout(260);
     };
@@ -259,6 +265,81 @@ for (const phone of [false, true]) {
     assert.deepEqual(errors, []);
   });
 }
+
+test('a portrait tap starts Six plates, landscape finishes it and a clean visit remembers it', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors, close } = await play('dry-fire', { viewport: { width: 390, height: 844 } });
+  t.after(close);
+  await touchScreen(page);
+  const reload = async () => {
+    await page.reload();
+    await until(page, () => window.app?.frames > 15 && JSON.parse(ask('where')).guns[0].here);
+  };
+  await reload();
+  assert.equal(await page.evaluate(() => matchMedia('(pointer: coarse)').matches), true);
+  const read = () => page.evaluate(() => JSON.parse(ask('where')));
+  const finger = await fingers(page);
+  const tap = async (point) => {
+    await finger('touchStart', [point]);
+    await page.waitForTimeout(wait(60));
+    await finger('touchEnd');
+    await page.waitForTimeout(wait(300));
+  };
+  await tap(await onPage(page, (await read()).guns[0].mid));
+  await tap(await onPage(page, [-0.62, 0.985, -1.02]));
+  assert.equal((await read()).guns[0].shots, 0, 'the bell is clear of the menu');
+  // The left button below Rush, beside the score on a 390 by 844 phone.
+  await tap({ x: 53, y: 296 });
+  assert.equal((await read()).task, 'plates');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await until(page, () => JSON.parse(ask('where')).drill === 'Phase.Run');
+  for (const k of [0, 5, 1, 4, 2, 3]) await tap(await onPage(page, [-3.35 + k * 0.32, 1.075, -12]));
+  await until(page, () => JSON.parse(ask('where')).drill === 'Phase.Done');
+  const game = await read();
+  assert.equal(game.down, 6);
+  assert.equal(game.longest, 6);
+  assert.ok(game.platesBest > 0);
+  assert.equal(Number(await saved(page, 'plates')), game.platesBest);
+  await reload();
+  const back = await read();
+  assert.equal(back.task, 'free');
+  assert.equal(back.streak, 0);
+  assert.equal(back.longest, 6, 'the last hit was less than three seconds before leaving');
+  assert.equal(back.platesBest, game.platesBest);
+  assert.deepEqual(errors, []);
+});
+
+test('the bench works with touch, mouse and a headset on the same page', { timeout: wait(60_000) }, async (t) => {
+  const { page, errors, close } = await play('dry-fire', { viewport: { width: 844, height: 390 }, headset: true });
+  t.after(close);
+  const read = () => page.evaluate(() => JSON.parse(ask('where')));
+  await until(page, () => JSON.parse(ask('where')).guns[0].here);
+  const home = (await read()).guns[0].mid;
+  const touch = await fingers(page);
+  await touch('touchStart', [await onPage(page, home)]);
+  await page.waitForTimeout(wait(65));
+  await touch('touchEnd');
+  await until(page, () => JSON.parse(ask('where')).hands[1].gun === 'pistol');
+  assert.equal(await page.evaluate(() => !!app.session), false, 'Enter VR must leave the pistol clear');
+  await page.waitForTimeout(wait(250));
+  await press(page, await onPage(page, [0, 1.42, -15]));
+  await until(page, () => JSON.parse(ask('where')).holes === 1);
+  assert.ok((await read()).score >= 9);
+  await page.keyboard.down('e');
+  await until(page, () => JSON.parse(ask('where')).hands[1].gun === '');
+  await page.keyboard.up('e');
+  await enter(page);
+  await frames(page, 30);
+  await page.evaluate(() => app.session.end());
+  await until(page, () => !app.session);
+  await frames(page, 24);
+  const back = await read();
+  assert.ok(back.hands.every((h) => !h.gun));
+  assert.ok(back.guns[0].mid.every((v, i) => Math.abs(v - home[i]) < 0.02), 'a page toss stays on the bench');
+  const z = await page.evaluate((i) => app.x.input[i], abi.IN_HEAD + 2);
+  assert.ok(Math.abs(z - 0.85) < 0.01, 'back at the same distance from the bench');
+  assert.equal(back.guns[0].shots, 1);
+  assert.deepEqual(errors, []);
+});
 
 test('Rush keeps a grip through a short gap and pauses when both controllers vanish', { timeout: wait(60_000) }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });

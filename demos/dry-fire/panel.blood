@@ -12,6 +12,7 @@ pub struct Panel {
     pub page: u64 = 0
     pub holder: bxr.ui.Holder
     pub open: bool = true
+    compact: bool = false
     course: bxr.ui.Id
     tasks: Vec<bxr.ui.Id>
     /// From the first page to the others, and back.
@@ -29,10 +30,12 @@ pub struct Panel {
     said: i32 = -9999
     /// A hand points at it or touches it, so the hand isn't reaching for anything else.
     pub busy: [bool; 2] = [false; 2]
+    wait_for_release: [bool; 2] = [false; 2]
 }
 
 const METRES: [f32; 5] = [5.0, 10.0, 15.0, 25.0, 50.0]
 const WHERE: math.Vec3 = math.Vec3 { x: -1.00, y: 1.32, z: -0.66 }
+const BESIDE: math.Vec3 = math.Vec3 { x: -0.45, y: 2.13, z: -0.93 }
 const WIDTH: f32 = 0.46
 /// In the order of the buttons.
 const TASK: [Task; 5] = [.Rush, .Plates, .Reload, .Table, .Paper]
@@ -112,7 +115,7 @@ pub fn Panel.new(mut w: bxr.World, kit: bxr.ui.Kit, guns: [Gun]) -> Panel {
     range.show(mut w, false)
     let holder = bxr.ui.Holder.new(mut w, kit, bxr.ui.HolderStyle { width: WIDTH, rise: play.extent().y * 0.5, fold: true })
     holder.show(mut w, true)
-    holder.pin_at(bxr.input.Pose { pos: WHERE, rot: bxr.ui.facing(WHERE, v3(0.0, 1.55, 0.25)) }, 0.92)
+    park_panel(mut holder, false)
     let pages: Vec<bxr.ui.Panel> = []
     pages.push(move play)
     pages.push(move rack)
@@ -120,10 +123,31 @@ pub fn Panel.new(mut w: bxr.World, kit: bxr.ui.Kit, guns: [Gun]) -> Panel {
     Panel { pages, holder, course, tasks, to_guns, to_range, back: [back_1, back_2], far, guns: list, hints, easy, clicks, sights, clean, tidy }
 }
 
+/// Beside the score on a phone, clear of the targets and the bell.
+priv fn park_panel(mut holder: bxr.ui.Holder, compact: bool) {
+    let pos = if compact { BESIDE } else { WHERE }
+    let eye = v3(0.0, 1.55, if compact { 0.85 } else { 0.25 })
+    holder.pin_at(bxr.input.Pose { pos, rot: bxr.ui.facing(pos, eye) }, 0.92)
+}
+
 /// What was asked of it this frame. `free` hands have nothing in them.
 pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.input.Tracker, free: [bool; 2]) -> Wish {
     let wish: Wish = .None
-    if q.holder.step(mut w, f, t, free) is .Some(news) {
+    let compact = f.mode == bxr.abi.MODE_FLAT && f.half_view().0 < 0.85
+    if compact != q.compact {
+        // Follow the page only while it is still where we put it.
+        let old = if q.compact { BESIDE } else { WHERE }
+        if q.holder.pinned() && !q.holder.dragging() && q.holder.pose().pos == old && q.holder.size() == 0.92 { park_panel(mut q.holder, compact) }
+        q.compact = compact
+    }
+    // A held button can appear over a control as tracking starts or returns.
+    let ready = free
+    for i in 0..2u64 {
+        if !t.hands[i].tracked || (t.hands[i].source == .Controller && f.hands[i].tracked == 0) { q.wait_for_release[i] = true }
+        else if !bxr.ui.holding(t.hands[i]) { q.wait_for_release[i] = false }
+        if q.wait_for_release[i] { ready[i] = false }
+    }
+    if q.holder.step(mut w, f, t, ready) is .Some(news) {
         if news == .Fold { q.open = !q.open; q.pages[q.page].show(mut w, q.open) }
     }
     let page = q.page
@@ -131,7 +155,7 @@ pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.inp
     for i in 0..2u64 {
         q.busy[i] = false
         if q.holder.caught(i) { q.busy[i] = true; continue }
-        if !free[i] || !q.open || !t.hands[i].live { continue }
+        if !ready[i] || !q.open || !t.hands[i].live { continue }
         let h = t.hands[i]
         let event: Option<bxr.ui.Event> = .None
         let tip = bxr.ui.fingertip(f, h, i)
