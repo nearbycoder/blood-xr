@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
+import { button, enter, frames, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -179,6 +180,42 @@ for (const [kind, holds] of [['controllers', 'left'], ['hands', 'left'], ['contr
     assert.deepEqual(errors, []);
   });
 }
+
+test('nightwatch: losing the only controller keeps the silver arrow for the next draw', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { headset: true });
+  t.after(close);
+  await page.evaluate(() => {
+    headset.controllers.left.connected = false;
+    headset.controllers.right.position.set(0.12, 1.45, -0.5);
+  });
+  await enter(page);
+  await tool(page, 'begin', { night: 2 });
+  const pass = async (seconds) => {
+    const end = (await night(page)).time + seconds;
+    await until(async () => (await night(page)).time >= end, wait(10), () => frames(page, 3));
+  };
+  await pass(1);
+  const press = (value, name) => button(page, 'controllers.right', value, name);
+  await press(1, 'a-button');
+  await frames(page, 3);
+  await press(0, 'a-button');
+  await press(1);
+  await pass(1);
+  await page.evaluate(() => { headset.controllers.right.connected = false; });
+  await pass(0.6);
+  assert.equal((await night(page)).silver, 1, 'no shot on tracking loss');
+  await page.evaluate(() => { headset.controllers.right.connected = true; });
+  await frames(page, 5);
+  await press(0);
+  await frames(page, 5);
+  assert.equal((await night(page)).silver, 1, 'no shot on reopening the hand');
+  await press(1);
+  await pass(1);
+  await press(0);
+  await frames(page, 5);
+  assert.equal((await night(page)).silver, 0, 'a fresh draw still fires');
+  assert.deepEqual(errors, []);
+});
 
 /** The middle brightness, out of 255, of a square 24 pixels wide round each place in a picture of the page. */
 const brightness = async (page, path, places) => {

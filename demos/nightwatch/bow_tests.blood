@@ -1,0 +1,201 @@
+namespace nightwatch
+
+priv fn unseen(mut s: Sim, hand: u64) {
+    s.f.hands[hand].kind = bxr.abi.HAND_NONE
+    s.f.hands[hand].tracked = 0
+}
+
+priv fn drawn_bow(side: u64) -> Sim {
+    let s = start(bxr.abi.MODE_VR, 0)
+    let bow = math.Vec3.new(if side == 0 { -0.08 } else { 0.08 }, 1.45, -0.50)
+    s.g.set.bow = side
+    s.g.use_settings()
+    controller(mut s, side, bow, math.Quat.IDENTITY, false)
+    let other = 1 - side
+    let near = bow.add(math.Vec3.Z.scale(0.20))
+    controller(mut s, other, near, math.Quat.IDENTITY, false)
+    run(mut s, 0.8)
+    s.g.start(mut s.w)
+    controller(mut s, other, near, math.Quat.IDENTITY, true)
+    run(mut s, 0.1)
+    controller(mut s, other, bow.add(math.Vec3.Z.scale(0.65)), math.Quat.IDENTITY, true)
+    run(mut s, 0.25)
+    assert s.g.bow.drawing && s.g.bow.draw > 0.95
+    s
+}
+
+test "an interrupted draw waits for either hand, then puts the arrow back" {
+    for side in 0..2u64 {
+        for missing in 0..2u64 {
+            let s = drawn_bow(side)
+            let held = s.f.hands[missing]
+            unseen(mut s, missing)
+            run(mut s, 0.15)
+            assert s.g.bow.drawing && s.g.night.shots == 0
+            s.f.hands[missing] = held
+            run(mut s, 0.1)
+            assert s.g.bow.drawing && s.g.bow.draw > 0.95
+            unseen(mut s, missing)
+            run(mut s, bxr.input.GRACE + 0.1)
+            assert !s.g.bow.drawing && s.g.bow.draw == 0.0
+            s.f.hands[missing] = held
+            run(mut s, 0.1)
+            bxr.stage.trigger(mut s.f, 1 - side, false)
+            tick(mut s)
+            assert s.g.night.shots == 0
+            let near = s.f.hands[side].grip.pos.add(math.Vec3.Z.scale(0.2))
+            controller(mut s, 1 - side, near, math.Quat.IDENTITY, true)
+            tick(mut s)
+            assert s.g.bow.drawing
+        }
+    }
+}
+
+test "an interrupted draw with just one hand can't switch hands or fire on its own" {
+    for side in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR, 0)
+        unseen(mut s, 1 - side)
+        run(mut s, 1.0)
+        s.g.start(mut s.w)
+        bxr.stage.trigger(mut s.f, side, true)
+        run(mut s, 0.6)
+        let power = s.g.bow.draw
+        assert s.g.bow.hold == .One && power > 0.5
+        let held = s.f.hands[side]
+        unseen(mut s, side)
+        run(mut s, 0.14)
+        assert s.g.bow.drawing && s.g.bow.draw == power && s.g.night.shots == 0
+        s.f.hands[side] = held
+        run(mut s, 0.1)
+        bxr.stage.trigger(mut s.f, side, false)
+        tick(mut s)
+        assert s.g.night.shots == 1
+        bxr.stage.trigger(mut s.f, side, true)
+        run(mut s, 0.5)
+        unseen(mut s, side)
+        controller(mut s, 1 - side, held.grip.pos, math.Quat.IDENTITY, false)
+        run(mut s, 0.6)
+        assert !s.g.bow.drawing && s.g.night.shots == 1
+    }
+}
+
+test "a first gaze pinch can draw and release with no other hand" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    for side in 0..2u64 { unseen(mut s, side) }
+    run(mut s, 1.0)
+    s.g.start(mut s.w)
+    s.f.pointers[0] = bxr.input.Pointer { active: true, pose: bxr.input.Pose { pos: s.f.head.pos, rot: math.Quat.IDENTITY } }
+    run(mut s, 0.9)
+    assert s.g.bow.drawing && s.g.bow.draw == 1.0
+    s.f.pointers[0].active = false
+    tick(mut s)
+    assert s.g.night.shots == 1 && !s.g.bow.drawing
+}
+
+test "a two handed shot follows the last aim on the string, even when the fingers drop on release" {
+    let s = drawn_bow(0)
+    let launch = s.g.bow.launch
+    controller(mut s, 1, math.Vec3.new(0.05, 1.1, 0.0), math.Quat.IDENTITY, false)
+    tick(mut s)
+    assert s.g.night.shots == 1
+    let a = s.g.arrows.all[0]
+    assert a.flying && a.vel.add(math.Vec3.Y.scale(GRAVITY * a.age)).distance(launch) < 0.05
+}
+
+test "the running score and multiplier are in front of the balcony" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let s = start(mode, 0)
+        run(mut s, 0.8)
+        s.g.start(mut s.w)
+        s.g.night.score = 1234
+        s.g.night.streak = 6
+        tick(mut s)
+        let digits: u64 = 0
+        for i in 0..s.w.slots() {
+            let .Some(e) = s.w.entity_at(i) else { continue }
+            if !s.w.shown(e) || s.w.material_at(s.w.material_of(e)).shade != bxr.abi.SHADE_TEXT { continue }
+            let at = s.w.world_pos(e)
+            if at.y >= s.g.eye.y { continue }
+            let way = at.sub(s.g.eye)
+            assert s.g.town.solid.raycast(math.Ray.new(s.g.eye, way.normalize_or_zero()), way.length()).is_none()
+            digits += 1
+        }
+        assert digits == 6
+    }
+}
+
+test "lit lanterns don't pull the aim off a diver behind them on a page or phone" {
+    for device in [bxr.abi.DEVICE_DESKTOP, bxr.abi.DEVICE_PHONE] {
+        let s = quiet_night()
+        s.f.device = device
+        run(mut s, 2.8)
+        let at = s.g.lanterns.all[MIDDLE].at
+        let behind = s.g.eye.lerp(at, 1.8)
+        s.g.creatures.divers[0] = Diver { doing: .Hovering, goal: MIDDLE, perch: behind, wait: 3.0 }
+        bxr.stage.cursor(mut s.f, s.w.rig, at)
+        bxr.stage.trigger(mut s.f, 1, true)
+        run(mut s, 1.1)
+        let diver = s.g.creatures.divers[0]
+        assert s.g.bow.aim.distance(diver.pos) < 0.10
+        bxr.stage.trigger(mut s.f, 1, false)
+        run(mut s, 0.4)
+        assert s.g.creatures.divers[0].doing == .Away
+        s.g.lanterns.all[MIDDLE].douse()
+        bxr.stage.cursor(mut s.f, s.w.rig, s.g.lanterns.all[MIDDLE].at)
+        bxr.stage.trigger(mut s.f, 1, true)
+        run(mut s, 1.1)
+        bxr.stage.trigger(mut s.f, 1, false)
+        run(mut s, 0.4)
+        assert s.g.lanterns.all[MIDDLE].lit
+    }
+}
+
+test "the opening hoop steadies a near shot and leaves a miss alone" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    let bow = math.Vec3.new(-0.08, 1.45, -0.5)
+    controller(mut s, 0, bow, math.Quat.IDENTITY, false)
+    run(mut s, 1.2)
+    for near in [false, true] {
+        let at = s.g.lanterns.all[MIDDLE].at
+        let way = at.add(math.Vec3.Y.scale(if near { 0.53 } else { 1.1 })).sub(bow).normalize_or_zero()
+        controller(mut s, 1, bow.add(math.Vec3.Z.scale(0.2)), math.Quat.IDENTITY, true)
+        tick(mut s)
+        controller(mut s, 1, bow.sub(way.scale(0.65)), math.Quat.IDENTITY, true)
+        run(mut s, 0.4)
+        assert s.g.bow.drawing && s.g.bow.guiding == near
+        bxr.stage.trigger(mut s.f, 1, false)
+        run(mut s, 0.5)
+        assert (s.g.night.phase == .Night) == near
+    }
+}
+
+test "a pause while the bow is drawing puts the arrow back until a fresh press" {
+    let s = drawn_bow(1)
+    s.f.menu_open = true
+    tick(mut s)
+    s.f.menu_open = false
+    assert s.g.pause.on && !s.g.bow.drawing
+    s.g.set_paused(mut s.w, false)
+    run(mut s, 2.5)
+    bxr.stage.trigger(mut s.f, 0, false)
+    tick(mut s)
+    assert !s.g.pause.still() && !s.g.bow.drawing && s.g.night.shots == 0
+}
+
+test "a grip returning after an interrupted draw does not take the bow" {
+    let s = drawn_bow(0)
+    bxr.stage.squeeze(mut s.f, 1, true)
+    bxr.stage.trigger(mut s.f, 1, false)
+    tick(mut s)
+    let held = s.f.hands[1]
+    unseen(mut s, 1)
+    run(mut s, bxr.input.GRACE + 0.17)
+    s.f.hands[1] = held
+    tick(mut s)
+    assert !s.g.bow.drawing && s.g.night.shots == 0 && s.g.bow.hand == 0
+    bxr.stage.squeeze(mut s.f, 1, false)
+    tick(mut s)
+    bxr.stage.squeeze(mut s.f, 1, true)
+    tick(mut s)
+    assert s.g.bow.hand == 1
+}

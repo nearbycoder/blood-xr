@@ -28,6 +28,8 @@ pub struct Bow {
     pub draw: f32 = 0.0
     /// Where the arrow would go now, for the beads that show the way.
     pub launch: math.Vec3 = math.Vec3.ZERO
+    /// The arrow on the string would light the middle lantern to begin.
+    guiding: bool = false
     /// Something the player did: moved, pressed or drew. In seconds since.
     pub idle: f32 = 3.0
     /// The bow is showing how it's done.
@@ -51,6 +53,8 @@ pub struct Bow {
     twang: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 26.0, damping: 0.07 } }
     kick: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 5.0, damping: 0.45 } }
     lonely: f32 = 0.0
+    /// The one hand drawing alone. A tracking gap mustn't transfer its draw to the other.
+    solo: u64 = 0
     // On a page: where the press began, how much of the pull down has gone into the draw, and time held.
     pressed_at: math.Vec2 = math.Vec2.ZERO
     slack: f32 = 0.0
@@ -139,6 +143,28 @@ priv fn holding(f: bxr.input.Frame, t: bxr.input.Tracker, a: bxr.interact.Actor,
     if f.has_joints(hand) { t.hands[hand].shape.palm.add(t.hands[hand].shape.palm_normal.scale(0.03)) } else { a.grip.pos }
 }
 
+/// Choose before pointing at the menu. A gaze pointer only exists during the pinch itself.
+fn Bow.choose(mut b: Bow, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2]) {
+    if f.mode == bxr.abi.MODE_FLAT {
+        b.lonely = 0.0
+        b.change(.Page)
+        return
+    }
+    b.ghost = false
+    if b.hold == .Page || (a[0].active && a[1].active) { b.change(.Two) }
+    // A hand behind the cheek is often lost for a moment.
+    let alone = a[0].active != a[1].active
+    b.lonely = if alone { b.lonely + f.dt } else { 0.0 }
+    if !alone || b.drawing { return }
+    let hand: u64 = if a[1].active { 1 } else { 0 }
+    let gaze = t.hands[hand].source == .Pointer
+    if b.lonely > 0.8 || gaze || b.hold == .One {
+        b.change(.One)
+        b.solo = hand
+        if gaze && a[hand].select.down { b.spent = false }
+    }
+}
+
 /// One frame of the bow. `foes` are what a page's pointer can lock on to. With `show` it draws itself
 /// once the player has been away for a while. With `safe` it is only carried: the hands are busy with a menu.
 pub fn Bow.step(
@@ -147,7 +173,7 @@ pub fn Bow.step(
 ) -> Option<Shot> {
     let dt = f.dt
     // An arrow half drawn goes back when a menu opens.
-    if safe { b.drawing = false; b.draw = 0.0; b.spent = true; b.slack = 0.0; b.held = 0.0 }
+    if safe { b.cancel() }
     // A narrow page has no room for it beside a panel, so there it comes when it is wanted.
     let narrow = shy && f.views[0].proj.x_axis.x > 1.3
     b.low = bxr.anim.damp(b.low, if f.mode == bxr.abi.MODE_FLAT && (safe || (narrow && !b.drawing)) { 1.0 } else { 0.0 }, 9.0, dt)
@@ -155,28 +181,43 @@ pub fn Bow.step(
     b.ready = std.f32.min(b.ready + dt * 4.0, 1.0)
     let shot: Option<Shot> = .None
     let before = b.draw
-    if f.mode == bxr.abi.MODE_FLAT {
-        b.change(.Page)
+    if b.hold == .Page {
         shot = b.step_page(f, a, stage, foes, show && !safe, safe, if narrow { -3.0 } else { -0.55 })
     } else {
-        b.ghost = false
-        // A hand behind the cheek is often lost for a moment, so wait before giving up on it.
-        let alone = a[0].active != a[1].active
-        b.lonely = if alone { b.lonely + dt } else { 0.0 }
-        if a[0].active && a[1].active { b.change(.Two) } else if b.lonely > 0.8 && !b.drawing { b.change(.One) }
         shot = if b.hold == .One { b.step_one(f, t, a, stage) } else { b.step_two(mut w, snd, f, t, a, stage) }
     }
     b.feel(mut w, snd, before, shot, dt)
     b.launch = b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(b.draw, stage, b.point))
+    b.guiding = false
+    if show && b.drawing && !b.ghost && b.draw >= LEAST {
+        for foe in foes {
+            if foe.kind != .Lantern || foe.group != MIDDLE { continue }
+            // Let a first shot anywhere in the hoop find the wick. On a page the pointer
+            // already does that. In a headset show the correction before the string opens.
+            let from = b.mouth()
+            let speed = b.launch.length()
+            let at = arc(from, b.launch, from.distance(foe.pos) / speed, b.point.fall())
+            b.guiding = at.distance(foe.pos) < (if b.hold == .Page { foe.radius } else { 0.68 * stage.size })
+            if b.guiding && b.hold != .Page { b.launch = solve(from, foe.pos, foe.vel, speed, b.point.fall()) }
+            break
+        }
+    }
     shot
 }
 
 priv fn Bow.change(mut b: Bow, to: Hold) {
     if b.hold == to { return }
     b.hold = to
+    b.cancel()
+}
+
+priv fn Bow.cancel(mut b: Bow) {
     b.drawing = false
     b.draw = 0.0
     b.spent = true
+    b.slack = 0.0
+    b.held = 0.0
+    b.fist = 0.0
 }
 
 /// Ends a draw. `.None` if the arrow goes back instead.
@@ -190,7 +231,9 @@ priv fn Bow.let_go(mut b: Bow, stage: Stage, ghost: bool) -> Option<Shot> {
     b.ready = 0.0
     b.twang.velocity = 9.0 * d
     b.kick.velocity = -1.7 * d
-    .Some(Shot { from: b.mouth(), vel: b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(d, stage, b.point)), power: d, ghost, point: b.point })
+    // A page can still move the cursor on the release frame. Tracked hands use the last held aim.
+    let vel = if b.hold == .Page { b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(d, stage, b.point)) } else { b.launch }
+    .Some(Shot { from: b.mouth(), vel, power: d, ghost, point: b.point })
 }
 
 // ── In a headset ───────────────────────────────────────────────────────────────────────────────
@@ -202,23 +245,35 @@ priv fn Bow.step_two(
     let puller = bxr.input.other_hand(b.hand)
     let hold = a[b.hand]
     let pull = a[puller]
+    let held = pull.select.held || pull.grab.held
+    if b.drawing {
+        // Freeze both ends while the tracker waits. A release without the bow hand has no aim.
+        if !hold.active || !pull.active {
+            if !t.hands[b.hand].live || !t.hands[puller].live || !held { b.cancel() }
+            return .None
+        }
+        // Opening fingers move off the string before the tracker confirms the release.
+        if !held { return b.let_go(stage, false) }
+        if t.hands[puller].select.unsure() || t.hands[puller].grab.unsure() { return .None }
+    }
+    if !hold.active { return .None }
     b.scale = 1.0
     b.pos = holding(f, t, hold, b.hand)
     let idle = resting(f, hold, b.hand)
-    let held = pull.select.held || pull.grab.held
-    if !held { b.spent = false }
+    if pull.active && !held { b.spent = false }
     let hand_at = pull.pinch
     let string_at = b.pos.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, tied_z(REST_BEND))))
     let near = hand_at.distance(string_at)
 
     if !b.drawing {
         b.rot = bxr.anim.damp_quat(b.rot, idle, 30.0, dt)
+        if !pull.active { b.fist = 0.0; return .None }
         // Taking the bow into the other hand: squeeze away from the string, or make a fist with it
         // while the hand that has the bow is open.
         let bare = pull.kind == bxr.abi.HAND_TRACKED_HAND
         let wants = bare && t.hands[puller].gesture == .Fist && t.hands[b.hand].gesture == .OpenPalm
         b.fist = if wants { b.fist + dt } else { 0.0 }
-        if (!bare && pull.grab.down && near > 0.35) || b.fist > 0.4 {
+        if !b.spent && ((!bare && pull.grab.down && near > 0.35) || b.fist > 0.4) {
             b.hand = puller
             b.fist = 0.0
             b.spent = true
@@ -247,39 +302,30 @@ priv fn Bow.step_two(
     // The line between the hands aims. It is steadied more as the string gets heavy.
     let want = bxr.anim.look_rotation(if long > 0.06 { line } else { b.rot.mul_vec3(math.Vec3.NEG_Z) }, idle.mul_vec3(math.Vec3.Y))
     b.rot = bxr.anim.damp_quat(b.rot, want, 48.0 - 26.0 * b.draw, dt)
-    if t.hands[puller].select.cancelled || t.hands[puller].grab.cancelled {
-        b.draw = 0.0
-        b.drawing = false
-        b.spent = true
-        return .None
-    }
-    if held { return .None }
-    b.let_go(stage, false)
+    .None
 }
 
 priv fn Bow.step_one(mut b: Bow, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2], stage: Stage) -> Option<Shot> {
     let dt = f.dt
-    let hand: u64 = if a[1].active { 1 } else { 0 }
+    let hand = b.solo
     let h = a[hand]
-    let gaze = t.hands[hand].source == .Pointer
-    b.scale = 1.0
     if !h.active {
-        if !b.drawing { return .None }
-    } else {
-        b.pos = if gaze { f.head.point(math.Vec3.new(0.12, -0.24, -0.5)) } else { holding(f, t, h, hand) }
-        let flat = turn_to(h.aim.forward())
-        b.rot = bxr.anim.damp_quat(b.rot, flat, 26.0, dt)
+        if !t.hands[hand].live { b.cancel() }
+        return .None
     }
     let held = h.select.held || h.grab.held
     if !held { b.spent = false }
+    if b.drawing && !held { return b.let_go(stage, false) }
+    let gaze = t.hands[hand].source == .Pointer
+    b.scale = 1.0
+    b.pos = if gaze { f.head.point(math.Vec3.new(0.12, -0.24, -0.5)) } else { holding(f, t, h, hand) }
+    b.rot = bxr.anim.damp_quat(b.rot, turn_to(h.aim.forward()), 26.0, dt)
     if held && !b.spent {
         b.drawing = true
         b.idle = 0.0
         b.draw = std.f32.min(b.draw + dt / SQUEEZE, 1.0)
-        return .None
     }
-    if !b.drawing { return .None }
-    b.let_go(stage, false)
+    .None
 }
 
 // ── On a page ──────────────────────────────────────────────────────────────────────────────────
@@ -291,6 +337,7 @@ priv fn meant(f: bxr.input.Frame, ray: math.Vec3, foes: Vec<Foe>, stage: Stage, 
     let at = f.head.pos.add(ray.scale(if stage.room { 3.0 } else { 24.0 }))
     let vel = math.Vec3.ZERO
     for foe in foes {
+        if !foe.target { continue }
         let to = foe.pos.sub(f.head.pos)
         let far = std.f32.max(to.length(), 0.1)
         let off = std.f32.acos(std.f32.clamp(to.dot(ray) / far, -1.0, 1.0)) - foe.radius * 0.6 / far
@@ -548,7 +595,7 @@ pub fn helped(s: Shot, foes: Vec<Foe>, most: f32) -> Shot {
     let best = most
     let out = s
     for foe in foes {
-        if foe.kind == .Cloak { continue }
+        if !foe.target || foe.kind == .Cloak { continue }
         let want = solve(s.from, foe.pos, foe.vel, speed, s.point.fall())
         let off = std.f32.acos(std.f32.clamp(want.dot(was) / std.f32.max(speed, 0.01), -1.0, 1.0))
         if off < best { best = off; out.vel = want }
