@@ -112,28 +112,63 @@ pub struct Contact {
     pub along: f32
 }
 
-/// The first moment in a frame that a moving edge comes within `radius` of a moving point. Both are
-/// followed through the frame together, in steps shorter than half the radius, so neither can jump
-/// over the other however fast they are. `squash` shrinks distances along Z.
-pub fn sweep(was: Edge, now: Edge, from: math.Vec3, to: math.Vec3, radius: f32, squash: f32) -> Option<Contact> {
+/// First contact with a moving ball, or a capsule extending `axis` either way from its centre.
+/// Work relative to the target so the blade and the throw meet at the same instant.
+@inline(never)
+pub fn sweep(was: Edge, now: Edge, from: math.Vec3, to: math.Vec3, radius: f32, squash: f32, axis: math.Vec3 = math.Vec3.ZERO) -> Option<Contact> {
     let k = math.Vec3.new(1.0, 1.0, squash)
     let a0 = was.from.sub(from).mul(k)
     let b0 = was.to.sub(from).mul(k)
-    let a1 = now.from.sub(to).mul(k)
-    let b1 = now.to.sub(to).mul(k)
-    let far = std.f32.max(a0.distance(a1), b0.distance(b1))
-    // Everything an edge can touch on the way lies within half its journey of the middle.
-    let steps = std.f32.clamp(std.f32.ceil(far / (radius * 0.5)), 1.0, 64.0)
-    let n = steps.to_u64()
-    for i in 0..=n {
-        let t = i.to_f32() / steps
-        let a = a0.lerp(a1, t)
-        let b = b0.lerp(b1, t)
-        let ab = b.sub(a)
-        let s = std.f32.clamp(-a.dot(ab) / std.f32.max(ab.length_sq(), 0.000001), 0.0, 1.0)
-        if a.add(ab.scale(s)).length_sq() <= radius * radius { return .Some(Contact { time: t, along: s }) }
+    let da = now.from.sub(to).mul(k).sub(a0)
+    let db = now.to.sub(to).mul(k).sub(b0)
+    let v = axis.mul(k)
+    let vv = v.length_sq()
+    let t: f32 = 0.0
+    for _ in 0..32u64 {
+        let a = a0.add(da.scale(t))
+        let u = b0.add(db.scale(t)).sub(a)
+        let uu = larger(u.length_sq(), 0.00000001)
+        let au = a.dot(u)
+        let s = unit(-au / uu)
+        let h: f32 = 0.0
+        if vv > 0.00000001 {
+            // Closest points on the two finite segments. Parallel edges need only an endpoint.
+            let uv = u.dot(v)
+            let av = a.dot(v)
+            let det = uu * vv - uv * uv
+            if det > 0.000001 * uu * vv { s = unit((uv * av - vv * au) / det) }
+            h = smaller(larger((av + s * uv) / vv, -1.0), 1.0)
+            s = unit((uv * h - au) / uu)
+        }
+        let d = a.add(u.scale(s)).sub(v.scale(h))
+        let far = d.length()
+        if far <= radius + 0.00001 { return .Some(Contact { time: t, along: s }) }
+        // Neither end can cross the separating plane sooner than this. A fixed time step
+        // could skip a graze, and would do the most work on fast swings past empty space.
+        let closing = -smaller(da.dot(d), db.dot(d))
+        if closing <= 0.0 { break }
+        t += (far - radius) * far / closing
+        if t > 1.0 { break }
     }
     .None
+}
+
+/// Long, thin shapes turn with the mesh. Their ends are in reach, and the empty space
+/// beside them is safe. A separated half turns about its own, smaller centre.
+fn contact(b: Blade, p: Piece, wide: f32) -> Option<Contact> {
+    let size = p.size * if p.cuts == 1 { 0.62 } else { 0.35 + 0.65 * ramp(0.0, 0.16, p.age) }
+    let radius = trait_of(p.kind).reach
+    let axis = math.Vec3.ZERO
+    if p.cuts == 0 && p.big == 0.0 {
+        if p.kind == VIAL {
+            radius = 0.32
+            axis = p.rot.mul_vec3(math.Vec3.Y).scale(size * 0.51)
+        } else if p.kind == BONE || p.kind == ARM || p.kind == LEG {
+            radius = if p.kind == ARM { 0.26 } else { 0.31 }
+            axis = p.rot.mul_vec3(math.Vec3.X).scale(size * 0.68)
+        }
+    }
+    sweep(b.before, b.edge, p.was, p.pos, size * radius + wide, 1.0, axis)
 }
 
 /// The plane a blade is cutting in: its unit normal, or nothing if the edge moves along itself.

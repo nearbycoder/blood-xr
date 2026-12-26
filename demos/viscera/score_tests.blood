@@ -1,0 +1,234 @@
+namespace viscera
+
+test "calm keeps its promise when something falls" {
+    let r = Round.new(.Calm, 3)
+    let _ = r.slice(HEART, 0, 0.2)
+    assert !r.drop(HEART) && r.missed == 0 && r.streak == 1 && r.longest == 1
+    let _ = r.slice(BRAIN, 0, 0.2)
+    assert r.longest == 2 && r.most == 2 && r.combo(0.5).is_none()
+}
+
+test "each blade gets its own combo even on the same frame" {
+    let r = Round.new(.Classic, 7)
+    for _ in 0..3u64 {
+        for hand in 0..2u64 { let _ = r.slice(HEART, hand, 0.3) }
+    }
+    let _ = r.slice(HEART, 1, 0.3)
+    let had = r.score
+    let .Some(a) = r.combo(0.3) else { assert false; return }
+    let .Some(b) = r.combo(0.0) else { assert false; return }
+    assert a.hand == 0 && a.bonus == 18 && b.hand == 1 && b.bonus == 32
+    assert r.combo(1.0).is_none() && r.score == had + 50 && r.longest == 4
+}
+
+test "combo gold belongs to the swing that earned it" {
+    let r = Round.new(.Timed, 3)
+    r.double = 0.05
+    for _ in 0..3u64 { let _ = r.slice(HEART, 0, 0.3) }
+    r.step(0.1, 0.1)
+    let .Some(c) = r.combo(0.3) else { assert false; return }
+    assert c.bonus == 36
+    for _ in 0..3u64 { let _ = r.slice(HEART, 0, 0.3) }
+    let _ = r.slice(STONE, 1, 0.3)
+    let .Some(d) = r.combo(0.3) else { assert false; return }
+    assert d.bonus == 18
+}
+
+test "the clock and the last life settle the other blade only once" {
+    for mode in [Mode.Timed, Mode.Classic, Mode.Orders] {
+        let r = Round.new(mode, 5)
+        for _ in 0..3u64 { let _ = r.slice(r.want, 1, 0.3) }
+        let owed = r.score + 18
+        if mode == .Timed {
+            r.left = 0.002
+            r.step(0.01, 0.01)
+        } else {
+            r.lost = LIVES - 1
+            assert r.drop(r.want)
+        }
+        assert r.over && r.score == owed && r.longest == 3
+        assert r.combo(0.5).is_none() && r.score == owed
+    }
+}
+
+test "ending or replaying a round banks its final swing once" {
+    let p = practice(-0.7, -0.6)
+    for x in [-0.32f32, 0.0, 0.32] { let _ = target(mut p, x) }
+    across(mut p, 1, 0.6)
+    frame(mut p)
+    assert p.g.round.cut == 3
+    let owed = p.g.round.score + 18
+    finish(mut p.g, mut p.w)
+    assert p.g.round.score == owed && p.g.round.longest == 3
+    assert p.g.best[2] == owed && p.g.total == 3 && p.w.saved_number("best calm", 0) == owed
+    across(mut p, 1, 0.6)
+    press(mut p, .Again)
+    assert p.g.stage == .Playing && p.g.round.score == 0 && p.g.total == 3 && p.g.round.longest == 0
+    for _ in 0..5u64 { let _ = p.g.round.slice(HEART, 0, 0.5) }
+    let next = p.g.round.score + 50
+    play(mut p.g, mut p.w, p.f, .Calm)
+    assert p.g.best[2] == next && p.g.total == 8
+}
+
+test "a mine stops a swing before the next target and ends all scoring" {
+    let p = practice(-0.7, -0.6)
+    p.g.round.mode = .Classic
+    let _ = target(mut p, -0.28, MINE)
+    let k = target(mut p, 0.24)
+    across(mut p, 1, 0.6)
+    frame(mut p)
+    assert p.g.round.over && p.g.round.score == 0 && p.g.round.cut == 0
+    assert p.g.flock.all[k].whole() && p.s.heard(bxr.abi.EVENT_HAPTIC, 1) == 1
+    across(mut p, 1, -0.6)
+    frame(mut p)
+    assert p.g.flock.all[k].whole() && p.s.heard(bxr.abi.EVENT_HAPTIC, 1) == 0
+}
+
+test "a zero score on retry still earns a blade and clears boosts" {
+    let p = back([("cuts", "119")])
+    start(mut p, .PlayTimed)
+    let _ = p.g.round.slice(STONE, 1, 0.3)
+    let _ = p.g.round.slice(MINE, 1, 0.3)
+    assert p.g.round.score == 0 && p.g.round.cut == 1 && p.g.round.double > 0.0
+    set_paused(mut p.g, mut p.w, true)
+    press(mut p, .Restart)
+    assert p.g.total == 120 && p.w.saved_number("cuts", 0) == 120 && p.g.best[1] == 0
+    assert p.g.round.double == 0.0 && p.g.round.times() == 1 && p.g.round.streak == 0
+    assert tool(mut p.g, mut p.w, "blades", "{\"which\":\"cleavers\"}") == "The hands hold cleavers now."
+    finish(mut p.g, mut p.w)
+    assert p.g.total == 120
+}
+
+test "an ended giant cannot change the result as it falls" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayCalm)
+    let _ = giant(mut p)
+    assert p.g.round.hack() == 5 && p.g.round.hack() == 5
+    finish(mut p.g, mut p.w)
+    for _ in 0..360u64 { frame(mut p) }
+    assert p.g.round.act == 1 && p.g.round.score == 10 && p.g.best[2] == 10
+    assert p.g.round.hack() == 0 && p.g.round.giant_gone() == 0 && p.g.round.score == 10
+}
+
+test "a giant pays for twelve hits and a single finisher" {
+    let r = Round.new(.Timed, 42)
+    assert r.hack() == 0
+    r.summon()
+    r.step(DT, DT)
+    r.double = 6.0
+    for _ in 0..HACKS { assert r.hack() == 10 }
+    assert r.hack() == 0 && r.hacks == HACKS
+    assert r.giant_gone() == 400 && r.giant_gone() == 0 && r.hack() == 0
+    assert r.score == 520 && r.act == 2
+}
+
+test "a change of order waits for the previous call to land" {
+    let p = practice(-0.7, -0.6)
+    p.g.round = Round.new(.Orders, 24)
+    p.g.round.asked = 5
+    p.g.round.rest = 0.0
+    let want = p.g.round.want
+    let _ = target(mut p, 0.0, want)
+    frame(mut p)
+    assert p.g.round.want == want
+    across(mut p, 1, 0.5)
+    frame(mut p)
+    assert p.g.round.cut == 1 && p.g.round.lost == 0
+    frame(mut p)
+    assert p.g.round.want != want
+}
+
+test "the timed finale has the stage to itself" (seed: u64) {
+    let r = Round.new(.Timed, seed)
+    let l = Field.page(1.6, 1.09, 0.615)
+    let flock = Flock.new()
+    for _ in 0..5600u64 {
+        r.step(0.0167, 0.0167)
+        while r.next() is .Some(t) {
+            if r.last_one {
+                assert t.big && flock.whole() == 0
+                return
+            }
+            let _ = flock.throw(l, t)
+        }
+        for i in 0..PIECES {
+            if !flock.all[i].used { continue }
+            if flock.step(i, l, 0.0, 0.0167) == .Spent {
+                let _ = r.giant_gone()
+                flock.all[i].used = false
+            }
+        }
+    }
+    assert false
+}
+
+test "a rebuild carries earned cuts and keeps a demonstration out of the records" {
+    let p = back([("cuts", "119")])
+    start(mut p, .PlayTimed)
+    for _ in 0..6u64 { let _ = p.g.round.slice(HEART, 1, 0.2) }
+    let _ = p.g.round.drop(HEART)
+    let _ = p.g.round.slice(STONE, 0, 0.2)
+    let state = keep(p.g)
+    let q = back([("cuts", "119")])
+    let _ = tool(mut q.g, mut q.w, "@load", state)
+    assert q.g.round.most == 6 && q.g.round.streak == 1 && q.g.round.double == 6.0
+    finish(mut q.g, mut q.w)
+    assert q.g.total == 126 && q.g.round.score == p.g.round.score + 72
+    let _ = tool(mut p.g, mut p.w, "show", "{\"seconds\":1}")
+    let demo = keep(p.g)
+    let d = back([("cuts", "119")])
+    let _ = tool(mut d.g, mut d.w, "@load", demo)
+    finish(mut d.g, mut d.w)
+    assert d.g.best[1] == 0 && d.g.total == 119
+}
+
+test "hazard diamonds follow whole threats and disappear for a pause or a cut" {
+    let p = practice(-0.7, 0.58)
+    let _ = target(mut p, -0.32, VIAL)
+    let _ = target(mut p, 0.34, MINE)
+    let _ = target(mut p, 0.0, STONE)
+    let marks = p.g.warnings.batch
+    let .Some(vial) = p.w.batch_entity(marks, 0) else { assert false; return }
+    let .Some(mine) = p.w.batch_entity(marks, 4) else { assert false; return }
+    let .Some(gold) = p.w.batch_entity(marks, 8) else { assert false; return }
+    let before = std.perf.heap_allocs()
+    frame(mut p)
+    assert std.perf.heap_allocs() == before
+    assert p.w.shown(vial) && p.w.shown(mine) && !p.w.shown(gold)
+    let positions = p.w.positions(marks)
+    assert positions[0].x < 0.0 && positions[4].x > 0.0 && positions[0].y > 1.3 && positions[4].y > 1.3
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    assert !p.w.shown(vial) && !p.w.shown(mine)
+    p.g.pause.clear()
+    p.g.menu.open(mut p.w, .None)
+    frame(mut p)
+    assert p.w.shown(vial) && p.w.shown(mine)
+    across(mut p, 1, -0.6)
+    frame(mut p)
+    assert !p.w.shown(vial) && !p.w.shown(mine) && p.g.round.cut == 1
+}
+
+test "the multiplier follows the cut, the mistake and the retry on each first frame" {
+    let p = practice(-0.7, -0.58)
+    p.g.round.mode = .Timed
+    for _ in 0..5u64 { let _ = p.g.round.slice(HEART, 0, 0.5) }
+    let _ = target(mut p, 0.0, STONE)
+    across(mut p, 1, 0.58)
+    frame(mut p)
+    assert p.g.round.times() == 2 && p.g.told_times == 2 && p.g.times.letters(p.w) == 2
+    assert p.g.told.2 == 6
+    let _ = target(mut p, 0.0, VIAL)
+    across(mut p, 1, -0.58)
+    frame(mut p)
+    assert p.g.round.times() == 1 && p.g.told_times == 1 && p.g.times.letters(p.w) == 0
+    for _ in 0..6u64 { let _ = p.g.round.slice(HEART, 0, 0.5) }
+    let _ = p.g.round.slice(BEATING, 0, 0.5)
+    frame(mut p)
+    assert p.g.times.letters(p.w) == 2
+    play(mut p.g, mut p.w, p.f, .Timed)
+    frame(mut p)
+    assert p.g.times.letters(p.w) == 0 && p.g.told_times == 1 && p.g.round.most == 0
+    assert p.g.round.double == 0.0 && p.g.round.slow == 0.0 && p.g.round.score == 0
+    assert p.g.pops.live() == 0 && !p.g.blades[1].swept
+}

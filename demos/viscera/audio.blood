@@ -1,0 +1,169 @@
+/// The house band, the emcee and the sounds that need space between them.
+namespace viscera
+
+const READY: u64 = 0
+const ALERT: u64 = 1
+const SWEEP: u64 = 2
+const SURGICAL: u64 = 3
+const BOW: u64 = 4
+const LINES: [str; 5] = ["Blades up!", "Mind the mine!", "What a sweep!", "Surgical!", "Take a bow!"]
+
+@derive(Copy, Eq)
+enum Tune { Off, Lobby, House, Backup }
+
+struct Audio {
+    lines: [u32; 5]
+    wind: [u32; 2]
+    gold: u32
+    mine: u32
+    caption: bxr.ui.Text
+    board: [bxr.Entity; 2]
+    opening: bool = false
+    until: f32 = 0.0
+    speaking: f32 = 0.0
+    /// The emcee needs a breath even if somebody restarts or changes modes.
+    next: f32 = 0.0
+    repeat: [f32; 5] = [0.0; 5]
+    swish: [f32; 2] = [0.0; 2]
+    contact: [f32; 2] = [0.0; 2]
+    slash: f32 = 0.0
+    warning: f32 = 0.0
+    reward: f32 = 0.0
+    rising: f32 = 0.0
+    landing: f32 = 0.0
+    tune: Tune = .Off
+    restart: bool = false
+    /// Where to come back after a pause, in beats.
+    from: f32 = 0.0
+    waiting: f32 = 0.0
+    heard: bool = false
+    failed: bool = false
+    level: f32 = 0.0
+}
+
+fn Audio.new(mut w: bxr.World, kit: bxr.ui.Kit, style: bxr.ui.TextStyle, sign: [bxr.Entity; 2]) -> Audio {
+    let caption = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, style, 14)
+    caption.let_through(mut w)
+    caption.show(mut w, false)
+    // Share the score's two draws, including its brass rim.
+    let board = [
+        w.spawn_hidden(w.mesh_of(sign[0]), w.material_of(sign[0]))
+        w.spawn_hidden(w.mesh_of(sign[1]), w.material_of(sign[1]))
+    ]
+    let first = w.load_sound("sounds/blades-up.mp3")
+    let wind = [w.load_sound("sounds/swish-left.mp3"), w.load_sound("sounds/swish-right.mp3")]
+    Audio {
+        board, caption, wind, mine: w.load_sound("sounds/mine.mp3"), gold: w.load_sound("sounds/gold.mp3")
+        lines: [first, w.load_sound("sounds/mind-the-mine.mp3"), w.load_sound("sounds/what-a-sweep.mp3"), w.load_sound("sounds/surgical.mp3"), w.load_sound("sounds/take-a-bow.mp3")]
+    }
+}
+
+/// A pair crossing is one rush of air. The other blade can answer before this one is ready again.
+fn swish(mut g: Game, mut w: bxr.World, hand: u64, at: math.Vec3, speed: f32) {
+    if !g.set.sounds || g.time < g.audio.swish[hand] { return }
+    g.audio.swish[hand] = g.time + 0.22
+    g.audio.swish[1 - hand] = larger(g.audio.swish[1 - hand], g.time + 0.065)
+    let fast = unit((speed - 3.4) / 7.0)
+    w.sound(g.audio.wind[hand], at, 0.22 + 0.18 * fast, 0.86 + 0.32 * fast, 1.8)
+}
+
+/// Never queue a line. A warning or a finale can follow sooner, but only after the last word.
+@inline(never)
+fn call_out(mut g: Game, mut w: bxr.World, line: u64) {
+    if g.stage != .Playing || g.pause.still() || g.round.over || g.time < g.audio.repeat[line] { return }
+    let early: f32 = if line == ALERT || line == BOW { 1.4 } else { 0.0 }
+    if g.time + early < g.audio.next { return }
+    g.audio.next = g.time + 2.8
+    g.audio.repeat[line] = g.time + 9.0
+    g.audio.until = g.time + 1.35
+    g.audio.caption.set(mut w, LINES[line])
+    if g.set.voice {
+        w.sound_near(g.audio.lines[line], 0.72, 1.0)
+        g.audio.speaking = g.time + 1.15
+    }
+}
+
+fn Audio.clear(mut a: Audio, mut w: bxr.World) {
+    a.caption.show(mut w, false)
+    for e in a.board { w.set_shown(e, false) }
+    a.until = 0.0
+    a.speaking = 0.0
+}
+
+/// Beyond the score, on the side away from the flying targets. Keep a dark background in passthrough.
+fn caption(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.audio.until == 0.0 { return }
+    if g.time >= g.audio.until || g.menu.up() || g.pause.still() { g.audio.clear(mut w); return }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let wide = g.audio.caption.block.width + 0.21
+    let size = 1.55 * g.sign_scale
+    let pose = g.sign
+    if flat {
+        let (half, tall) = f.half_view()
+        size = smaller(smaller(0.37, 0.60 * tall), 1.5 * half / wide)
+        let at = f.head.point(v3(0.0, -0.9 * tall * 0.866, -0.9))
+        pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }
+    } else {
+        pose.pos = g.sign.point(v3(0.0, 0.59 * g.sign_scale, 0.0))
+    }
+    for e in g.audio.board {
+        w.set_shown(e, true)
+        w.set_pos(e, pose.point(v3(0.0, 0.0, -0.015 * size)))
+        w.set_rot(e, pose.rot)
+        w.set_scale(e, v3(wide / BOARD_WIDE, 0.20 / BOARD_TALL, 0.25).scale(size))
+    }
+    g.audio.caption.show(mut w, true)
+    g.audio.caption.place_at(mut w, pose, size)
+}
+
+/// Decide just once, after the last action of the frame. Never take a menu beat for a song beat.
+fn conduct(mut g: Game, mut w: bxr.World, beat: f32, dt: f32) {
+    let mode = g.round.mode
+    let tune = if !g.set.music || g.pause.still() { Tune.Off } else if g.stage != .Playing { Tune.Lobby } else if g.audio.failed { Tune.Backup } else { Tune.House }
+    if tune == .House && g.audio.tune == .House && !g.audio.restart && dt > 0.0 {
+        if beat != bxr.abi.NO_BEAT {
+            g.audio.from = larger(beat, 0.0)
+            g.audio.waiting = 0.0
+            g.audio.heard = true
+        } else {
+            g.audio.waiting += dt
+        }
+        // House Calls is 32 bars at 120 bpm. The host takes about a tenth of a second to bring it in.
+        // A slow frame can skip the last beat entirely. There is no beat once the file has ended.
+        if beat >= 127.8 || (beat == bxr.abi.NO_BEAT && g.audio.heard && g.audio.from > 126.0) {
+            g.audio.restart = true
+            g.audio.from = 0.0
+        } else if g.audio.waiting >= 3.0 {
+            // The song couldn't load. The original arrangements need no file or network.
+            g.audio.failed = true
+            tune = .Backup
+        }
+    }
+    let level: f32 = match tune {
+        .Off => 0.0
+        .Lobby => 0.30
+        .House => if mode == .Calm { 0.27 } else { 0.37 }
+        .Backup => match mode { .Timed => 0.44, .Calm => 0.30, _ => 0.42 }
+    }
+    if g.set.voice && g.time < g.audio.speaking { level *= 0.52 }
+    if tune != g.audio.tune || (g.audio.restart && tune != .Off) {
+        g.audio.tune = tune
+        g.audio.waiting = 0.0
+        g.audio.heard = false
+        match tune {
+            .Off => { w.stop_music() }
+            .House => { w.song("sounds/house-calls.mp3", 120.0, 0.0, level, g.audio.from) }
+            .Lobby => { w.music(68.0, 4, level) }
+            .Backup => match mode {
+                .Classic => { w.music(100.0, 13, level) }
+                .Timed => { w.music(126.0, 21, level) }
+                .Orders => { w.music(84.0, 8, level) }
+                .Calm => { w.music(68.0, 4, level) }
+            }
+        }
+    } else if g.audio.level != level {
+        w.music_volume(level)
+    }
+    g.audio.restart = false
+    g.audio.level = level
+}

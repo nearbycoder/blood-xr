@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { aim, enter, fingers, visit as play } from './play-kit.mjs';
+import { aim, enter, fingers, frames, visit as play } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -162,6 +162,43 @@ test('a visitor plays a classic round with the mouse, from the menu to the resul
   assert.deepEqual(errors, []);
 });
 
+test('ending on the frame of a sweep saves the combo and unlocks the next blades once', async (t) => {
+  const { page, errors } = await visit(t, { saves: { blood: '0', cuts: '117' } });
+  await page.mouse.move(120, 195);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'Playing (Calm');
+  await page.evaluate((dt) => {
+    const { x } = window.app;
+    const { frame } = x;
+    let i = 0;
+    window.ask('throw', { what: 'brain', count: 3 });
+    x.frame = function () {
+      // Let the row reach the mouse, then allow for a slow machine to send the swing.
+      this.input[dt] = ++i <= 46 ? 1 / 60 : 1 / 300;
+      frame.call(this);
+      if (i === 46) window.ready = true;
+      if (i >= 46 && !window.said().includes('cut 0,')) {
+        x.frame = frame;
+        window.contact = window.said();
+        window.result = window.ask('round', { action: 'end' });
+      }
+    };
+  }, abi.IN_DT);
+  await page.waitForFunction(() => window.ready);
+  await page.mouse.move(1160, 195);
+  await page.waitForFunction(() => window.result, null, { timeout: 10_000 });
+  const [contact, result] = await page.evaluate(() => [window.contact, window.result]);
+  assert.equal(cuts(contact), 3, contact);
+  const total = Number(contact.match(/score (\d+)/)[1]) + 18;
+  assert.ok(result.includes(`score ${total}, cut 3, missed 0, most in one swing 3`), result);
+  await page.waitForFunction((n) => window.saved('best calm') === String(n) && window.saved('cuts') === '120', total);
+  assert.match(await page.evaluate(() => window.ask('blades', { which: 'cleavers' })), /hold cleavers/);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'score 0, cut 0');
+  assert.equal(await page.evaluate(() => window.saved('cuts')), '120');
+  assert.deepEqual(errors, []);
+});
+
 test('two fingers are two blades', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t);
   const finger = await fingers(page);
@@ -180,6 +217,58 @@ test('two fingers are two blades', { timeout: 60_000 }, async (t) => {
   await touch('touchEnd', []);
   assert.equal(both, 2);
   assert.ok(cuts(await said(page)) >= 2, await said(page));
+  assert.deepEqual(errors, []);
+});
+
+test('a two-finger sweep leaves a clear result and a clean retry after turning the phone', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { viewport: { width: 390, height: 844 }, saves: { blood: '2' } });
+  const touch = await fingers(page);
+  const tap = async (x, y) => {
+    await touch('touchStart', [{ x, y }]);
+    await frames(page, 5);
+    await touch('touchEnd');
+    await frames(page, 5);
+  };
+  const counts = () => page.evaluate((shades) => shades.map(window.count),
+    [abi.SHADE_STEEL, abi.SHADE_FLESH, abi.SHADE_BLOOD, abi.SHADE_SPLASH]);
+  await page.evaluate((dt) => {
+    const { x } = window.app;
+    const frame = x.frame.bind(x);
+    window.dt = 1 / 60;
+    x.frame = () => { x.input[dt] = window.dt; frame(); };
+  }, abi.IN_DT);
+  await tap(195, 419); // Play
+  await frames(page, 25);
+  await tap(195, 442); // Timed
+  await until(page, 'Playing (Timed');
+  const row = [{ x: 54, y: 239 }, { x: 336, y: 239 }];
+  await touch('touchStart', row);
+  await frames(page, 6);
+  await page.evaluate(() => {
+    window.ask('throw', { what: 'heart', count: 6 });
+    window.ask('fountain');
+  });
+  await frames(page, 46);
+  // Keep the spray in the air even on machines that take a while to deliver touch events.
+  await page.evaluate(() => { window.dt = 1 / 300; });
+  await touch('touchMove', row.reverse());
+  await untilCut(page, 6);
+  const [blades, pieces, drops] = await counts();
+  assert.equal(blades, 2);
+  assert.ok(pieces >= 12 && drops > 100);
+  await touch('touchEnd');
+  await frames(page, 4);
+  assert.equal((await counts())[0], 0, 'lifting the fingers puts the blades away');
+  await page.evaluate(() => window.ask('round', { action: 'end' }));
+  await frames(page, 3);
+  assert.deepEqual((await counts()).slice(0, 3), [0, 0, 0], 'nothing flies across the result');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.evaluate(() => { window.dt = 1 / 60; });
+  await frames(page, 25);
+  await tap(422, 285); // Play again
+  await until(page, 'Playing (Timed');
+  assert.match(await said(page), /score 0, cut 0, missed 0/);
+  assert.deepEqual(await counts(), [0, 0, 0, 0]);
   assert.deepEqual(errors, []);
 });
 
@@ -240,6 +329,39 @@ test('two controllers hack a giant to pieces, which ends the act', { timeout: 60
   await page.waitForFunction(() => Number(window.said().match(/score (\d+)/)?.[1]) >= 260, null, { timeout: 15_000 });
   await shot(page, 'giant');
   await rest(page);
+  assert.deepEqual(errors, []);
+});
+
+test('a controller returning across a throw has to swing again to cut it', async (t) => {
+  const { page, errors } = await visit(t, { headset: true, saves: { blood: '0' } });
+  await aim(page, 'controllers.left', [-0.5, 0.9, -0.2], [-1, 0, -1]);
+  await aim(page, 'controllers.right', [-0.4, 1.34, -0.45], [-0.4, 1.34, -1.5]);
+  await enter(page);
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await until(page, 'Playing (Calm');
+  const [inGap, back, swung] = await page.evaluate((abi) => new Promise((resolve) => {
+    const { x } = window.app;
+    const { frame } = x;
+    const tracked = abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_TRACKED;
+    const side = (x) => window.aim('controllers.right', [x, 1.34, -0.45], [x, 1.34, -1.5]);
+    let i = 0, blades, returned;
+    window.ask('throw', { what: 'brain' });
+    x.frame = function () {
+      // The source stays listed. WebXR loses both poses for four frames just before the apex.
+      this.input[abi.IN_DT] = 1 / 60;
+      if (++i >= 38 && i <= 41) this.input[tracked] = 0;
+      frame.call(this);
+      if (i === 40) { blades = window.count(abi.SHADE_STEEL); side(0.4); }
+      if (i === 44) { returned = window.said(); side(-0.4); }
+      if (i === 48) {
+        x.frame = frame;
+        resolve([blades, returned, window.said()]);
+      }
+    };
+  }), { ...abi });
+  assert.equal(inGap, 1);
+  assert.equal(cuts(back), 0, back);
+  assert.ok(cuts(swung) >= 1, swung);
   assert.deepEqual(errors, []);
 });
 

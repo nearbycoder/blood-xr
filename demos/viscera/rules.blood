@@ -76,6 +76,8 @@ const FIGURES: [Figure; 10] = [
 pub const HACKS: u32 = 12
 /// Seconds from the throw of a giant until it goes, hit or not.
 pub const GIANT_LASTS: f32 = 4.4
+/// Time reserved for the last giant and the curtain.
+const FINALE: f32 = GIANT_LASTS + 0.7
 /// Waves that one order lasts.
 const ORDER: u32 = 5
 
@@ -87,7 +89,7 @@ pub const COMBO: u32 = 3
 pub const FOUNTAIN: u32 = 4
 
 @derive(Copy)
-priv struct Chain { count: u32 = 0, since: f32 = 0.0 }
+priv struct Chain { count: u32 = 0, since: f32 = 0.0, gold: bool = false, points: u32 = 0 }
 
 /// What a finished combo came to.
 @derive(Copy)
@@ -167,6 +169,9 @@ pub fn Round.new(mode: Mode, seed: u64) -> Round {
     r
 }
 
+/// The sign and the round report count the last fraction of a second.
+fn Round.seconds(r: Round) -> u32 { std.f32.ceil(r.left).to_u32() }
+
 /// How many times over a cut counts, for how long nothing has gone wrong. Only against the clock.
 pub fn Round.times(r: Round) -> u32 {
     if r.mode != .Timed { return 1 }
@@ -197,7 +202,8 @@ pub fn Round.tension(r: Round) -> f32 {
 }
 
 /// Lets time pass. `dt` is in the round's own time, which is slower while a beating heart's spell lasts, and `real` isn't.
-pub fn Round.step(mut r: Round, dt: f32, real: f32) {
+/// `clear` says that the previous targets have all been cut or fallen.
+pub fn Round.step(mut r: Round, dt: f32, real: f32, clear: bool = true) {
     if r.over { return }
     r.time += dt
     r.slow = larger(r.slow - real, 0.0)
@@ -209,7 +215,7 @@ pub fn Round.step(mut r: Round, dt: f32, real: f32) {
         if r.last_one && !r.hacking() { r.left = smaller(r.left, 0.7) }
         // The last giant may go on for a moment longer than the clock.
         if r.left <= 0.0 && !r.hacking() {
-            r.over = true
+            r.close()
             return
         }
     }
@@ -221,9 +227,10 @@ pub fn Round.step(mut r: Round, dt: f32, real: f32) {
         return
     }
     r.due -= dt
-    let finale = r.mode == .Timed && !r.last_one && r.left <= GIANT_LASTS + 0.7
-    // One waits for the queue to empty, so that nobody loses a life while looking at it.
-    if (r.due <= 0.0 && r.queued == 0 && (r.mode != .Timed || r.left > 14.0)) || finale {
+    let finale = r.mode == .Timed && !r.last_one && r.left <= FINALE
+    // An empty queue says nothing about what is still in the air.
+    if (r.due <= 0.0 && (r.mode != .Timed || r.left > 14.0)) || finale {
+        if !clear || r.queued != 0 { return }
         r.due = 30.0
         r.giant = 0.0
         r.hacks = 0
@@ -233,8 +240,9 @@ pub fn Round.step(mut r: Round, dt: f32, real: f32) {
         return
     }
     r.rest -= dt
-    // What goes up in the last moments couldn't be reached.
-    if r.rest <= 0.0 && r.due > 1.4 && (r.mode != .Timed || r.left > GIANT_LASTS + 2.0) { r.wave() }
+    // Nobody should be penalised for cutting the very thing we asked them to.
+    if r.mode == .Orders && r.asked >= ORDER && (!clear || r.queued != 0) { return }
+    if r.rest <= 0.0 && r.due > 1.4 && (r.mode != .Timed || r.left > FINALE + 2.0) { r.wave() }
 }
 
 /// What comes up as a giant, act by act.
@@ -242,7 +250,7 @@ const GIANTS: [u32; 5] = [HEART, LIVER, BRAIN, STOMACH, EYE]
 
 /// One more hit on the giant. Returns its points.
 pub fn Round.hack(mut r: Round) -> u32 {
-    if r.over { return 0 }
+    if r.over || !r.hacking() || r.hacks >= HACKS { return 0 }
     r.hacks += 1
     r.litres += 0.4
     let points = 5 * r.times() * if r.double > 0.0 { 2 } else { 1 }
@@ -252,21 +260,20 @@ pub fn Round.hack(mut r: Round) -> u32 {
 
 /// Sends the next giant up now.
 pub fn Round.summon(mut r: Round) {
-    if r.hacking() { return }
+    if r.over || r.hacking() { return }
     r.due = 0.0
     r.queued = 0
 }
 
 /// The giant has burst, or gone back down untouched: the act is over. Returns what that was worth.
 pub fn Round.giant_gone(mut r: Round) -> u32 {
-    if !r.hacking() { return 0 }
+    if r.over || !r.hacking() { return 0 }
     r.giant = -1.0
     r.act += 1
     // Everybody gets their breath back.
     r.rest = 1.9
     let n = std.num.min(r.hacks, HACKS)
     let bonus = (n * n + if n == HACKS { 56 } else { 0 }) * if r.double > 0.0 { 2 } else { 1 }
-    if r.over { return 0 }
     r.score += bonus
     r.litres += 2.0 * n.to_f32() / HACKS.to_f32()
     bonus
@@ -294,6 +301,8 @@ pub fn Round.next(mut r: Round) -> Option<Throw> {
 
 priv fn Round.put(mut r: Round, t: Throw) {
     if r.queued >= QUEUE { return }
+    // Leave a full flight before the finale, even for the tail of a long rush.
+    if r.mode == .Timed && !t.big && r.left - t.after < FINALE + 2.0 { return }
     r.queue[r.queued] = t
     r.queued += 1
 }
@@ -451,7 +460,7 @@ pub fn Round.slice(mut r: Round, kind: u32, hand: u64, middle: f32) -> Gain {
             .Classic => {
                 // Acid eats a life. A mine takes everything.
                 r.lost = if kind == MINE { LIVES } else { std.num.min(r.lost + 1, LIVES) }
-                r.over = r.lost >= LIVES
+                if r.lost >= LIVES { r.close() }
             }
             _ => { r.score -= std.num.min(r.score, if kind == MINE { 50 } else { 25 }) }
         }
@@ -461,7 +470,7 @@ pub fn Round.slice(mut r: Round, kind: u32, hand: u64, middle: f32) -> Gain {
         r.chains[hand] = Chain {}
         r.streak = 0
         r.lost = std.num.min(r.lost + 1, LIVES)
-        r.over = r.lost >= LIVES
+        if r.lost >= LIVES { r.close() }
         return Gain { wrong: true }
     }
     r.cut += 1
@@ -470,12 +479,17 @@ pub fn Round.slice(mut r: Round, kind: u32, hand: u64, middle: f32) -> Gain {
     r.litres += trait_of(kind).blood * 0.35
     r.chains[hand].count += 1
     r.chains[hand].since = 0.0
+    r.longest = std.num.max(r.longest, r.chains[hand].count)
     let critical = middle.abs() < 0.10
     if critical { r.critical += 1 }
     let points = trait_of(kind).points * (if critical { 2 } else { 1 }) * (if r.double > 0.0 { 2 } else { 1 }) * (if r.mode == .Orders { 2 } else { 1 }) * r.times()
     r.score += points
+    // Specials announce their own points. The ordinary cuts share a running total on each blade.
+    if plain(kind) { r.chains[hand].points += points }
     if kind == BEATING { r.slow = 4.5 }
     if kind == STONE { r.double = 6.0 }
+    // During the wait for the next cut the gold can run out, or the other hand can find some.
+    r.chains[hand].gold = r.double > 0.0
     if kind == BAG {
         if r.mode == .Classic && r.lost > 0 { r.lost -= 1 }
         if r.mode == .Timed { r.left = smaller(r.left + 5.0, TIMED) }
@@ -485,32 +499,42 @@ pub fn Round.slice(mut r: Round, kind: u32, hand: u64, middle: f32) -> Gain {
 
 /// Something fell without having been cut. True if that cost a life.
 pub fn Round.drop(mut r: Round, kind: u32) -> bool {
-    if r.over || !plain(kind) || (r.mode == .Orders && kind != r.want) { return false }
+    if r.over || r.mode == .Calm || !plain(kind) || (r.mode == .Orders && kind != r.want) { return false }
     r.missed += 1
     r.streak = 0
-    if r.mode == .Timed || r.mode == .Calm { return false }
+    if r.mode == .Timed { return false }
     r.lost += 1
-    if r.lost >= LIVES { r.over = true }
+    if r.lost >= LIVES { r.close() }
     true
 }
 
-/// A combo that has just ended, if there is one. Ask until there is none.
+priv fn Round.bank(mut r: Round, hand: u64) -> Option<Combo> {
+    let c = r.chains[hand]
+    r.chains[hand] = Chain {}
+    if c.count < COMBO { return .None }
+    let bonus = c.count * c.count * 2 * if c.gold { 2 } else { 1 }
+    r.score += bonus
+    .Some(Combo { hand, count: c.count, bonus })
+}
+
+/// Settle both swings before the score is frozen, even if there is no next frame.
+fn Round.close(mut r: Round) {
+    if r.over { return }
+    for i in 0..2u64 { let _ = r.bank(i) }
+    r.queued = 0
+    r.giant = -1.0
+    r.over = true
+}
+
+/// A combo that has just ended. Ask again with zero elapsed time for the other hand.
 pub fn Round.combo(mut r: Round, real: f32) -> Option<Combo> {
-    let done: Option<Combo> = .None
+    if r.over { return .None }
+    for i in 0..2u64 { r.chains[i].since += real }
     for i in 0..2u64 {
-        if r.chains[i].count == 0 { continue }
-        r.chains[i].since += real
-        if r.chains[i].since <= r.together { continue }
-        let n = r.chains[i].count
-        r.chains[i] = Chain {}
-        if n < COMBO { continue }
-        r.longest = std.num.max(r.longest, n)
-        let bonus = n * n * 2 * if r.double > 0.0 { 2 } else { 1 }
-        if !r.over { r.score += bonus }
-        // Two in the same frame are one after the other, and nobody notices.
-        if done.is_none() { done = .Some(Combo { hand: i, count: n, bonus }) }
+        if r.chains[i].count == 0 || r.chains[i].since <= r.together { continue }
+        if r.bank(i) is .Some(c) { return .Some(c) }
     }
-    done
+    .None
 }
 
 // ── What it was worth ──────────────────────────────────────────────────────────────────────────

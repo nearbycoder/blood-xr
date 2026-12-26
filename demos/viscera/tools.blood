@@ -31,8 +31,8 @@ pub const TOOLS: str = r#"[{
     "params": {"type": "object", "properties": {}}
 }, {
     "name": "setting",
-    "description": "Switch the calm light without flashes, the sounds or the music on or off. It is remembered.",
-    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["calm light", "sounds", "music"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
+    "description": "Switch the calm light without flashes, game effects, the emcee's voice or the music on or off. It is remembered.",
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["calm light", "sounds", "voice", "music"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
 }]"#
 
 /// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
@@ -66,7 +66,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 "end" => {
                     if g.stage != .Playing { return "Nobody is playing." }
                     finish(mut g, mut w)
-                    "The round is over. ${g.describe()}"
+                    g.describe()
                 }
                 "score" => g.describe()
                 _ => "\"action\" is \"start\", \"pause\", \"resume\", \"end\" or \"score\"."
@@ -125,8 +125,9 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             match bxr.live.text_arg(args, "name") ?? "" {
                 "calm light" => { g.set.calm = on }
                 "sounds" => { g.set.sounds = on }
+                "voice" => { g.set.voice = on }
                 "music" => { g.set.music = on }
-                _ => return "\"name\" is \"calm light\", \"sounds\" or \"music\"."
+                _ => return "\"name\" is \"calm light\", \"sounds\", \"voice\" or \"music\"."
             }
             keep_settings(mut g, mut w)
             "Done."
@@ -146,7 +147,7 @@ priv fn Game.describe(g: Game) -> str {
     if g.stage == .Menu { return "Nobody is playing. $best" }
     let how = match r.mode {
         .Classic | .Orders => "${LIVES - std.num.min(r.lost, LIVES)} lives left"
-        .Timed => "${r.left.to_u32()} seconds left"
+        .Timed => if r.seconds() == 1 { "1 second left" } else { "${r.seconds()} seconds left" }
         .Calm => "no end"
     }
     let state = if g.stage == .Over { "The round is over" } else if g.pause.on { "Paused" } else { "Playing" }
@@ -158,11 +159,14 @@ priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
 /// Enough to go on after the code was rebuilt: the round starts again where its numbers were, with an empty air.
 priv fn Game.pack(g: Game) -> str {
     let r = g.round
+    // The air is empty after a rebuild. Finish any pending swing on the copy only.
+    r.close()
     let stage: u32 = match g.stage { .Menu => 0, .Playing => 1, .Over => 2 }
     let p = g.home.pos
     let who = "\"mode\":${g.mode},\"blend\":${g.blend},\"eye\":${g.eye},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"turn\":${bxr.input.heading(g.home)}"
     let what = "\"stage\":$stage,\"game\":${r.mode.index()},\"paused\":${bit(g.pause.on)},\"score\":${r.score},\"lost\":${r.lost},\"left\":${r.left},\"time\":${r.time},\"cut\":${r.cut},\"missed\":${r.missed},\"critical\":${r.critical},\"longest\":${r.longest},\"act\":${r.act},\"want\":${r.want},\"streak\":${r.streak},\"litres\":${r.litres}"
-    "{$who,$what,\"level\":${g.gore.level}}"
+    let progress = "\"most\":${r.most},\"double\":${r.double},\"slow\":${r.slow},\"shown\":${bit(g.shown)},\"over\":${bit(g.round.over)}"
+    "{$who,$what,$progress,\"level\":${g.gore.level}}"
 }
 
 priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
@@ -180,7 +184,8 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
     if stage == 1 {
         let r = Round.new(MODES[std.num.min(whole(args, "game").to_u64(), 3)], g.rounds + 1)
         r.score = whole(args, "score")
-        r.lost = std.num.min(whole(args, "lost"), LIVES - 1)
+        r.over = whole(args, "over") == 1
+        r.lost = std.num.min(whole(args, "lost"), if r.over { LIVES } else { LIVES - 1 })
         r.left = number(args, "left")
         r.time = number(args, "time")
         r.cut = whole(args, "cut")
@@ -189,16 +194,22 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
         r.longest = whole(args, "longest")
         r.act = std.num.max(whole(args, "act"), 1)
         r.streak = whole(args, "streak")
+        r.most = std.num.max(r.streak, whole(args, "most"))
+        r.double = number(args, "double")
+        r.slow = number(args, "slow")
         r.litres = number(args, "litres")
         if plain(whole(args, "want")) { r.want = whole(args, "want") }
         r.together = steel_of(g.set.steel).together
         r.waves = 7
         g.round = r
         g.stage = .Playing
+        g.before = g.total
+        g.counted = false
+        g.shown = whole(args, "shown") == 1
         settle_place(mut g, mut w)
         g.menu.open(mut w, .None)
         set_paused(mut g, mut w, whole(args, "paused") == 1)
-        play_music(mut g, mut w)
+        g.audio.restart = true
     } else {
         to_menu(mut g, mut w)
     }
