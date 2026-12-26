@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { wait } from './browser.mjs';
-import { fingers, frames, onPage as placeOnPage, until, visit } from './play-kit.mjs';
+import { fingers, frames, onPage as placeOnPage, press, until, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -50,6 +50,38 @@ test('a visitor builds a tower with the mouse, and it is remembered', async (t) 
   await page.waitForFunction(() => window.app?.frames > 60);
   assert.equal(await saved(page), best);
   await page.screenshot({ path: 'dist/shots/workbench-again.png' });
+  assert.deepEqual(errors, []);
+});
+
+test('a lone peg and a hovering cube earn nothing, then a supported stack survives a reset and reload on the slate', async (t) => {
+  const { page, errors, close } = await visit('workbench');
+  t.after(close);
+  const reset = await onPage(page, [-0.217, 0, 0.40]);
+  const go = await onPage(page, [0.22, 0, 0.40]);
+  const best = await onPage(page, [-0.41, 0.292, -0.3765]);
+  const read = () => page.screenshot({ clip: { x: best.x - 24, y: best.y - 14, width: 48, height: 28 } });
+  const empty = await read();
+  await drag(page, [-0.535, 0.089, 0.03], RING, wait(900));
+  await page.waitForTimeout(wait(1500));
+  assert.equal(await saved(page), 0);
+  await press(page, reset);
+  await page.waitForTimeout(wait(1450));
+  await drag(page, [0.19, 0.095, 0.036], RING);
+  // Hold the second cube above the stack for longer than the one-second count.
+  await drag(page, [0.246, 0.095, 0.036], RING, wait(1800));
+  assert.equal(await saved(page), 0);
+  await until(async () => (await saved(page)) === 100, 'a settled pair of cubes counts', wait(3500));
+  const earned = await read();
+  assert.ok(!earned.equals(empty), 'the slate shows the new best');
+  await press(page, go);
+  await page.waitForTimeout(wait(1200));
+  await press(page, reset);
+  await page.waitForTimeout(wait(1500));
+  assert.ok(earned.equals(await read()), 'the slate keeps the best through a reset mid-chain');
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 30);
+  assert.equal(await saved(page), 100);
+  assert.ok(earned.equals(await read()), 'the slate restores the best on the next visit');
   assert.deepEqual(errors, []);
 });
 

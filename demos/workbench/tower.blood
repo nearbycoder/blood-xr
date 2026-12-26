@@ -2,30 +2,82 @@
 /// new best.
 namespace workbench
 
-/// The lowest and highest point of a piece that is at rest over the ring.
+/// A resting piece and its footprint on the board, along its own axes.
 @derive(Copy)
-pub struct Span { pub low: f32, pub high: f32 }
+pub struct Span {
+    pub low: f32
+    pub high: f32
+    pos: math.Vec2 = math.Vec2.ZERO
+    axis: math.Vec2 = math.Vec2.X
+    half: math.Vec2 = math.Vec2.new(0.025, 0.025)
+    piece: u32 = 0
+    grounded: bool = false
+}
+
+fn footprint(i: u64, q: Part, pos: math.Vec3, rot: math.Quat) -> Span {
+    let tall = height_of(q, rot)
+    let x = rot.mul_vec3(math.Vec3.X)
+    if x.y.abs() > 0.7 { x = rot.mul_vec3(math.Vec3.Y) }
+    let axis = math.Vec2.new(x.x, x.z).normalize_or_zero()
+    let wide = reach_along(q, rot, v3(axis.x, 0.0, axis.y))
+    let deep = reach_along(q, rot, v3(-axis.y, 0.0, axis.x))
+    Span {
+        low: pos.y - tall, high: pos.y + tall, piece: i.to_u32()
+        pos: math.Vec2.new(pos.x, pos.z), axis, half: math.Vec2.new(wide, deep)
+    }
+}
 
 /// A piece may be this far above what carries it.
-const GAP: f32 = 0.006
+const GAP: f32 = 0.0015
 /// How long a tower has to stand before it counts.
 pub const STAND: f32 = 1.0
 /// Less than this isn't a tower, and a best has to be beaten by this much.
 const LEAST: f32 = 0.055
 const BETTER: f32 = 0.004
 
-/// How high the pieces reach from the board, going only through pieces that rest on each other.
-/// Whatever hangs above a gap is in someone's hand or falling.
-pub fn tower_height(spans: [Span]) -> f32 {
+/// Project both footprints onto each of the four edges. Two pieces separated sideways can be
+/// exactly at the right height, especially when a hand is holding up one side of a build.
+priv fn overlaps(a: Span, b: Span) -> bool {
+    let d = a.pos.sub(b.pos)
+    let c = a.axis.dot(b.axis).abs()
+    let s = (a.axis.x * b.axis.y - a.axis.y * b.axis.x).abs()
+    d.dot(a.axis).abs() < a.half.x + b.half.x * c + b.half.y * s
+        && (d.x * a.axis.y - d.y * a.axis.x).abs() < a.half.y + b.half.y * c + b.half.x * s
+        && d.dot(b.axis).abs() < b.half.x + a.half.x * c + a.half.y * s
+        && (d.x * b.axis.y - d.y * b.axis.x).abs() < b.half.y + a.half.y * c + a.half.x * s
+}
+
+/// Measure the tallest stack connected to the board. Until there's a second layer, show the
+/// first piece's height so the player can see that it's in the right place.
+fn measure(mut spans: [Span]) -> (f32, bool) {
+    let base: f32 = 0.0
     let top: f32 = 0.0
-    loop {
-        let next = top
-        for i in 0..spans.len() {
-            if spans[i].low <= top + GAP && spans[i].high > next { next = spans[i].high }
+    for i in 0..spans.len() {
+        let a = spans[i]
+        let j = i
+        while j > 0 && spans[j - 1].low > a.low {
+            spans[j] = spans[j - 1]
+            j -= 1
         }
-        if next == top { return top }
-        top = next
+        spans[j] = a
     }
+    for i in 0..spans.len() {
+        let a = spans[i]
+        if a.low <= GAP {
+            spans[i].grounded = true
+            base = std.f32.max(base, a.high)
+            continue
+        }
+        for j in 0..i {
+            let b = spans[j]
+            // Allow a little compression from the solver and the tilt of a settled block.
+            if !b.grounded || a.low > b.high + GAP || a.low < b.high - 0.006 || !overlaps(a, b) { continue }
+            spans[i].grounded = true
+            top = std.f32.max(top, a.high)
+            break
+        }
+    }
+    if top > 0.0 { (top, true) } else { (base, false) }
 }
 
 pub struct Record {
@@ -35,24 +87,29 @@ pub struct Record {
     /// How long the tower has stood at this height.
     pub stood: f32 = 0.0
     priv at: f32 = 0.0
+    eligible: bool = false
 }
 
 /// Takes this frame's height. True on the frame that a new best has stood long enough.
-pub fn Record.step(mut r: Record, height: f32, dt: f32) -> bool {
+pub fn Record.step(mut r: Record, height: f32, dt: f32, stacked: bool = true) -> bool {
     r.now = height
-    if (height - r.at).abs() > 0.003 {
-        r.at = height
+    r.eligible = stacked && height >= LEAST
+    if !r.eligible || (height - r.at).abs() > 0.003 {
+        r.at = if r.eligible { height } else { 0.0 }
         r.stood = 0.0
         return false
     }
     r.stood += dt
-    if r.stood < STAND || height < LEAST || height < r.best + BETTER { return false }
-    r.best = height
+    if r.stood < STAND || height < r.best + BETTER { return false }
+    r.best = mm(height).to_f32() / 1000.0
     true
 }
 
+/// The same precision on the slate and in the save, even halfway between two centimetres.
+priv fn mm(metres: f32) -> i64 { (metres * 1000.0 + 0.5).to_i64() }
+
 /// Whole centimetres, for people.
-pub fn cm(metres: f32) -> i64 { (metres * 100.0 + 0.5).to_i64() }
+pub fn cm(metres: f32) -> i64 { (mm(metres) + 5) / 10 }
 
 /// Reads a saved best, in millimetres. Anything odd counts as none.
 pub fn read_best(s: str) -> f32 {
@@ -66,7 +123,4 @@ pub fn read_best(s: str) -> f32 {
     n.to_f32() / 1000.0
 }
 
-pub fn write_best(metres: f32) -> str {
-    let mm = (metres * 1000.0 + 0.5).to_i64()
-    "$mm"
-}
+pub fn write_best(metres: f32) -> str { "${mm(metres)}" }

@@ -1,0 +1,165 @@
+namespace workbench
+
+/// A quiet bench, with the show called off.
+priv fn building() -> Sim {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.2)
+    s.g.touched = true
+    s
+}
+
+priv fn cube_at(mut s: Sim, n: u64, x: f32, y: f32) {
+    s.g.p.teleport(s.g.ids[TOP_CUBES + n], RING.add(v3(x, y, 0.0)), math.Quat.IDENTITY)
+}
+
+test "score: a single upright peg has a height but needs a second piece for a best" {
+    let s = building()
+    swipe(mut s, FIRST_BRICK + BRICKS + 6, s.g.stand.point(RING))
+    run(mut s, 1.2)
+    assert near(s.g.record.now, 0.1, 0.002)
+    assert s.g.record.best == 0.0 && !s.w.shown(s.g.track)
+}
+
+test "score: a cube over a held support cannot stand on a neighbour across the ring" {
+    let s = building()
+    cube_at(mut s, 0, -0.055, 0.025)
+    cube_at(mut s, 1, 0.055, 0.025)
+    cube_at(mut s, 2, 0.055, 0.075)
+    let base = s.g.ids[TOP_CUBES + 1]
+    s.g.p.hold(base, place_of(s, TOP_CUBES + 1), math.Quat.IDENTITY, 1.0)
+    run(mut s, 1.5)
+    assert near(place_of(s, TOP_CUBES + 2).y, 0.075, 0.002)
+    assert near(s.g.record.now, 0.05, 0.002) && s.g.record.best == 0.0
+    s.g.p.release(base, math.Vec3.ZERO, math.Vec3.ZERO)
+    run(mut s, 1.3)
+    assert near(s.g.record.best, 0.10, 0.002)
+}
+
+test "score: a block hovering four millimetres above the top does not count" {
+    let s = building()
+    set_gravity(mut s.g, 0.0)
+    cube_at(mut s, 0, 0.0, 0.025)
+    cube_at(mut s, 1, 0.0, 0.079)
+    run(mut s, 1.5)
+    assert near(s.g.record.now, 0.05, 0.002) && s.g.record.best == 0.0
+}
+
+test "score: lifting the base of an assisted build in place does not make it a new record" {
+    let s = building()
+    let _ = tool(mut s.g, mut s.w, "build_tower", "{\"cm\":20}")
+    run(mut s, 2.0)
+    let base = s.g.ids[FIRST_BRICK + BRICKS - 1]
+    s.g.p.hold(base, s.g.p.center(base), math.Quat.IDENTITY, 1.0)
+    run(mut s, 0.2)
+    assert s.g.record.now == 0.0
+    s.g.p.release(base, math.Vec3.ZERO, math.Vec3.ZERO)
+    run(mut s, 1.5)
+    assert near(s.g.record.now, 0.2, 0.002)
+    assert s.g.helped && s.g.record.best == 0.0 && !s.w.shown(s.g.progress)
+    tidy(mut s.g, mut s.w)
+    run(mut s, 1.4)
+    cube_at(mut s, 0, 0.0, 0.025)
+    cube_at(mut s, 1, 0.0, 0.075)
+    run(mut s, 1.4)
+    assert !s.g.helped && near(s.g.record.best, 0.10, 0.002)
+}
+
+test "score: a collapse interrupts the count and Reset clears the celebration but keeps the best" {
+    let s = building()
+    cube_at(mut s, 0, 0.0, 0.025)
+    cube_at(mut s, 1, 0.0, 0.075)
+    run(mut s, 0.8)
+    assert s.g.record.best == 0.0
+    assert s.w.shown(s.g.progress) && near(s.w.scale(s.g.progress).x, LINE * 0.8, 0.02)
+    let e = s.g.entities[TOP_CUBES]
+    let plain = s.w.color(e)
+    s.g.p.set_velocity(s.g.ids[TOP_CUBES + 1], v3(1.1, 0.2, 0.0), math.Vec3.ZERO)
+    run(mut s, 0.6)
+    assert near(s.g.record.now, 0.05, 0.002) && s.g.record.best == 0.0
+    assert !s.w.shown(s.g.track) && !s.w.shown(s.g.progress)
+    cube_at(mut s, 1, 0.0, 0.075)
+    run(mut s, 0.7)
+    assert s.g.record.best == 0.0
+    run(mut s, 0.5)
+    assert near(s.g.record.best, 0.10, 0.002) && s.w.color(e) != plain && !s.w.shown(s.g.progress)
+    tidy(mut s.g, mut s.w)
+    tick(mut s)
+    assert s.g.record.now == 0.0 && s.g.cheer == 0.0 && s.w.color(e) == plain
+    let .Some(saved) = s.w.saved("best") else { assert false; return }
+    let t = start(bxr.abi.MODE_FLAT, 0)
+    t.w.restore("best", saved)
+    tick(mut t)
+    assert cm(t.g.record.best) == 10 && t.g.record.now == 0.0
+}
+
+test "score: a saved record takes precedence over an older editing snapshot" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    s.w.restore("best", "250")
+    let _ = tool(mut s.g, mut s.w, "@load", "{\"y\":0.92,\"z\":-0.72,\"best\":0.15}")
+    tick(mut s)
+    assert near(s.g.record.best, 0.25, 0.0001)
+}
+
+test "score: a new best shows the same centimetres now and on the next visit" {
+    let r = Record {}
+    for _ in 0..15u64 { let _ = r.step(0.1047, 0.1) }
+    assert cm(r.best) == cm(read_best(write_best(r.best)))
+}
+
+test "score: reset mid-chain, run again and reload both gates before releasing the marble" {
+    for hz in [60u64, 72, 90, 120] {
+        let s = building()
+        s.f = bxr.stage.person(bxr.abi.MODE_FLAT, 1.5, hz.to_f32())
+        arm(mut s.g, mut s.w)
+        for _ in 0..hz * 2 { tick(mut s) }
+        assert s.g.gate_open[0] && !s.g.gate_open[1]
+        tidy(mut s.g, mut s.w)
+        for _ in 0..hz * 2 { tick(mut s) }
+        assert all_home(s) && !s.g.gate_open[0] && !s.g.gate_open[1]
+        arm(mut s.g, mut s.w)
+        for _ in 0..hz * 6 { tick(mut s) }
+        assert s.g.gate_open[1] && !is_standing(s) && s.g.record.best == 0.0
+        arm(mut s.g, mut s.w)
+        for _ in 0..hz * 4 / 10 { tick(mut s) }
+        assert !s.g.gate_open[0] && !s.g.gate_open[1]
+        assert place_of(s, MARBLE).distance(s.g.parts[MARBLE].pos) < 0.006
+        assert place_of(s, HEAVY).distance(s.g.parts[HEAVY].pos) < 0.006
+    }
+}
+
+test "score: the bell leaves the heavy ball behind the gate for a small first block too" {
+    let s = building()
+    s.g.p.teleport(s.g.ids[FIRST_BRICK + BRICKS], RING.add(v3(0.0, 0.016, 0.0)), math.Quat.IDENTITY)
+    run(mut s, 0.5)
+    assert near(s.g.record.now, 0.032, 0.002)
+    arm(mut s.g, mut s.w)
+    run(mut s, 6.0)
+    assert s.g.gate_open[0] && !s.g.gate_open[1] && is_standing(s)
+}
+
+test "score: a rotating top has to stop for a whole second even at a constant height" {
+    let s = building()
+    set_gravity(mut s.g, 0.0)
+    cube_at(mut s, 0, 0.0, 0.025)
+    cube_at(mut s, 1, 0.0, 0.076)
+    let top = s.g.ids[TOP_CUBES + 1]
+    s.g.p.set_velocity(top, math.Vec3.ZERO, v3(0.0, 3.0, 0.0))
+    run(mut s, 1.5)
+    assert s.g.record.best == 0.0 && !s.w.shown(s.g.track)
+    set_gravity(mut s.g, 1.0)
+    s.g.p.set_velocity(top, math.Vec3.ZERO, math.Vec3.ZERO)
+    run(mut s, 0.6)
+    assert s.g.record.best == 0.0 && s.w.shown(s.g.progress)
+    run(mut s, 0.7)
+    assert near(s.g.record.best, 0.1, 0.002)
+}
+
+test "score: a plank can bridge two cubes and a taller peg beside it cannot steal its best" {
+    let s = building()
+    cube_at(mut s, 0, -0.047, 0.025)
+    cube_at(mut s, 1, 0.047, 0.025)
+    s.g.p.teleport(s.g.ids[FIRST_BRICK - 1], RING.add(v3(0.0, 0.058, 0.0)), math.Quat.IDENTITY)
+    s.g.p.teleport(s.g.ids[FIRST_BRICK + BRICKS + 6], RING.add(v3(0.0, 0.05, 0.075)), math.Quat.IDENTITY)
+    run(mut s, 1.4)
+    assert near(s.g.record.now, 0.066, 0.002) && near(s.g.record.best, 0.066, 0.002)
+}
