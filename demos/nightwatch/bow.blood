@@ -28,6 +28,8 @@ pub struct Bow {
     pub draw: f32 = 0.0
     /// Where the arrow would go now, for the beads that show the way.
     pub launch: math.Vec3 = math.Vec3.ZERO
+    /// The arrow on the string would light the middle lantern to begin.
+    guiding: bool = false
     /// Something the player did: moved, pressed or drew. In seconds since.
     pub idle: f32 = 3.0
     /// The bow is showing how it's done.
@@ -51,6 +53,8 @@ pub struct Bow {
     twang: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 26.0, damping: 0.07 } }
     kick: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 5.0, damping: 0.45 } }
     lonely: f32 = 0.0
+    /// The one hand drawing alone. A tracking gap mustn't transfer its draw to the other.
+    solo: u64 = 0
     // On a page: where the press began, how much of the pull down has gone into the draw, and time held.
     pressed_at: math.Vec2 = math.Vec2.ZERO
     slack: f32 = 0.0
@@ -104,7 +108,6 @@ pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
     let cord = w.mesh(rod())
     let shaft = w.mesh(arrow(looks.stuff))
     let coal = w.mesh(bxr.geo.soft_disc())
-    let bead = w.mesh(bxr.geo.icosphere(1.0, 1))
     let o = math.Vec3.ZERO
     let b = Bow {
         parts: BowParts {
@@ -114,7 +117,7 @@ pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
         }
     }
     w.set_name(b.parts.grip, "the bow")
-    for _ in 0..BEADS { b.beads.push(w.spawn(bead, looks.wash, o)) }
+    for _ in 0..BEADS { b.beads.push(w.spawn_hidden(coal, looks.bead)) }
     let mark = w.mesh(bow_mark())
     for _ in 0..MARKS * 2 { b.marks.push(w.spawn(mark, looks.fire, o)) }
     b
@@ -139,15 +142,37 @@ priv fn holding(f: bxr.input.Frame, t: bxr.input.Tracker, a: bxr.interact.Actor,
     if f.has_joints(hand) { t.hands[hand].shape.palm.add(t.hands[hand].shape.palm_normal.scale(0.03)) } else { a.grip.pos }
 }
 
+/// Choose before pointing at the menu. A gaze pointer only exists during the pinch itself.
+fn Bow.choose(mut b: Bow, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2]) {
+    if f.mode == bxr.abi.MODE_FLAT {
+        b.lonely = 0.0
+        b.change(.Page)
+        return
+    }
+    b.ghost = false
+    if b.hold == .Page || (a[0].active && a[1].active) { b.change(.Two) }
+    // A hand behind the cheek is often lost for a moment.
+    let alone = a[0].active != a[1].active
+    b.lonely = if alone { b.lonely + f.dt } else { 0.0 }
+    if !alone || b.drawing { return }
+    let hand: u64 = if a[1].active { 1 } else { 0 }
+    let gaze = t.hands[hand].source == .Pointer
+    if b.lonely > 0.8 || gaze || b.hold == .One {
+        b.change(.One)
+        b.solo = hand
+        if gaze && a[hand].select.down { b.spent = false }
+    }
+}
+
 /// One frame of the bow. `foes` are what a page's pointer can lock on to. With `show` it draws itself
 /// once the player has been away for a while. With `safe` it is only carried: the hands are busy with a menu.
 pub fn Bow.step(
     mut b: Bow, mut w: bxr.World, snd: Sounds, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2],
-    stage: Stage, foes: Vec<Foe>, show: bool, safe: bool = false, shy: bool = false,
+    stage: Stage, foes: Vec<Foe>, show: bool, safe: bool = false, shy: bool = false, instructing: bool = false,
 ) -> Option<Shot> {
     let dt = f.dt
     // An arrow half drawn goes back when a menu opens or the browser takes the touch.
-    if safe || (f.mode == bxr.abi.MODE_FLAT && t.hands[1].select.cancelled) { b.drawing = false; b.draw = 0.0; b.spent = true; b.slack = 0.0; b.held = 0.0 }
+    if safe || (f.mode == bxr.abi.MODE_FLAT && t.hands[1].select.cancelled) { b.cancel() }
     // A narrow page has no room for it beside a panel, so there it comes when it is wanted.
     let narrow = shy && f.views[0].proj.x_axis.x > 1.3
     b.low = bxr.anim.damp(b.low, if f.mode == bxr.abi.MODE_FLAT && (safe || (narrow && !b.drawing)) { 1.0 } else { 0.0 }, 9.0, dt)
@@ -155,28 +180,43 @@ pub fn Bow.step(
     b.ready = std.f32.min(b.ready + dt * 4.0, 1.0)
     let shot: Option<Shot> = .None
     let before = b.draw
-    if f.mode == bxr.abi.MODE_FLAT {
-        b.change(.Page)
+    if b.hold == .Page {
         shot = b.step_page(f, a, stage, foes, show && !safe, safe, if narrow { -3.0 } else { -0.55 })
     } else {
-        b.ghost = false
-        // A hand behind the cheek is often lost for a moment, so wait before giving up on it.
-        let alone = a[0].active != a[1].active
-        b.lonely = if alone { b.lonely + dt } else { 0.0 }
-        if a[0].active && a[1].active { b.change(.Two) } else if b.lonely > 0.8 && !b.drawing { b.change(.One) }
         shot = if b.hold == .One { b.step_one(f, t, a, stage) } else { b.step_two(mut w, snd, f, t, a, stage) }
     }
-    b.feel(mut w, snd, before, shot, dt)
+    b.feel(mut w, snd, before, shot, dt, instructing)
     b.launch = b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(b.draw, stage, b.point))
+    b.guiding = false
+    if show && b.drawing && !b.ghost && b.draw >= LEAST {
+        for foe in foes {
+            if foe.kind != .Lantern || foe.group != MIDDLE { continue }
+            // Let a first shot anywhere in the hoop find the wick. On a page the pointer
+            // already does that. In a headset show the correction before the string opens.
+            let from = b.mouth()
+            let speed = b.launch.length()
+            let at = arc(from, b.launch, from.distance(foe.pos) / speed, b.point.fall())
+            b.guiding = at.distance(foe.pos) < (if b.hold == .Page { foe.radius } else { 0.68 * stage.size })
+            if b.guiding && b.hold != .Page { b.launch = solve(from, foe.pos, foe.vel, speed, b.point.fall()) }
+            break
+        }
+    }
     shot
 }
 
 priv fn Bow.change(mut b: Bow, to: Hold) {
     if b.hold == to { return }
     b.hold = to
+    b.cancel()
+}
+
+priv fn Bow.cancel(mut b: Bow) {
     b.drawing = false
     b.draw = 0.0
     b.spent = true
+    b.slack = 0.0
+    b.held = 0.0
+    b.fist = 0.0
 }
 
 /// Ends a draw. `.None` if the arrow goes back instead.
@@ -190,7 +230,9 @@ priv fn Bow.let_go(mut b: Bow, stage: Stage, ghost: bool) -> Option<Shot> {
     b.ready = 0.0
     b.twang.velocity = 9.0 * d
     b.kick.velocity = -1.7 * d
-    .Some(Shot { from: b.mouth(), vel: b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(d, stage, b.point)), power: d, ghost, point: b.point })
+    // A page can still move the cursor on the release frame. Tracked hands use the last held aim.
+    let vel = if b.hold == .Page { b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(d, stage, b.point)) } else { b.launch }
+    .Some(Shot { from: b.mouth(), vel, power: d, ghost, point: b.point })
 }
 
 // ── In a headset ───────────────────────────────────────────────────────────────────────────────
@@ -202,28 +244,40 @@ priv fn Bow.step_two(
     let puller = bxr.input.other_hand(b.hand)
     let hold = a[b.hand]
     let pull = a[puller]
+    let held = pull.select.held || pull.grab.held
+    if b.drawing {
+        // Freeze both ends while the tracker waits. A release without the bow hand has no aim.
+        if !hold.active || !pull.active {
+            if !t.hands[b.hand].live || !t.hands[puller].live || !held { b.cancel() }
+            return .None
+        }
+        // Opening fingers move off the string before the tracker confirms the release.
+        if !held { return b.let_go(stage, false) }
+        if t.hands[puller].select.unsure() || t.hands[puller].grab.unsure() { return .None }
+    }
+    if !hold.active { return .None }
     b.scale = 1.0
     b.pos = holding(f, t, hold, b.hand)
     let idle = resting(f, hold, b.hand)
-    let held = pull.select.held || pull.grab.held
-    if !held { b.spent = false }
+    if pull.active && !held { b.spent = false }
     let hand_at = pull.pinch
     let string_at = b.pos.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, tied_z(REST_BEND))))
     let near = hand_at.distance(string_at)
 
     if !b.drawing {
         b.rot = bxr.anim.damp_quat(b.rot, idle, 30.0, dt)
+        if !pull.active { b.fist = 0.0; return .None }
         // Taking the bow into the other hand: squeeze away from the string, or make a fist with it
         // while the hand that has the bow is open.
         let bare = pull.kind == bxr.abi.HAND_TRACKED_HAND
         let wants = bare && t.hands[puller].gesture == .Fist && t.hands[b.hand].gesture == .OpenPalm
         b.fist = if wants { b.fist + dt } else { 0.0 }
-        if (!bare && pull.grab.down && near > 0.35) || b.fist > 0.4 {
+        if !b.spent && ((!bare && pull.grab.down && near > 0.35) || b.fist > 0.4) {
             b.hand = puller
             b.fist = 0.0
             b.spent = true
             w.haptic(b.hand.to_u32(), 0.5, 40.0)
-            w.sound(bxr.abi.SND_GRAB, b.pos, 0.6, 1.0)
+            snd.effect(mut w, bxr.abi.SND_GRAB, b.pos, 0.6, 1.0)
             return .None
         }
         let began = pull.select.down || pull.grab.down
@@ -235,8 +289,8 @@ priv fn Bow.step_two(
             b.idle = 0.0
             w.haptic(puller.to_u32(), 0.55, 20.0)
             w.haptic(b.hand.to_u32(), 0.3, 12.0)
-            w.sound(bxr.abi.SND_CLICK, string_at, 0.7, 0.8)
-            w.sound(snd.creak, string_at, 0.35, 1.5)
+            snd.effect(mut w, bxr.abi.SND_CLICK, string_at, 0.7, 0.8)
+            snd.effect(mut w, snd.creak, string_at, 0.35, 1.5)
         }
         return .None
     }
@@ -247,39 +301,30 @@ priv fn Bow.step_two(
     // The line between the hands aims. It is steadied more as the string gets heavy.
     let want = bxr.anim.look_rotation(if long > 0.06 { line } else { b.rot.mul_vec3(math.Vec3.NEG_Z) }, idle.mul_vec3(math.Vec3.Y))
     b.rot = bxr.anim.damp_quat(b.rot, want, 48.0 - 26.0 * b.draw, dt)
-    if t.hands[puller].select.cancelled || t.hands[puller].grab.cancelled {
-        b.draw = 0.0
-        b.drawing = false
-        b.spent = true
-        return .None
-    }
-    if held { return .None }
-    b.let_go(stage, false)
+    .None
 }
 
 priv fn Bow.step_one(mut b: Bow, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2], stage: Stage) -> Option<Shot> {
     let dt = f.dt
-    let hand: u64 = if a[1].active { 1 } else { 0 }
+    let hand = b.solo
     let h = a[hand]
-    let gaze = t.hands[hand].source == .Pointer
-    b.scale = 1.0
     if !h.active {
-        if !b.drawing { return .None }
-    } else {
-        b.pos = if gaze { f.head.point(math.Vec3.new(0.12, -0.24, -0.5)) } else { holding(f, t, h, hand) }
-        let flat = turn_to(h.aim.forward())
-        b.rot = bxr.anim.damp_quat(b.rot, flat, 26.0, dt)
+        if !t.hands[hand].live { b.cancel() }
+        return .None
     }
     let held = h.select.held || h.grab.held
     if !held { b.spent = false }
+    if b.drawing && !held { return b.let_go(stage, false) }
+    let gaze = t.hands[hand].source == .Pointer
+    b.scale = 1.0
+    b.pos = if gaze { f.head.point(math.Vec3.new(0.12, -0.24, -0.5)) } else { holding(f, t, h, hand) }
+    b.rot = bxr.anim.damp_quat(b.rot, turn_to(h.aim.forward()), 26.0, dt)
     if held && !b.spent {
         b.drawing = true
         b.idle = 0.0
         b.draw = std.f32.min(b.draw + dt / SQUEEZE, 1.0)
-        return .None
     }
-    if !b.drawing { return .None }
-    b.let_go(stage, false)
+    .None
 }
 
 // ── On a page ──────────────────────────────────────────────────────────────────────────────────
@@ -291,9 +336,16 @@ priv fn meant(f: bxr.input.Frame, ray: math.Vec3, foes: Vec<Foe>, stage: Stage, 
     let at = f.head.pos.add(ray.scale(if stage.room { 3.0 } else { 24.0 }))
     let vel = math.Vec3.ZERO
     for foe in foes {
+        if !foe.target { continue }
         let to = foe.pos.sub(f.head.pos)
         let far = std.f32.max(to.length(), 0.1)
-        let off = std.f32.acos(std.f32.clamp(to.dot(ray) / far, -1.0, 1.0)) - foe.radius * 0.6 / far
+        let reach = foe.radius * 0.6 / far
+        let toward = to.dot(ray) / far
+        // The cosine is at least 1 - x²/2. Only take an angle for creatures
+        // that could still be inside the cone, even at the edge of their wings.
+        let wide = cone + reach
+        if toward < 1.0 - 0.5 * wide * wide { continue }
+        let off = std.f32.acos(std.f32.clamp(toward, -1.0, 1.0)) - reach
         // Everything else is worth more than his cloak.
         let cost = off + (if foe.kind == .Cloak { 0.05 } else { 0.0 })
         if off > cone || cost >= best { continue }
@@ -383,20 +435,23 @@ priv fn Bow.carry(mut b: Bow, f: bxr.input.Frame, stage: Stage, at: math.Vec3, v
 
 /// Everything a draw says without a word: a ratchet that tightens, a hum under it that rises with the load,
 /// a tick when there is no more to pull, and a tremble in somebody who holds it too long.
-priv fn Bow.feel(mut b: Bow, mut w: bxr.World, snd: Sounds, before: f32, shot: Option<Shot>, dt: f32) {
+priv fn Bow.feel(mut b: Bow, mut w: bxr.World, snd: Sounds, before: f32, shot: Option<Shot>, dt: f32, instructing: bool) {
     let _ = b.twang.step(0.0, dt)
     let _ = b.kick.step(0.0, dt)
     let puller = bxr.input.other_hand(b.hand).to_u32()
-    let quiet: f32 = if b.ghost { 0.35 } else { 1.0 }
+    // Leave room for the captain on the first draw. Keep the snap of the cord itself.
+    let quiet: f32 = if b.ghost { 0.35 } else if instructing { 0.46 } else { 1.0 }
     if shot is .Some(s) {
         b.full = 0.0
         // The bow hand takes the blow, and the string hand only feels it go.
         w.haptic(b.hand.to_u32(), 0.4 + 0.6 * s.power, 40.0 + 50.0 * s.power)
         w.haptic(puller, 0.45, 22.0)
-        w.sound(snd.twang, b.pos, (0.35 + 0.55 * s.power) * quiet, 0.80 + 0.30 * s.power)
-        w.sound(bxr.abi.SND_WHOOSH, b.pos, 0.42 * s.power * quiet, 1.7 + 0.6 * s.power)
-        if s.point == .Ember { w.sound(bxr.abi.SND_WHOOSH, b.pos, 0.7 * quiet, 0.8) }
-        if s.point == .Silver { w.sound(bxr.abi.SND_CHIME, b.pos, 0.35 * quiet, 1.9) }
+        let pitch = 0.80 + 0.30 * s.power
+        snd.effect(mut w, snd.twang, b.pos, (0.30 + 0.38 * s.power) * quiet, pitch)
+        if !s.ghost { snd.effect(mut w, snd.cord, b.pos, 0.45 + 0.44 * s.power, pitch) }
+        snd.effect(mut w, bxr.abi.SND_WHOOSH, b.pos, 0.42 * s.power * quiet, 1.7 + 0.6 * s.power)
+        if s.point == .Ember { snd.effect(mut w, bxr.abi.SND_WHOOSH, b.pos, 0.7 * quiet, 0.8) }
+        if s.point == .Silver { snd.effect(mut w, bxr.abi.SND_CHIME, b.pos, 0.35 * quiet, 1.9) }
         b.notch = 0
         return
     }
@@ -409,7 +464,7 @@ priv fn Bow.feel(mut b: Bow, mut w: bxr.World, snd: Sounds, before: f32, shot: O
         let k = if harder { 1.0 } else { 0.5 }
         w.haptic(puller, (0.18 + 0.50 * load) * k, 10.0 + 8.0 * b.draw)
         w.haptic(b.hand.to_u32(), (0.08 + 0.24 * b.draw) * k, 8.0)
-        w.sound(snd.creak, b.pos, (0.20 + 0.46 * b.draw) * k * quiet, 0.72 + 0.62 * b.draw)
+        snd.effect(mut w, snd.creak, b.pos, (0.20 + 0.46 * b.draw) * k * quiet, 0.72 + 0.62 * b.draw)
     } else {
         // Between the clicks the string never quite goes quiet in the hand.
         b.hum += dt
@@ -423,12 +478,12 @@ priv fn Bow.feel(mut b: Bow, mut w: bxr.World, snd: Sounds, before: f32, shot: O
     if b.strain <= 0.0 && b.draw > 0.15 {
         // One swell follows another before it has gone, a little higher the more is on the string.
         b.strain = 0.24
-        w.sound(snd.strain, b.pos, (0.10 + 0.75 * load) * quiet, 0.8 + 0.75 * b.draw)
+        snd.effect(mut w, snd.strain, b.pos, (0.10 + 0.75 * load) * quiet, 0.8 + 0.75 * b.draw)
     }
     if b.draw >= 1.0 && before < 1.0 {
         w.haptic(puller, 0.8, 30.0)
         w.haptic(b.hand.to_u32(), 0.4, 16.0)
-        w.sound(bxr.abi.SND_CLICK, b.pos, 0.55 * quiet, 1.5)
+        snd.effect(mut w, bxr.abi.SND_CLICK, b.pos, 0.55 * quiet, 1.5)
     }
     b.full = if b.draw > 0.96 { b.full + dt } else { 0.0 }
 }
@@ -448,7 +503,8 @@ pub fn Bow.show(b: Bow, mut w: bxr.World, on: bool) {
     for e in b.marks { w.set_shown(e, on) }
 }
 
-pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye: math.Vec3, long: bool, time: f32, dt: f32) {
+pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, f: bxr.input.Frame, long: bool, time: f32, dt: f32) {
+    let eye = f.head.pos
     let p = b.parts
     let k = b.scale
     let shiver = if b.full > 0.0 { std.f32.min(0.0007 + 0.0006 * b.full, 0.0026) * std.f32.sin(time * 140.0) } else { 0.0 }
@@ -456,6 +512,19 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     b.held_at = base
     let bend = REST_BEND + 0.36 * b.draw + b.twang.value * 0.10
     let tip = tied(bend)
+    // A high shot can pull a limb through the headset's near plane. Ease the
+    // bend just enough to clear the horn, keeping the grip and string hand fixed.
+    if b.hold != .Page && bend > REST_BEND && f.views[0].proj.z_axis.z < 0.0 {
+        let near = f.views[0].proj.w_axis.z / (f.views[0].proj.z_axis.z - 1.0)
+        let forward = f.head.forward()
+        let local = b.rot.conjugate().mul_vec3(forward)
+        let depth = base.sub(eye).dot(forward) - (local.y.abs() * tip.y - local.z * tip.z) * k
+        if depth < near + 0.025 {
+            let rate = (-local.z * (tip.y - ROOT_Y) - local.y.abs() * tip.z) * k
+            bend = std.f32.max(REST_BEND, bend - (near + 0.025 - depth) / std.f32.max(0.1, rate))
+            tip = tied(bend)
+        }
+    }
     // Mid-string: on the line between the ends at rest, and in the fingers when drawn.
     let mid = math.Vec3.new(b.twang.value * 0.12, SHELF * b.draw, tied_z(REST_BEND) + PULL * b.draw - b.twang.value * 0.10)
     w.set_pos(p.grip, base)
@@ -501,16 +570,21 @@ pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, looks: Looks, stage: Stage, eye
     let from = b.mouth()
     let many = if long { BEADS } else { FEW }
     let step: f32 = if long { 0.052 } else { 0.034 }
+    // Gold marks the draw at which even a plain arrow can crack stone.
+    let hard = b.draw >= HARD
     for i in 0..BEADS {
         let on = b.drawing && seen > 0.01 && i < many
         w.set_shown(b.beads[i], on)
         if !on { continue }
-        let t = (0.045 + step * i.to_f32()) * (if stage.room { 0.5 } else { 1.0 })
+        // Perspective packs the far dots together. Keep the same first and last
+        // instants, but spend more of the dots on the near part of the arc.
+        let remaining = step * (many - 1 - i).to_f32()
+        let t = (0.045 + step * i.to_f32() / (1.0 + 9.0 * remaining)) * (if stage.room { 0.5 } else { 1.0 })
         let at = arc(from, b.launch, t, b.point.fall())
         let u = i.to_f32() / many.to_f32()
         w.set_pos(b.beads[i], at)
-        w.set_scale(b.beads[i], math.Vec3.splat(std.f32.max(at.distance(eye) * 0.0030 * (1.0 - 0.45 * u), 0.002)))
-        w.set_color(b.beads[i], bxr.rgba(1.0, 0.80, 0.66, seen * (1.0 - u) * 0.95))
+        w.set_scale(b.beads[i], math.Vec3.splat(std.f32.max(at.distance(eye) * 0.0048 * (1.0 - 0.42 * u), 0.002)))
+        w.set_color(b.beads[i], bxr.rgba(1.0, if hard { 0.46 } else { 0.80 }, if hard { 0.08 } else { 0.66 }, seen * (1.0 - u * u)))
     }
 }
 
@@ -548,7 +622,7 @@ pub fn helped(s: Shot, foes: Vec<Foe>, most: f32) -> Shot {
     let best = most
     let out = s
     for foe in foes {
-        if foe.kind == .Cloak { continue }
+        if !foe.target || foe.kind == .Cloak { continue }
         let want = solve(s.from, foe.pos, foe.vel, speed, s.point.fall())
         let off = std.f32.acos(std.f32.clamp(want.dot(was) / std.f32.max(speed, 0.01), -1.0, 1.0))
         if off < best { best = off; out.vel = want }

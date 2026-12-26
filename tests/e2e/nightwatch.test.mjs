@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { open } from './browser.mjs';
+import { open, wait } from './browser.mjs';
+import { button, drag, enter, frames, haste, press, visit } from './play-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -80,6 +81,47 @@ test('nightwatch: a thumb on a phone begins the night', async (t) => {
     await page.waitForTimeout(500);
   });
   await page.screenshot({ path: 'dist/shots/nightwatch-phone.png' });
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: the lantern respects the same lock as the button below it', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { frames: 80, viewport: { width: 1280, height: 720 } });
+  t.after(close);
+  const [x, y] = lantern(page.viewportSize());
+  for (const [arrow, which] of [[782, 1], [498, 0]]) {
+    await press(page, { x: arrow, y: 527 });
+    assert.equal((await night(page)).which, which);
+    await drag(page, { x, y }, { x, y: y + 151 });
+    await frames(page, 30);
+    const state = await night(page);
+    assert.equal(state.night, which === 0);
+    assert.equal(Boolean(state.lit), which === 0);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: a fresh build takes over a paused wave and waits for Escape', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { frames: 65 });
+  t.after(close);
+  await tool(page, 'begin', { night: 4 });
+  await until(async () => (await night(page)).time > 3.1, wait(12), () => frames(page, 6));
+  await page.keyboard.press('Escape');
+  await frames(page, 5);
+  const before = await night(page);
+  assert.ok(before.paused && before.lit === 31);
+  const carried = await page.evaluate(() => {
+    const { x } = window.app;
+    const fresh = x.constructor.of(x.module);
+    const report = fresh.resume(fresh.snapshot(), x.snapshot());
+    window.app.swap(fresh).free();
+    return report.ok;
+  });
+  assert.equal(carried, true);
+  await frames(page, 15);
+  assert.deepEqual(await night(page), before);
+  await page.keyboard.press('Escape');
+  await until(async () => (await night(page)).time > before.time + 0.1, wait(10), () => frames(page, 5));
+  assert.equal((await night(page)).paused, false);
   assert.deepEqual(errors, []);
 });
 
@@ -179,6 +221,83 @@ for (const [kind, holds] of [['controllers', 'left'], ['hands', 'left'], ['contr
     assert.deepEqual(errors, []);
   });
 }
+
+test('nightwatch: a tracked silver shot breaks stone between two full swarms', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { headset: true });
+  t.after(close);
+  await enter(page);
+  await page.evaluate(() => {
+    // Send it while only the middle flame is lit, so we know where to aim. Slow the
+    // script clock to leave just these creatures in the sky. They fly at full speed.
+    window.ask('begin', { night: 4 });
+    window.ask('pace', { rate: 0.1 });
+    window.ask('send', { what: 'stone' });
+    const { left, right } = window.headset.controllers;
+    left.position.set(-0.08, 1.45, -0.5);
+    right.position.set(-0.09, 1.40, -0.30);
+  });
+  const reach = (second) => until(async () => (await night(page)).time >= second / 10, wait(30), () => frames(page, 2));
+  await haste(page, 4);
+  await reach(9);
+  for (const from of ['left', 'right']) {
+    assert.equal(await tool(page, 'send', { what: 'swarm', from, bats: 26 }), 'On its way.');
+  }
+  await haste(page, 1);
+  for (let i = 0; i < 2; i++) {
+    await button(page, 'controllers.right', 1, 'a-button');
+    await frames(page, 3);
+    await button(page, 'controllers.right', 0, 'a-button');
+    await frames(page, 3);
+  }
+  await reach(11.5);
+  await button(page, 'controllers.right', 1);
+  await frames(page, 5);
+  await page.evaluate(() => window.headset.controllers.right.position.set(-0.11, 1.30, 0.14));
+  await reach(13.9);
+  assert.equal((await night(page)).silver, 1);
+  await button(page, 'controllers.right', 0);
+  await until(async () => (await night(page)).score >= 60, wait(5), () => frames(page, 3));
+  assert.equal((await night(page)).silver, 0);
+  // Both stone slots are free again, even if bats also scored on the way through.
+  for (const from of ['left', 'right']) assert.equal(await tool(page, 'send', { what: 'stone', from }), 'On its way.');
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: losing the only controller keeps the silver arrow for the next draw', async (t) => {
+  const { page, errors, close } = await visit('nightwatch', { headset: true });
+  t.after(close);
+  await page.evaluate(() => {
+    headset.controllers.left.connected = false;
+    headset.controllers.right.position.set(0.12, 1.45, -0.5);
+  });
+  await enter(page);
+  await tool(page, 'begin', { night: 2 });
+  const pass = async (seconds) => {
+    const end = (await night(page)).time + seconds;
+    await until(async () => (await night(page)).time >= end, wait(10), () => frames(page, 3));
+  };
+  await pass(1);
+  const press = (value, name) => button(page, 'controllers.right', value, name);
+  await press(1, 'a-button');
+  await frames(page, 3);
+  await press(0, 'a-button');
+  await press(1);
+  await pass(1);
+  await page.evaluate(() => { headset.controllers.right.connected = false; });
+  await pass(0.6);
+  assert.equal((await night(page)).silver, 1, 'no shot on tracking loss');
+  await page.evaluate(() => { headset.controllers.right.connected = true; });
+  await frames(page, 5);
+  await press(0);
+  await frames(page, 5);
+  assert.equal((await night(page)).silver, 1, 'no shot on reopening the hand');
+  await press(1);
+  await pass(1);
+  await press(0);
+  await frames(page, 5);
+  assert.equal((await night(page)).silver, 0, 'a fresh draw still fires');
+  assert.deepEqual(errors, []);
+});
 
 /** The middle brightness, out of 255, of a square 24 pixels wide round each place in a picture of the page. */
 const brightness = async (page, path, places) => {

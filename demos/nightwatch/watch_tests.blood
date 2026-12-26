@@ -1,0 +1,432 @@
+namespace nightwatch
+
+priv fn resume_watch(s: Sim) -> Sim {
+    let b = start(bxr.abi.MODE_FLAT, 0)
+    let _ = tool(mut b.g, mut b.w, "@load", keep(s.g))
+    tick(mut b)
+    b
+}
+
+test "a locked night cannot be started by shooting past its menu" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 1.2)
+    s.g.obey_menu(mut s.w, .Later)
+    assert !s.g.book.opened(s.g.night.which)
+    shoot(mut s, 0.5, 0.6, 0.0)
+    assert s.g.night.phase == .Waiting && s.g.lanterns.lit() == 0
+    assert !s.w.shown(s.g.lanterns.all[MIDDLE].hoop) && s.g.page.hint == 99
+    s.g.obey_menu(mut s.w, .Earlier)
+    shoot(mut s, 0.5, 0.6, 0.0)
+    assert s.g.night.phase == .Night
+}
+
+test "the shot that starts the watch does not mask the first miss" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    assert s.g.night.phase == .Night && s.g.night.shots == 0 && s.g.night.hits == 0
+    cursor(mut s, -0.6, 0.92, true)
+    run(mut s, 0.9)
+    cursor(mut s, -0.6, 0.92, false)
+    run(mut s, 0.15)
+    s.g.finish(mut s.w, true)
+    assert s.g.night.shots == 1 && s.g.outcome.share == 0
+}
+
+test "breaking the last seal counts one arrow towards the streak" {
+    let s = quiet_night(4)
+    assert s.g.send_swarm(16, 1, true)
+    run(mut s, 12.0)
+    assert s.g.creatures.count.left() == 3
+    s.g.night.streak = 2
+    for i in 0..3u64 {
+        aimed(mut s, s.g.creatures.count.seal_at[i], math.Vec3.Z.scale(1.2), .Plain)
+        run(mut s, 0.1)
+    }
+    assert s.g.creatures.count.left() == 0
+    assert s.g.night.hits == 3 && s.g.night.streak == 5
+    assert s.g.night.score == SEAL * 4 + COUNT * 2
+}
+
+test "suspended while the lanterns are catching, the other four still light" {
+    let s = quiet_night()
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.pause.on && b.g.lanterns.lit() == 1
+    b.g.set_paused(mut b.w, false)
+    run(mut b, 5.3)
+    assert b.g.lanterns.lit() == 5
+}
+
+test "suspended at the last chance, the remaining seconds survive" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    for i in 0..LANTERNS { s.g.lanterns.all[i].douse() }
+    run(mut s, LAST_CHANCE - 0.5)
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.night.phase == .Night && b.g.pause.on && b.g.lanterns.lit() == 0
+    assert (b.g.night.dark_for - s.g.night.dark_for).abs() < 0.002
+    b.g.set_paused(mut b.w, false)
+    run(mut b, 3.5)
+    assert b.g.night.phase == .Dark
+}
+
+test "a suspended watch keeps oil, arrow choice, accuracy and the next wave" {
+    let s = quiet_night(ENDLESS)
+    run(mut s, 3.0)
+    s.g.night.time = 93.0
+    s.g.night.came = 18
+    s.g.night.due = 96.5
+    s.g.lanterns.all[0].oil = 0
+    s.g.lanterns.all[0].douse()
+    s.g.lanterns.all[1].light = 0.368
+    s.g.lanterns.all[1].oil = 1
+    s.g.night.hits = 6
+    s.g.night.shots = 11
+    s.g.night.streak = 4
+    s.g.night.longest = 5
+    s.g.night.double = 2
+    s.g.quiver.stock = [1, 2]
+    s.g.quiver.on = .Silver
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.lanterns.all[0].spent() && b.g.lanterns.all[1].oil == 1
+    assert (b.g.lanterns.all[1].light - 0.368).abs() < 0.002
+    assert b.g.quiver.on == .Silver && b.g.quiver.stock[1] == 2
+    let n = b.g.night
+    assert n.streak == 4 && n.longest == 5 && n.double == 2 && n.shots == 11 && n.hits == 6
+    assert n.came == 18 && (n.due - 96.5).abs() < 0.02
+}
+
+test "a suspended dawn cannot reopen a night with its bonus already paid" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    s.g.finish(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.night.phase != .Night && b.g.book.opened(1)
+    assert b.g.book.best[0] == 5 * KEPT
+}
+
+test "two holdout bats cannot block all the later scripted attacks" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    assert s.g.send_swarm(1, 0, false) && s.g.send_swarm(1, 2, false)
+    s.g.night.skip_to(46.0)
+    tick(mut s)
+    s.g.night.time = 57.0
+    tick(mut s)
+    assert s.g.creatures.divers[0].doing != .Away
+    assert s.g.creatures.swarms[0].left + s.g.creatures.swarms[1].left == 13
+}
+
+test "a swarm has to reach the next lantern before it can feed on it" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    assert s.g.send_swarm(10, 0, false)
+    s.g.creatures.swarms[0].doing = .Feeding
+    s.g.creatures.swarms[0].goal = 0
+    s.g.lanterns.all[0].douse()
+    tick(mut s)
+    assert s.g.creatures.swarms[0].doing == .Coming
+    let goal = s.g.creatures.swarms[0].goal
+    assert s.g.lanterns.all[goal].light == 1.0
+}
+
+test "an arrow reaching the last enemy on the dawn frame earns its points" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    assert s.g.send_diver(1)
+    run(mut s, 2.2)
+    let at = s.g.creatures.divers[0].pos
+    aimed(mut s, at, math.Vec3.Z.scale(0.8), .Plain)
+    s.g.night.time = s.g.night.long()
+    tick(mut s)
+    assert s.g.creatures.divers[0].doing == .Away
+    assert s.g.night.phase == .Dawn && s.g.outcome.score == DIVER + KEPT * 5
+    assert s.g.book.best[0] == s.g.outcome.score
+}
+
+test "with no light at dawn the last chance runs out or a shot saves the castle" {
+    for relight in [true, false] {
+        let s = quiet_night()
+        run(mut s, 3.0)
+        for i in 0..LANTERNS { s.g.lanterns.all[i].douse() }
+        s.g.night.time = s.g.night.long()
+        s.g.night.dark_for = LAST_CHANCE - 0.2
+        tick(mut s)
+        assert s.g.night.phase == .Night && !s.g.book.opened(1)
+        if relight { aimed(mut s, s.g.lanterns.all[MIDDLE].at, math.Vec3.Z, .Plain) }
+        run(mut s, 0.5)
+        assert s.g.outcome.won == relight && s.g.book.opened(1) == relight
+        assert s.g.outcome.score == (if relight { LIGHT + KEPT } else { 0 })
+    }
+}
+
+test "a full flight of divers leaves the thief on time and one diver ready to come" {
+    let s = quiet_night(2)
+    run(mut s, 3.0)
+    for _ in 0..DIVERS { assert s.g.send_diver(0) }
+    s.g.night.skip_to(23.0)
+    tick(mut s)
+    s.g.night.time = 31.0
+    tick(mut s)
+    assert s.g.creatures.thieves[0].doing == .Coming
+    s.g.creatures.divers[0].doing = .Away
+    tick(mut s)
+    assert s.g.creatures.divers[0].doing == .Rising
+}
+
+test "the Count can form from two surviving swarms and the first Count cannot stop the second wave" {
+    let s = quiet_night(4)
+    run(mut s, 3.0)
+    for i in 0..SWARMS { assert s.g.send_swarm(2, i, false) }
+    s.g.night.skip_to(14.0)
+    run(mut s, 10.0)
+    assert s.g.creatures.count.doing != .Away
+    s.g.night.skip_to(64.0)
+    tick(mut s)
+    s.g.night.time = 77.0
+    tick(mut s)
+    assert s.g.creatures.divers[0].doing == .Rising
+    s.g.creatures.count.doing = .Away
+    tick(mut s)
+    assert s.g.creatures.swarms[0].will_turn || s.g.creatures.swarms[1].will_turn
+}
+
+test "two divers mark their own lanterns before striking together" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    for i in 0..2u64 {
+        let goal = i * 4
+        s.g.creatures.divers[i] = Diver { doing: .Hovering, goal, perch: s.g.stage.at(PLACES[goal].x, 13.0, 6.5), wait: 0.5 }
+    }
+    run(mut s, 0.3)
+    for i in 0..LANTERNS {
+        assert s.w.shown(s.g.lanterns.all[i].hoop) == (i == 0 || i == 4)
+    }
+    run(mut s, DIVE + 0.4)
+    assert s.g.lanterns.lit() == 3 && !s.g.lanterns.all[0].lit && !s.g.lanterns.all[4].lit
+    assert s.g.page.pops.live() == 2
+    for l in s.g.lanterns.all { assert !s.w.shown(l.hoop) }
+}
+
+test "a stone sweep warns the three lanterns and a full hit calls it off" {
+    let s = quiet_night(3)
+    run(mut s, 3.0)
+    s.g.creatures.stones[0].send(s.g.stage.entry(1), 1, MIDDLE)
+    s.g.creatures.stones[0].way = 0.99
+    run(mut s, 0.5)
+    for i in 0..LANTERNS {
+        assert s.w.shown(s.g.lanterns.all[i].hoop) == (i >= 1 && i <= 3)
+    }
+    aimed(mut s, s.g.creatures.stones[0].pos, math.Vec3.Z.scale(1.5), .Plain)
+    run(mut s, 0.2)
+    assert s.g.creatures.stones[0].cracks == 1
+    for l in s.g.lanterns.all { assert !s.w.shown(l.hoop) }
+}
+
+test "restarting at midnight cannot bring arrows or lit lamps along" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    aimed(mut s, s.g.lanterns.all[4].at, math.Vec3.Z.scale(3.0), .Plain)
+    s.g.set_paused(mut s.w, true)
+    s.g.obey_menu(mut s.w, .Restart)
+    run(mut s, 0.2)
+    assert s.g.lanterns.lit() == 1 && s.g.lanterns.all[MIDDLE].lit
+    assert s.g.night.score == 0 && s.g.night.hits == 0
+}
+
+test "the Count chooses when the cape rises and cannot switch lamps at the last instant" {
+    let s = quiet_night(4)
+    run(mut s, 3.0)
+    let at = s.g.stage.at(0.2, 9.6, -0.7)
+    s.g.creatures.count.send(at, at, 1, 3)
+    s.g.creatures.count.doing = .Standing
+    s.g.creatures.count.reach = 1.5
+    run(mut s, 0.2)
+    let marked: u64 = 0
+    for i in 0..LANTERNS {
+        if s.w.shown(s.g.lanterns.all[i].hoop) {
+            marked += 1
+            s.g.lanterns.all[i].douse()
+        }
+    }
+    assert marked == 1
+    run(mut s, 1.6)
+    assert s.g.lanterns.lit() == 4
+}
+
+test "a thief whose target goes out comes from where it was and warns the new lantern" {
+    let s = quiet_night(2)
+    run(mut s, 3.0)
+    s.g.creatures.thieves[0].send(s.g.stage.entry(0), 0, 0, 1.0)
+    let flight = std.f32.max(s.g.stage.entry(0).distance(s.g.lanterns.all[0].at) / 9.5, 1.6)
+    run(mut s, flight - 0.3)
+    let from = s.g.creatures.thieves[0].pos
+    for i in 0..4u64 { s.g.lanterns.all[i].douse() }
+    tick(mut s)
+    assert s.g.creatures.thieves[0].pos.distance(from) < 0.5
+    run(mut s, 0.6)
+    assert s.g.lanterns.all[4].lit && s.w.shown(s.g.lanterns.all[4].hoop)
+    run(mut s, 1.4)
+    assert s.g.creatures.thieves[0].doing == .Fleeing && !s.g.lanterns.all[4].lit
+}
+
+test "a stone already rearing cannot change targets mid stroke" {
+    let s = quiet_night(3)
+    run(mut s, 3.0)
+    s.g.creatures.stones[0].send(s.g.stage.entry(0), 0, 0)
+    s.g.creatures.stones[0].way = 0.99
+    run(mut s, 0.5)
+    let from = s.g.creatures.stones[0].pos
+    s.g.lanterns.all[0].douse()
+    tick(mut s)
+    assert s.g.creatures.stones[0].goal == 0 && s.g.creatures.stones[0].pos.distance(from) < 0.5
+    run(mut s, 2.4)
+    assert !s.g.lanterns.all[1].lit && s.g.lanterns.lit() == 3
+}
+
+test "suspending the last wave cannot clear every attacker or mend the stone" {
+    let s = quiet_night(6)
+    run(mut s, 3.0)
+    s.g.night.skip_to(140.0)
+    assert s.g.send_stone(2)
+    assert s.g.send_diver(1)
+    assert s.g.send_swarm(7, 0, false)
+    assert s.g.send_thief(2)
+    let _ = s.g.creatures.stones[0].crack(1)
+    run(mut s, 0.7)
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.creatures.swarms[0].left == 7 && b.g.creatures.swarms[0].goal == s.g.creatures.swarms[0].goal
+    assert b.g.creatures.divers[0].doing != .Away && b.g.creatures.thieves[0].doing == .Coming
+    assert b.g.creatures.stones[0].doing != .Away && b.g.creatures.stones[0].cracks == 1
+}
+
+test "three lantern warnings stay separate on a narrow phone" {
+    let s = quiet_night(3)
+    s.f.device = bxr.abi.DEVICE_PHONE
+    s.f.views[0].proj.x_axis.x = 3.6
+    run(mut s, 3.0)
+    s.g.creatures.stones[0].send(s.g.stage.entry(1), 1, MIDDLE)
+    s.g.creatures.stones[0].way = 0.999
+    run(mut s, 0.1)
+    let edge: f32 = -1.0
+    for i in 1..4u64 {
+        let l = s.g.lanterns.all[i]
+        assert s.w.shown(l.hoop)
+        let to = l.at.sub(s.g.eye)
+        let reach = s.w.scale(l.hoop).x
+        assert (to.x - reach) / -to.z > edge
+        edge = (to.x + reach) / -to.z
+    }
+}
+
+test "a suspended wave can be shot as soon as it is seen again" {
+    let s = quiet_night(4)
+    run(mut s, 3.0)
+    assert s.g.send_stone(1)
+    assert s.g.send_swarm(7, 1, true)
+    run(mut s, 5.0)
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    tick(mut b)
+    let stone = false
+    for foe in b.g.creatures.foes { if foe.kind == .Stone { stone = true } }
+    assert stone
+}
+
+test "a suspended Count keeps the seals still to break and a stolen light comes home" {
+    let s = quiet_night(6)
+    run(mut s, 3.0)
+    let at = s.g.stage.at(0.2, 9.6, -0.7)
+    s.g.creatures.count.send(at, at, 1, SEALS)
+    s.g.creatures.count.doing = .Standing
+    s.g.creatures.count.goal = 0
+    s.g.creatures.count.reach = 1.4
+    s.g.creatures.count.break_seal(1)
+    s.g.creatures.count.break_seal(4)
+    s.g.lanterns.all[4].douse()
+    s.g.creatures.thieves[1] = Thief { doing: .Homing, goal: 4, door: 2, from: at, time: 0.31 }
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    assert b.g.creatures.count.gems == SEALS && b.g.creatures.count.left() == 3
+    assert !b.g.creatures.count.seals[4] && !b.g.creatures.count.seals[1]
+    assert b.w.shown(b.g.lanterns.all[0].hoop)
+    assert !b.g.lanterns.all[4].lit
+    b.g.set_paused(mut b.w, false)
+    run(mut b, 3.0)
+    assert b.g.lanterns.all[4].lit && b.g.lanterns.all[0].lit
+    run(mut b, 1.0)
+    assert !b.g.lanterns.all[0].lit
+}
+
+test "a rescued flame on its way home counts at dawn with the others" {
+    let s = quiet_night(2)
+    run(mut s, 3.0)
+    assert s.g.send_thief(1)
+    run(mut s, 4.0)
+    assert s.g.creatures.thieves[0].doing == .Fleeing
+    aimed(mut s, s.g.creatures.thieves[0].pos, math.Vec3.Z.scale(0.8), .Plain)
+    s.g.night.time = s.g.night.long()
+    run(mut s, 1.0)
+    assert s.g.night.phase == .Dawn && s.g.outcome.lit == 5
+    assert s.g.outcome.score == THIEF + RESCUED + KEPT * 5
+}
+
+test "when two swarms feed together the lamp warns before the last second" {
+    let s = quiet_night(3)
+    run(mut s, 3.0)
+    for i in 0..SWARMS {
+        assert s.g.send_swarm(13, i, false)
+        s.g.creatures.swarms[i].doing = .Feeding
+        s.g.creatures.swarms[i].goal = MIDDLE
+    }
+    s.g.lanterns.all[MIDDLE].light = s.g.drain(13) * 4.0
+    tick(mut s)
+    assert s.w.shown(s.g.lanterns.all[MIDDLE].hoop)
+    run(mut s, 1.6)
+    assert s.g.lanterns.all[MIDDLE].lit
+    run(mut s, 0.65)
+    assert !s.g.lanterns.all[MIDDLE].lit && s.g.page.pops.live() == 1
+}
+
+test "a weak arrow ringing off stone is on target but earns no points" {
+    let s = quiet_night(3)
+    assert s.g.send_stone(1)
+    run(mut s, 5.0)
+    s.g.night.streak = 3
+    s.g.night.shots = 1
+    aimed(mut s, s.g.creatures.stones[0].pos, math.Vec3.Z.scale(2.0), .Plain, 0.7)
+    run(mut s, 0.3)
+    assert s.g.night.hits == 1 && s.g.night.score == 0 && s.g.night.streak == 3
+    assert s.g.creatures.stones[0].cracks == 0
+}
+
+test "a second handover before the first frame retains a crowded paused watch" {
+    let s = quiet_night(6)
+    run(mut s, 3.0)
+    for i in 0..SWARMS { assert s.g.send_swarm(BATS, i, false) }
+    for i in 0..DIVERS { assert s.g.send_diver(i % 3) }
+    for i in 0..THIEVES { assert s.g.send_thief(i) }
+    for i in 0..STONES { assert s.g.send_stone(i) }
+    let at = s.g.stage.at(0.2, 9.6, -0.7)
+    s.g.creatures.count.send(at, at, 1, SEALS)
+    s.g.set_paused(mut s.w, true)
+    let b = start(bxr.abi.MODE_FLAT, 0)
+    let _ = tool(mut b.g, mut b.w, "@load", keep(s.g))
+    let c = resume_watch(b)
+    assert c.g.pause.on && c.g.progress() == s.g.progress()
+}
+
+test "restoring in the dark does not roll a different target before a light returns" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    for i in 0..LANTERNS { s.g.lanterns.all[i].douse() }
+    for i in 0..DIVERS {
+        s.g.creatures.divers[i] = Diver { doing: .Hovering, goal: i, wait: 2.5, perch: s.g.stage.at(PLACES[i].x, 14.0, 7.5) }
+    }
+    s.g.set_paused(mut s.w, true)
+    let b = resume_watch(s)
+    for i in 0..DIVERS { assert b.g.creatures.divers[i].goal == i }
+}
