@@ -52,6 +52,7 @@ pub struct Game {
     pub hits: bxr.play.Impact
     sky: Sky
     ears: Ears = Ears {}
+    music: Music = Music {}
     town: Town
     doors: Doors
     looks: Looks
@@ -81,8 +82,9 @@ pub fn keep(g: Game) -> str {
     for i in 0..g.lanterns.all.len() { if g.lanterns.all[i].lit { lit += 1u32 << i.to_u32() } }
     let q = g.quiver
     let n = g.night
+    let calls = digit(g.ears.warned) + 2 * digit(g.ears.rescue)
     let progress = if n.phase == .Night { g.progress() } else { "" }
-    "{\"night\":${n.phase == .Night},\"time\":${n.time},\"score\":${n.score},\"best\":${g.book.most()},\"rate\":${n.rate},\"lit\":${lit},\"which\":${n.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.pause.on},\"book\":\"${g.book.write()}\",\"settings\":\"${g.set.write()}\",\"progress\":\"$progress\"}"
+    "{\"night\":${n.phase == .Night},\"time\":${n.time},\"score\":${n.score},\"best\":${g.book.most()},\"rate\":${n.rate},\"lit\":${lit},\"which\":${n.which},\"ember\":${q.stock[0]},\"silver\":${q.stock[1]},\"paused\":${g.pause.on},\"book\":\"${g.book.write()}\",\"settings\":\"${g.set.write()}\",\"beat\":${g.music.from},\"calls\":$calls,\"progress\":\"$progress\"}"
 }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
@@ -153,13 +155,17 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         let time = std.f32.max(bxr.live.number_arg(args, "time") ?? 0.0, 0.0)
         // A watch can be dark and a dawn can still be lit. Only the oldest saves lack a phase.
         if args.contains("\"night\":true") || (!args.contains("\"night\"") && lit != 0) {
-            g.begin(mut w)
+            g.begin(mut w, true)
             g.night.lighting = std.f32.max(2.6 - time, 0.0)
             g.night.score = (bxr.live.number_arg(args, "score") ?? 0.0).to_i64()
             g.quiver.stock = [std.num.min((bxr.live.number_arg(args, "ember") ?? 0.0).to_u32(), FULL), std.num.min((bxr.live.number_arg(args, "silver") ?? 0.0).to_u32(), FULL)]
             g.night.skip_to(time)
             for i in 0..g.lanterns.all.len() { if ((lit >> i.to_u32()) & 1) != 0 { g.lanterns.all[i].kindle() } }
             if bxr.live.text_arg(args, "progress") is .Some(row) { g.read_progress(row) }
+            let calls = std.f32.clamp(bxr.live.number_arg(args, "calls") ?? 0.0, 0.0, 3.0).to_u32()
+            g.ears.warned = (calls & 1) != 0
+            g.ears.rescue = (calls & 2) != 0 || g.night.dark_for > 0.0
+            g.music.from = std.f32.max(0.0, bxr.live.number_arg(args, "beat") ?? 0.0)
             if g.night.dark_for > 0.0 && !g.all_spent() { g.say(mut w, "Quick. Light one.") }
             if args.contains("\"paused\":true") { g.set_paused(mut w, true) }
         } else { g.menu.show_night(mut w, g.night.which, g.book) }
@@ -222,7 +228,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     if g.pause.step(dt) is .Some(n) {
         g.page.count(mut w, n)
-        w.sound(bxr.abi.SND_BEAT, g.eye.add(math.Vec3.new(0.0, 0.0, -1.5)), 0.5, if n == 0 { 1.5 } else { 1.0 })
+        g.snd.effect(mut w, bxr.abi.SND_BEAT, g.eye.add(math.Vec3.new(0.0, 0.0, -1.5)), 0.5, if n == 0 { 1.5 } else { 1.0 })
     }
 
     // What a pointer is on decides whether a press draws the bow.
@@ -251,7 +257,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     if g.quiver.step(f, hands, puller, !mine && !still, near_quiver && hands[1].select.down, dt) {
         g.bow.ready = 0.0
-        w.sound(bxr.abi.SND_CLICK, g.bow.pos, 0.6, if g.quiver.on == .Silver { 1.7 } else { 1.1 })
+        g.snd.effect(mut w, bxr.abi.SND_CLICK, g.bow.pos, 0.6, if g.quiver.on == .Silver { 1.7 } else { 1.1 })
         w.haptic(puller.to_u32(), 0.5, 26.0)
     }
     if !(mine && g.bow.draw > 0.0) || g.bow.point != g.quiver.on { g.bow.point = if g.quiver.has(g.quiver.on) { g.quiver.on } else { .Plain } }
@@ -261,7 +267,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let waiting = g.night.phase == .Waiting
     let beckon = g.settled > 1.0 && g.can_begin()
     g.town.stand(mut w, g.stage)
-    g.town.step(mut w, g.mood(), g.time, g.clock, g.night.day, g.night.dim, dt)
+    g.town.step(mut w, g.mood(), g.time, g.clock, g.night.day, g.night.dim, if still { 0.0 } else { dt })
     g.clock = bxr.anim.damp(g.clock, g.night.share(), 1.6, dt)
     g.lanterns.step(mut w, g.stage, g.eye, g.time, g.night.day, dt)
     g.pools.step(mut w, g.stage, g.lanterns, g.night.day)
@@ -281,7 +287,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.creatures.foes.push(Foe { kind: .Lantern, group: i, was: l.at, pos: l.at, target: !l.lit, radius: if l.lit { 0.16 * g.stage.size } else { 0.40 * g.stage.size } })
     }
     let had = g.bow.hand
-    let shot = g.bow.step(mut w, g.snd, f, g.tracker, hands, g.stage, g.creatures.foes, beckon, safe, g.menu.low())
+    let shot = g.bow.step(mut w, g.snd, f, g.tracker, hands, g.stage, g.creatures.foes, beckon, safe, g.menu.low(), waiting && g.ears.talking > 0.0)
     if g.bow.hand != had {
         // Whoever takes it into the other hand means it.
         g.set.bow = g.bow.hand
@@ -294,6 +300,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.strike(mut w, f)
         if g.night.phase == .Night { g.check_lights(mut w, now) }
     }
+    g.captain(mut w, f, dt)
+    g.music.step(mut w, f.beat, dt, g.night.phase, still, g.set.music, g.ears.talking > 0.0)
     g.rings(mut w, beckon && g.night.phase == .Waiting)
 
     let doors: [f32; 3] = [0.0; 3]
@@ -333,7 +341,7 @@ fn Game.set_paused(mut g: Game, mut w: bxr.World, on: bool) {
         g.pause.stop()
         g.page.count(mut w, 0)
         g.menu.open(mut w, .Pause)
-        w.sound(bxr.abi.SND_CLICK, g.eye.add(math.Vec3.new(0.0, -0.3, -0.8)), 0.5, 0.7)
+        g.snd.effect(mut w, bxr.abi.SND_CLICK, g.eye.add(math.Vec3.new(0.0, -0.3, -0.8)), 0.5, 0.7)
         return
     }
     g.menu.open(mut w, .None)
@@ -369,14 +377,17 @@ fn Game.obey_menu(mut g: Game, mut w: bxr.World, act: Act) {
             g.menu.show_night(mut w, g.night.which, g.book)
             g.menu.open(mut w, .Main)
         }
-        .LeftBow | .RightBow | .Gentle | .Line | .Calm | .Heart => {
+        .LeftBow | .RightBow | .Gentle | .Line | .Calm | .Heart | .Effects | .Music | .Voice => {
             match act {
                 .LeftBow => { g.set.bow = 0 }
                 .RightBow => { g.set.bow = 1 }
                 .Gentle => { g.set.gentle = !g.set.gentle; g.night.gentle = g.set.gentle }
                 .Line => { g.set.line = !g.set.line }
                 .Calm => { g.set.calm = !g.set.calm }
-                _ => { g.set.heart = !g.set.heart }
+                .Heart => { g.set.heart = !g.set.heart }
+                .Effects => { g.set.effects = !g.set.effects }
+                .Music => { g.set.music = !g.set.music }
+                _ => { g.set.voice = !g.set.voice }
             }
             g.use_settings()
             g.menu.show_settings(g.set)
@@ -390,6 +401,9 @@ fn Game.use_settings(mut g: Game) {
     g.bow.spent = true
     g.gore.calm = g.set.calm
     g.town.calm = g.set.calm
+    g.snd.effects = g.set.effects
+    g.town.thunder = g.set.effects
+    g.hits.volume = if g.set.effects { 1.0 } else { 0.0 }
 }
 
 /// The two that leave the bow free hang low, under the lantern that begins. The others are straight ahead.
@@ -512,15 +526,19 @@ fn Game.write_book(mut g: Game, mut w: bxr.World) {
 priv fn digit(on: bool) -> i64 { if on { 1 } else { 0 } }
 
 priv fn Settings.write(s: Settings) -> str {
-    listed([s.bow.to_i64(), digit(s.gentle), digit(s.line), digit(s.calm), digit(s.heart)])
+    listed([s.bow.to_i64(), digit(s.gentle), digit(s.line), digit(s.calm), digit(s.heart), digit(s.effects), digit(s.music), digit(s.voice)])
 }
 
 fn Game.write_settings(mut g: Game, mut w: bxr.World) { w.save("settings", g.set.write()) }
 
 priv fn Game.read_settings(mut g: Game, s: str) {
-    let v: [i64; 5] = [0; 5]
-    if numbers(s, mut v) == 5 {
-        g.set = Settings { bow: std.num.min(v[0], 1).to_u64(), gentle: v[1] != 0, line: v[2] != 0, calm: v[3] != 0, heart: v[4] != 0 }
+    // The first five choices predate the recording. Keep every one when adding the three switches.
+    let v: [i64; 8] = [1; 8]
+    if numbers(s, mut v) >= 5 {
+        g.set = Settings {
+            bow: std.num.min(v[0], 1).to_u64(), gentle: v[1] != 0, line: v[2] != 0, calm: v[3] != 0, heart: v[4] != 0
+            effects: v[5] != 0, music: v[6] != 0, voice: v[7] != 0
+        }
         g.night.gentle = g.set.gentle
         g.use_settings()
     }

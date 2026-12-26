@@ -1,5 +1,5 @@
-// Makes the sounds the engine doesn't have (a bow, wings, voices, a bell, something wet) and writes them into
-// sounds.blood as data URLs, so the module needs no files beside it: node demos/nightwatch/sounds.mjs
+// Makes the short sounds that travel inside the game, alongside the recorded cues in sounds/.
+// node demos/nightwatch/sounds.mjs
 import { modes, noise, RATE, thump } from '../../host/audio/dsp.js';
 import { bakeText, voice } from '../../tools/sounds.mjs';
 
@@ -128,8 +128,27 @@ const SOUNDS = {
   },
 };
 
+// The two pieces of music play through World.song. Only short one-shots are loaded here.
+const recordings = ['middle', 'cord', 'wick', 'gargoyle', 'stone', 'quick', 'every', 'castle'];
+
 bakeText(import.meta.url, 'nightwatch', SOUNDS, {
   carry: true,
-  after: (names) => `\n/// The sounds this game brings with it. The engine's own are in \`bxr.abi\`.\n@derive(Copy)\npub struct Sounds {\n${names.map((n) => `    pub ${n.toLowerCase()}: u32`).join('\n')}\n}\n`
-    + `\npub fn Sounds.new(mut w: bxr.World) -> Sounds {\n    Sounds {\n${names.map((n) => `        ${n.toLowerCase()}: w.load_sound(${n})`).join('\n')}\n    }\n}\n`,
+  after(names) {
+    const clips = names.map((n) => [n.toLowerCase(), n]);
+    for (const name of recordings) clips.push([name, `"sounds/nightwatch-${name}.mp3"`]);
+    return `
+/// The sounds this game brings with it. The engine's own are in \`bxr.abi\`.
+@derive(Copy)
+pub struct Sounds {
+    pub effects: bool = true
+${clips.map(([id]) => `    pub ${id}: u32`).join('\n')}
+}
+
+pub fn Sounds.new(mut w: bxr.World) -> Sounds {
+    Sounds {
+${clips.map(([id, source]) => `        ${id}: w.load_sound(${source})`).join('\n')}
+    }
+}
+`;
+  },
 });

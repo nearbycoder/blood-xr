@@ -1,0 +1,277 @@
+/// The audio events the player actually sends to the host.
+namespace nightwatch
+
+priv fn count_events(s: Sim, kind: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        if s.s.events[i * bxr.abi.EVENT_STRIDE] == kind { n += 1 }
+    }
+    n
+}
+
+priv fn plays(s: Sim, id: u32) -> u32 { s.s.heard(bxr.abi.EVENT_SOUND, id) }
+
+priv fn song(s: Sim, file: str, from: f32 = 0.0) {
+    assert count_events(s, bxr.abi.EVENT_SONG) == 1
+    for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let k = i * bxr.abi.EVENT_STRIDE
+        if s.s.events[k] != bxr.abi.EVENT_SONG { continue }
+        let path: [u8; 64] = [0; 64]
+        let expected: [u8] = file
+        assert s.w.copy_text(s.s.events[k + 1], mut path).to_u64() == expected.len()
+        for j in 0..expected.len() { assert path[j] == expected[j] }
+        assert f32.from_bits(s.s.events[k + 2]) == 60.0
+        assert (f32.from_bits(s.s.events[k + 5]) - from).abs() < 0.001
+    }
+}
+
+test "audio follows the archer's first draw, never the idle bow" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    for _ in 0..480u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.middle) == 0 && plays(s, s.g.snd.cord) == 0
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0
+    }
+    cursor(mut s, 0.015, 0.055, true)
+    tick(mut s)
+    assert plays(s, s.g.snd.middle) == 1
+    cursor(mut s, 0.015, -0.36, true)
+    run(mut s, 0.55)
+    cursor(mut s, 0.015, -0.36, false)
+    tick(mut s)
+    assert plays(s, s.g.snd.cord) == 1
+    let flames: u32 = 0
+    let music: u32 = 0
+    for _ in 0..196u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.middle) == 0 && plays(s, s.g.snd.cord) == 0
+        flames += plays(s, s.g.snd.wick)
+        music += count_events(s, bxr.abi.EVENT_SONG)
+    }
+    assert s.g.lanterns.lit() == LANTERNS && flames == 5 && music == 1
+}
+
+test "audio waits for a finger to lift and offers help after a tap" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    s.f.device = bxr.abi.DEVICE_PHONE
+    run(mut s, 1.4)
+    cursor(mut s, 0.0, 0.1, true)
+    tick(mut s)
+    assert plays(s, s.g.snd.middle) == 0
+    cursor(mut s, 0.0, 0.1, false)
+    let hints: u32 = 0
+    for _ in 0..84u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.cord) == 0
+        hints += plays(s, s.g.snd.middle)
+    }
+    assert hints == 1 && s.g.night.phase == .Waiting
+}
+
+test "audio keeps an early lantern from catching twice" {
+    let s = quiet_night()
+    s.g.kindle(mut s.w, 0, 1.0)
+    let flames: u32 = 0
+    for _ in 0..200u64 {
+        tick(mut s)
+        flames += plays(s, s.g.snd.wick)
+    }
+    assert s.g.lanterns.lit() == LANTERNS && flames == 4
+}
+
+test "audio warns of stone once but its wing beats keep their side" {
+    let s = quiet_night()
+    s.f.beat = 0.1
+    assert s.g.send_stone(0)
+    let calls: u32 = 0
+    let strokes: u32 = 0
+    let levels: u32 = 0
+    for _ in 0..206u64 {
+        tick(mut s)
+        for i in 0..s.s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = i * bxr.abi.EVENT_STRIDE
+            if s.s.events[k] == bxr.abi.EVENT_VOLUME {
+                let gain = f32.from_bits(s.s.events[k + 1])
+                assert if levels == 0 { gain < 0.16 } else { gain > 0.25 }
+                levels += 1
+            }
+            if s.s.events[k] != bxr.abi.EVENT_SOUND { continue }
+            let id = s.s.events[k + 1]
+            if id == s.g.snd.stone {
+                strokes += 1
+                assert f32.from_bits(s.s.events[k + 4]) < -0.5
+                assert f32.from_bits(s.s.events[k + 7]) > FAR
+            }
+            if id == s.g.snd.gargoyle {
+                calls += 1
+                assert f32.from_bits(s.s.events[k + 4]).is_nan()
+                assert s.g.page.said && s.g.page.line.letters(s.w) > 0
+            }
+        }
+    }
+    assert calls == 1 && strokes == 3 && levels == 2
+    assert s.g.send_stone(2)
+    for _ in 0..96u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.gargoyle) == 0
+    }
+}
+
+test "audio does not announce a gargoyle shattered on the warning frame" {
+    let s = quiet_night(3)
+    assert s.g.send_stone(1)
+    run(mut s, 0.49)
+    let target = s.g.creatures.stones[0].pos
+    aimed(mut s, target, math.Vec3.Z.scale(0.8), .Silver)
+    tick(mut s)
+    assert s.g.creatures.stones[0].doing == .Away
+    assert plays(s, s.g.snd.gargoyle) == 0 && !s.g.ears.warned
+}
+
+test "audio never queues a muted invitation for later" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 1.2)
+    s.f.choices.volume = 0.0
+    cursor(mut s, 0.015, 0.055, true)
+    tick(mut s)
+    assert s.g.ears.invited && plays(s, s.g.snd.middle) == 0
+    s.f.choices.volume = 1.0
+    for _ in 0..72u64 {
+        tick(mut s)
+        assert s.g.ears.talking == 0.0 && plays(s, s.g.snd.middle) == 0
+    }
+}
+
+test "audio gives the last flame priority and waits for the rescue call to end before dawn" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    assert s.g.send_stone(1)
+    s.g.creatures.stones[0].time = 0.5
+    for i in 0..LANTERNS { s.g.lanterns.all[i].douse() }
+    s.g.night.time = s.g.night.long()
+    tick(mut s)
+    assert plays(s, s.g.snd.gargoyle) == 0 && plays(s, s.g.snd.quick) == 1
+    assert s.g.page.said && s.g.night.phase == .Night
+    let at = s.g.lanterns.all[MIDDLE].at
+    aimed(mut s, at, math.Vec3.Z.scale(0.6), .Plain)
+    tick(mut s)
+    assert s.g.night.phase == .Dawn && plays(s, s.g.snd.wick) == 1
+    song(s, "sounds/nightwatch-dawn.mp3")
+    let dawn: u32 = 0
+    for _ in 0..260u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.quick) == 0 && plays(s, s.g.snd.every) == 0
+        if plays(s, s.g.snd.castle) > 0 {
+            assert s.g.night.time > 1.4 && s.g.page.said
+            dawn += 1
+        }
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0
+    }
+    assert dawn == 1
+}
+
+test "audio never offers a relight without oil or celebrates a loss" {
+    let s = quiet_night(ENDLESS)
+    s.f.beat = 0.1
+    run(mut s, 2.9)
+    for i in 0..LANTERNS {
+        s.g.lanterns.all[i].douse()
+        s.g.lanterns.all[i].oil = 0
+    }
+    let stopped: u32 = 0
+    for _ in 0..172u64 {
+        tick(mut s)
+        assert plays(s, s.g.snd.quick) + plays(s, s.g.snd.every) + plays(s, s.g.snd.castle) == 0
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0
+        stopped += s.s.heard(bxr.abi.EVENT_MUSIC, 0)
+    }
+    assert s.g.night.phase == .Dark && stopped == 1
+    s.g.start(mut s.w)
+    tick(mut s)
+    song(s, "sounds/nightwatch-watch.mp3")
+}
+
+test "audio carries a paused bar and spent warnings through a live handoff" {
+    let s = quiet_night()
+    s.f.beat = 14.25
+    s.g.ears.warned = true
+    s.g.ears.rescue = true
+    s.g.set_paused(mut s.w, true)
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 1
+    let b = start(bxr.abi.MODE_FLAT, 0)
+    assert tool(mut b.g, mut b.w, "@load", keep(s.g)) == "loaded"
+    tick(mut b)
+    assert b.g.pause.on && b.g.ears.warned && b.g.ears.rescue
+    assert count_events(b, bxr.abi.EVENT_SONG) == 0 && plays(b, b.g.snd.bell) == 0
+    b.g.set_paused(mut b.w, false)
+    while b.g.pause.still() {
+        tick(mut b)
+        if b.g.pause.still() { assert count_events(b, bxr.abi.EVENT_SONG) == 0 }
+    }
+    song(b, "sounds/nightwatch-watch.mp3", 14.25)
+    b.f.beat = 15.0
+    tick(mut b)
+    assert count_events(b, bxr.abi.EVENT_SONG) == 0
+    b.g.start(mut b.w)
+    tick(mut b)
+    song(b, "sounds/nightwatch-watch.mp3")
+    assert !b.g.ears.warned && !b.g.ears.rescue
+}
+
+test "audio loops by the beat, ignores loading frames and cancels a late song once" {
+    let s = quiet_night()
+    s.f.beat = 39.5
+    tick(mut s)
+    assert count_events(s, bxr.abi.EVENT_SONG) == 0
+    s.f.beat = 39.94
+    tick(mut s)
+    song(s, "sounds/nightwatch-watch.mp3")
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    assert count_events(s, bxr.abi.EVENT_SONG) == 0
+    s.f.beat = 39.8
+    tick(mut s)
+    s.f.beat = bxr.abi.NO_BEAT
+    tick(mut s)
+    song(s, "sounds/nightwatch-watch.mp3")
+    let stopped: u32 = 0
+    for _ in 0..340u64 {
+        tick(mut s)
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0
+        stopped += s.s.heard(bxr.abi.EVENT_MUSIC, 0)
+    }
+    assert stopped == 1
+    s.g.set_paused(mut s.w, true)
+    tick(mut s)
+    assert s.s.heard(bxr.abi.EVENT_MUSIC, 0) == 0
+}
+
+test "audio switches keep old choices, preserve haptics and never hide a muted warning" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    s.w.restore("settings", "1,0,1,0,0")
+    run(mut s, 0.6)
+    assert s.g.set.bow == 1 && s.g.set.line && !s.g.set.heart
+    assert s.g.set.music && s.g.set.voice && s.g.set.effects
+    for act in [Act.Music, .Voice, .Effects] { s.g.obey_menu(mut s.w, act) }
+    assert (s.w.saved("settings") ?? "") == "1,0,1,0,0,0,0,0"
+    s.g.start(mut s.w)
+    assert s.g.send_stone(0)
+    s.g.felt(mut s.w, 1.0)
+    tick(mut s)
+    assert count_events(s, bxr.abi.EVENT_HAPTIC) > 0
+    for _ in 0..85u64 {
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0 && count_events(s, bxr.abi.EVENT_SOUND) == 0
+        tick(mut s)
+    }
+    assert s.g.ears.warned && s.g.page.said && s.g.page.line.letters(s.w) > 0
+    s.g.obey_menu(mut s.w, .Voice)
+    s.g.finish(mut s.w, true)
+    let dawn: u32 = 0
+    for _ in 0..90u64 {
+        tick(mut s)
+        dawn += plays(s, s.g.snd.castle)
+        assert count_events(s, bxr.abi.EVENT_SONG) == 0
+    }
+    assert dawn == 1
+}
