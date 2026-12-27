@@ -18,6 +18,7 @@ import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import * as abi from '../host/abi.js';
 import { Experience } from '../host/core.js';
+import { HERE } from './apart.mjs';
 import { toolEnv } from './build.mjs';
 import { withoutLive } from './live/publish.mjs';
 
@@ -121,7 +122,7 @@ pub fn bxr_allocs() -> u64 { std.perf.heap_allocs() }
 /** Builds `name` in the checkout at `at`, once as it is and once able to count its allocations. */
 function buildAt(at, name) {
   const wasm = (folder, out) => {
-    execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', out],
+    execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...HERE, '-o', out],
       { cwd: at, env: toolEnv(), stdio: ['ignore', 'ignore', 'inherit'] });
     return readFileSync(join(at, out));
   };

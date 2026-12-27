@@ -156,7 +156,7 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   const apart = !publish && folderOf(name).startsWith(`${OWN}/`) ? await (await import('./apart.mjs')).stage(root, name) : null;
   const { ok, text } = publish
     ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...(edit ? ['--edit'] : []), ...names])
-    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh], apart?.cwd).finally(() => apart?.done());
+    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, ...(apart?.here ?? []), '-o', fresh], apart?.cwd).finally(() => apart?.done());
   const ms = () => Math.round(performance.now() - started);
   if (!ok) rmSync(fresh, { force: true });
   // Under a compiler error, publish.mjs adds where in itself it stopped.

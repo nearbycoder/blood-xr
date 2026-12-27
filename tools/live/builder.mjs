@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, renameSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { stage } from '../apart.mjs';
+import { HERE, stage } from '../apart.mjs';
 import { OWN, folderOf, readable, toolEnv } from '../build.mjs';
 import { lower } from './agents/process.mjs';
 import { newest } from './early.mjs';
@@ -179,7 +179,7 @@ export class Builder {
   /** Compiles `folder` into `file`: `{ code, text }`. */
   async #build(folder, file, cwd = this.#root, stopping = null) {
     // --symbols keeps function names, so a trap names the function it happened in.
-    const args = ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
+    const args = ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', ...(cwd === this.#root ? [] : HERE), '-o', file];
     let result;
     for (let i = 0; i < (stopping ? 1 : TRIES); i++) {
       result = await this.#blood(args, cwd, stopping);

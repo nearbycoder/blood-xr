@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { HERE } from '../../tools/apart.mjs';
 import { copy, followGuide, lacking, run } from './tools-kit.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -12,11 +13,11 @@ test('the guide works, one step at a time', { skip: lacking && `needs ${lacking}
   let steps = 0;
   followGuide(dir, (heading) => {
     steps++;
-    const checked = run(dir, 'blood', 'check', 'demos/basket');
+    const checked = run(dir, 'blood', 'check', 'demos/basket', ...HERE);
     assert.equal(checked.code, 0, `after "${heading}"\n${checked.text}`);
   });
   assert.equal(steps, 5, 'steps with code');
-  const tested = run(dir, 'blood', 'test', 'demos/basket');
+  const tested = run(dir, 'blood', 'test', 'demos/basket', ...HERE);
   assert.equal(tested.code, 0, tested.text);
   assert.match(tested.text, /passed=2 failed=0/);
   const built = run(dir, 'node', 'tools/build.mjs', 'basket', '--publish');

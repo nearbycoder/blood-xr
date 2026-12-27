@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { HERE } from '../tools/apart.mjs';
 import { toolEnv } from '../tools/build.mjs';
 import { withoutLive } from '../tools/live/publish.mjs';
 import { moment } from '../tools/perf.mjs';
@@ -52,7 +53,7 @@ function prepare() {
 export function buildWasm(name) {
   prepare();
   const wasm = join(out, `${name}.wasm`);
-  run('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', wasm], { cwd: sources(name), env: toolEnv() });
+  run('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...HERE, '-o', wasm], { cwd: sources(name), env: toolEnv() });
   return wasm;
 }
 
@@ -60,7 +61,7 @@ export function buildHere(name) {
   prepare();
   const library = join(out, `lib${name}.${process.platform === 'darwin' ? 'dylib' : 'so'}`);
   const host = join(out, 'bxr_host');
-  run('blood', ['build', `demos/${name}`, '--emit', 'cdylib', '-o', library], { cwd: sources(name), env: toolEnv() });
+  run('blood', ['build', `demos/${name}`, '--emit', 'cdylib', ...HERE, '-o', library], { cwd: sources(name), env: toolEnv() });
   run('cc', [...WARNINGS, `-I${out}`, join(root, 'native/host.c'), '-o', host, ...(process.platform === 'linux' ? ['-ldl'] : [])]);
   return { library, host };
 }
@@ -73,7 +74,7 @@ export function buildAndroid(name) {
   const bin = join(ndk, 'toolchains/llvm/prebuilt', platform, 'bin');
   const clang = join(bin, 'clang');
   const library = join(out, `lib${name}.android.so`);
-  run('blood', ['build', `demos/${name}`, '--target', 'android-arm64', '--emit', 'cdylib', '-o', library], {
+  run('blood', ['build', `demos/${name}`, '--target', 'android-arm64', '--emit', 'cdylib', ...HERE, '-o', library], {
     cwd: sources(name),
     env: { ...toolEnv(), BLOOD_CC: join(root, 'native/cc-android.sh'), BXR_NDK_CLANG: clang },
   });

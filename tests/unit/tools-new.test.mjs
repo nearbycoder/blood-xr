@@ -7,6 +7,7 @@ import * as abi from '../../host/abi.js';
 import { Experience } from '../../host/core.js';
 import { sizes } from '../../tools/build.mjs';
 import { refuse, register, templates } from '../../tools/new.mjs';
+import { HERE } from '../../tools/apart.mjs';
 import { copy, lacking, run } from './tools-kit.mjs';
 
 test('names that would break something are refused, with a reason', () => {
@@ -35,7 +36,7 @@ test('every template makes an experience that passes its tests, builds and runs'
     for (const file of readdirSync(join(dir, 'demos', `my-${template}`))) {
       assert.doesNotMatch(readFileSync(join(dir, 'demos', `my-${template}`, file), 'utf8'), /\{\{|namespace template|"template"/, file);
     }
-    const tested = run(dir, 'blood', 'test', `demos/my-${template}`);
+    const tested = run(dir, 'blood', 'test', `demos/my-${template}`, ...HERE);
     assert.equal(tested.code, 0, tested.text);
   }
   assert.notEqual(run(dir, 'node', 'tools/new.mjs', 'my-game').code, 0, 'a name is used once');

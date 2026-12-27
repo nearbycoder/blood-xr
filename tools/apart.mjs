@@ -83,6 +83,12 @@ async function turn(at) {
   }
 }
 
+/**
+ * For `blood` in a workspace that isn't the project's own: what it remembers stays in that folder and goes away with
+ * it. By itself it would keep that among the person's caches, a hundred megabytes for each folder there ever was.
+ */
+export const HERE = ['--db', '.blood'];
+
 const looked = new Set();
 /** Once for each start of a server: what the compiler remembers only ever grows. */
 async function tidy(at) {
@@ -93,9 +99,9 @@ async function tidy(at) {
 }
 
 /**
- * Gets the world `name` ready to be built. Resolves to `{ cwd, folder, source, done }`: where to run `blood` and
- * on what, the folder with exactly what will be compiled, and what to call afterwards. `source` is where its code
- * is, when it isn't in worlds/.
+ * Gets the world `name` ready to be built. Resolves to `{ cwd, here, folder, source, done }`: where to run
+ * `blood`, with which options and on what, the folder with exactly what will be compiled, and what to call
+ * afterwards. `source` is where its code is, when it isn't in worlds/.
  */
 export async function stage(root, name, { source } = {}) {
   const at = join(root, 'dist', 'own'), home = join(root, folderOf(name, root)), from = source ?? home, folder = `${OWN}/${name}`;
@@ -114,7 +120,7 @@ export async function stage(root, name, { source } = {}) {
     for (const other of readdirSync(join(at, OWN))) if (other !== name && !existsSync(join(root, OWN, other))) rmSync(join(at, OWN, other), { recursive: true, force: true });
     write(join(at, 'workspace.blood'), workspaceWith(root, folder));
     write(join(at, 'package.lock'), readFileSync(join(root, 'package.lock'), 'utf8'));
-    return { cwd: at, folder, source: join(at, folder), done };
+    return { cwd: at, here: HERE, folder, source: join(at, folder), done };
   } catch (e) { done(); throw e; }
 }
 

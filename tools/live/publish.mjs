@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { workspaceWith } from '../apart.mjs';
+import { HERE, workspaceWith } from '../apart.mjs';
 import { folderOf, MENU, OWN, toolEnv } from '../build.mjs';
 import { byFunction, byPackage, changed, contents, strays } from '../wasm.mjs';
 
@@ -64,7 +64,7 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
       }
     }
     mkdirSync(join(root, 'dist'), { recursive: true });
-    execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', resolve(out)], {
+    execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), ...HERE, '-o', resolve(out)], {
       cwd: work, env: toolEnv(), stdio: ['ignore', 'inherit', 'inherit'],
     });
     return { out, bytes: statSync(out).size };
