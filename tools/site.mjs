@@ -86,6 +86,16 @@ const card = (w, up, first) => `<article class="world${first ? ' first' : ''}" i
           </div>
         </article>`;
 
+/** Games made with the engine that live in repositories of their own, each at the address its name gives it. */
+export const allGames = () => JSON.parse(readFileSync(join(root, 'site/games.json'), 'utf8'));
+const THEIRS = 'nearbycoder';
+
+const game = (g, up) => `<li>
+            <a class="game" href="https://${THEIRS}.github.io/${g.id}/"><img src="${up}site/posters/games/${g.id}.webp" width="800" height="500" alt="" loading="lazy" decoding="async"><b>${text(g.name)}</b></a>
+            <p>${text(g.line)}</p>
+            <a href="https://github.com/${THEIRS}/${g.id}">Its code<span class="unseen">, ${text(g.name)}</span></a>
+          </li>`;
+
 /** What goes between `<!-- name -->` and `<!-- /name -->`. `up` leads from the page to the root. */
 export const parts = {
   /** The world behind the front page: the first that is fit to be seen that way. */
@@ -118,6 +128,7 @@ export const parts = {
         </div>` : '';
     }).join('\n        ');
   },
+  games: (worlds, up) => allGames().map((g) => game(g, up)).join('\n          '),
   /** All of them, a part of the page for each group. */
   worlds(worlds, up) {
     return Object.entries(GROUPS).map(([group, [name, says]]) => {
@@ -187,7 +198,7 @@ export async function assemble({ keep = false } = {}) {
   copy('assets/brand');
   copy('assets/font', (path) => !/\.(ttf|md)$/.test(path));
   copy('LICENSE');
-  copy('site', (path) => !/\.html$|worlds\.json$/.test(path) && !PAGES.includes(path.slice('site/'.length)));
+  copy('site', (path) => !/\.html$|(worlds|games)\.json$/.test(path) && !PAGES.includes(path.slice('site/'.length)));
   for (const w of worlds) {
     copy(`demos/${w.id}`, (path) => !/\.(blood|mjs|lock|md|py)$|\/bake$|\/look\.html$/.test(path));
   }

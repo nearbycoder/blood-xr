@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
-import { allWorlds, assemble, serveSite } from '../../tools/site.mjs';
+import { allGames, allWorlds, assemble, serveSite } from '../../tools/site.mjs';
 import { drawn, open, wait } from './browser.mjs';
 import { inside, travel } from './menu-kit.mjs';
 
@@ -97,6 +97,17 @@ test('all worlds are laid out by what one comes for, and each can be found from 
   // The front page shows a few of them large, and none twice.
   const few = ids(page(''));
   assert.ok(few.length === 5 && new Set(few).size === 5, few.join());
+});
+
+test('every game with a site of its own is on both pages, with its picture, its site and its code', () => {
+  const games = allGames();
+  assert.ok(games.length);
+  for (const [path, up] of [['', ''], ['demos', '../']]) {
+    const [, list] = page(path).match(/<ul class="games">([^]*?)<\/ul>/);
+    assert.deepEqual([...list.matchAll(/<a class="game" href="([^"]+)"><img src="([^"]+)"/g)].map((m) => [m[1], m[2]]),
+      games.map(({ id }) => [`https://nearbycoder.github.io/${id}/`, `${up}site/posters/games/${id}.webp`]), path);
+    for (const { id, name, line } of games) assert.ok(list.includes(`https://github.com/nearbycoder/${id}"`) && list.includes(`<b>${name}</b>`) && list.includes(line), id);
+  }
 });
 
 test('saved gameplay posters have an action description and two decodable sizes', async (t) => {
