@@ -53,6 +53,14 @@ prints a package's signatures.
   needs a `workspace.blood` and a copy of `engine/`.
 - Pass arrays read in a hot loop as parameters of their own. Reached through a struct, the compiler
   reloads them each time round, which cost culling 10%.
+- Since 0.0.24 the same happens to a small array lent to a function whose loop writes to other slices. Copy it into a
+  local first, as `cull_as` does: without that, 10,000 things took a quarter longer.
+- For `lerp`, `length` and `distance` use `bxr.geo.between`, `between2`, `blend`, `span` and `apart`. Those in `math`
+  work in 64 bits since 0.0.24, and are copied into every place that calls them.
+- A slice from `slice_mut` stays borrowed while a closure has it. Lend `mut v[..]` instead.
+- A build outside the checkout, or many at a time, gets a compiler cache of its own: `--db .blood`.
+- A test that races or flies one chaotic run can turn on the last bit of a sum, so another compiler may flip it. Run it
+  from many starts on both before you touch the game or the test.
 - `std.f32.max` and `min` branch for NaN. In a hot loop write `if a > b { a } else { b }`.
 - `sort_unstable` on `u64` adds about 30 KB of wasm, and `str.split` 13 KB.
 - What is called in many places is copied into each of them. `@inline(never)` on such a function, and a table in
