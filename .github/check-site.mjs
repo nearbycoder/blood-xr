@@ -11,6 +11,8 @@
 //   - the scripts that send it anything (host/edit), and those that keep somebody's own worlds
 //     (host/worlds), have no ear for the network, another window, another site or the page's address, and
 //     never run text as code. No other script calls the first
+//   - no world is larger than tools/limits.mjs lets it be. Visitors download these very files, and the tests
+//     only ever weigh those that a Mac builds
 //
 // docs/CHANGING.md says why this is enough. The site has to work both at the top of its own domain and in
 // a folder of github.io, so whatever it loads is named by a relative path. The few places that need a
@@ -18,6 +20,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tooLarge } from '../tools/limits.mjs';
 
 const home = new URL(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).homepage);
 
@@ -146,9 +149,10 @@ export function checkSite(folder) {
         if (!edit) worlds++;
         const other = edit ? file.replace(/\.edit\.wasm$/, '.wasm') : file.replace(/\.wasm$/, '.edit.wasm');
         if (!existsSync(other)) found.push(`has no ${basename(other)} beside it`);
+        found.push(tooLarge(basename(file, edit ? '.edit.wasm' : '.wasm'), size, edit));
       }
     }
-    problems.push(...found.map((p) => `${relative(folder, file)} ${p}`));
+    problems.push(...found.filter(Boolean).map((p) => `${relative(folder, file)} ${p}`));
   }
   if (!pages) problems.push('there are no pages');
   if (!worlds) problems.push('there are no experiences');

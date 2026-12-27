@@ -1,11 +1,13 @@
 // What people download: every demo built for publishing, without the exports that let an agent in.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { checkPage, checkScript, checkSite, checkWasm } from '../../.github/check-site.mjs';
+import { limit, tooLarge } from '../../tools/limits.mjs';
 import { publish } from '../../tools/live/publish.mjs';
 
 mkdirSync('dist/published', { recursive: true });
@@ -16,20 +18,10 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       const { out, bytes } = publish(name, `dist/published/${name}${edit ? '.edit' : ''}.wasm`, { edit });
       const wasm = readFileSync(out);
       assert.deepEqual(checkWasm(wasm, { edit }), []);
-      // The largest today is atrium: 820 KB, and 1664 KB to change, of which 76 KB is for rules without code. Packing a running world for the
-      // build that can be changed takes 38 KB of each. Look at what brought in the rest.
-      // The playground carries a builder of anything, its physics and what is ready-made, with hands and legs that walk.
-      // Crusher was 811 KB before it had a word in it. The font and its layout are about 32 KB of what its shift added.
-      // Tearing parts off, nine wrecks, orders and a mill that chews took it to 877 KB.
-      // Graveshift has guns and a horde in it, Brickyard its bricks, their physics and eight plans, Red Line nine scenes.
-      // Nightwatch is seven nights and an endless one, with skies, enemies, arrows and a menu: 1029 KB, where one night was 743.
-      // Apothecary has 38 wonders that each do something to the whole room, and is nearly all code.
-      // Nine Pints is nine holes with a shape and a rule of its own each: 1095 KB, and 1815 KB to change.
-      // Dry Fire has the works, parts and sounds of twelve guns.
-      const most = { playground: [1856, 2464], crusher: [912, 1744], nightwatch: [1056, 1808], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
+      const most = limit(name, edit) * 1024;
       const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
-      t.diagnostic(`${name}: ${kb(bytes)}, ${kb(gzipSync(wasm).length)} gzipped, ${kb(most[+edit] * 1024 - bytes)} of room left under ${most[+edit]} KB`);
-      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes. \`node tools/live/publish.mjs ${name}${edit ? ' --edit' : ''} --symbols\` says what they are`);
+      t.diagnostic(`${name}: ${kb(bytes)}, ${kb(gzipSync(wasm).length)} gzipped, ${kb(most - bytes)} of room left under ${limit(name, edit)} KB`);
+      assert.equal(tooLarge(name, bytes, edit), '');
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });
@@ -59,6 +51,37 @@ test('the check notices what must not be published', () => {
     writeFileSync(join(site, 'own.json'), '{}');
     assert.equal(checkSite(site).problems.filter((p) => p.includes('belongs to the voices')).length, 5);
     assert.ok(checkSite(site).problems.some((p) => p.startsWith('own.json says that this folder is somebody\'s own world')));
+  } finally { rmSync(site, { recursive: true, force: true }); }
+});
+
+test('the check stops a site with a world over its limit, and says which, how large and what it may be', () => {
+  const site = mkdtempSync(join(tmpdir(), 'bxr-site-'));
+  try {
+    mkdirSync(join(site, 'dist'));
+    writeFileSync(join(site, 'index.html'), '<!doctype html>');
+    const hello = [false, true].map((edit) => readFileSync(publish('hello', `dist/published/limit${edit ? '.edit' : ''}.wasm`, { edit }).out));
+    // A section of its own, which browsers skip, fills a real build up to a size.
+    const put = (id, edit, size) => {
+      const wasm = hello[Number(edit)];
+      const left = size - wasm.length - 6; // a zero, five bytes of length, and what they count
+      const length = Buffer.from([0, 7, 14, 21, 28].map((bits, i) => ((left >> bits) & 127) | (i < 4 ? 128 : 0)));
+      writeFileSync(join(site, 'dist', `${id}${edit ? '.edit' : ''}.wasm`), Buffer.concat([wasm, Buffer.from([0]), length, Buffer.alloc(left)]));
+    };
+    const say = () => spawnSync(process.execPath, ['.github/check-site.mjs', site], { encoding: 'utf8' });
+    for (const [id, visitor, changed] of [['crusher', 912, 1744], ['hello', 832, 1696]]) {
+      put(id, false, visitor * 1024 - 1);
+      put(id, true, changed * 1024 - 1);
+      assert.deepEqual(checkSite(site).problems, []);
+      assert.equal(say().status, 0);
+      put(id, false, visitor * 1024);
+      put(id, true, changed * 1024 + 512);
+      const { status, stderr } = say();
+      assert.equal(status, 1);
+      assert.match(stderr, new RegExp(`dist/${id}\\.wasm is ${visitor}\\.0 KB \\(${visitor * 1024} bytes\\), and its limit is ${visitor} KB`));
+      assert.match(stderr, new RegExp(`dist/${id}\\.edit\\.wasm is ${changed}\\.5 KB \\(${changed * 1024 + 512} bytes\\), and its limit is ${changed} KB`));
+      put(id, false, 600 * 1024);
+      put(id, true, 1600 * 1024);
+    }
   } finally { rmSync(site, { recursive: true, force: true }); }
 });
 
