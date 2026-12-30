@@ -198,6 +198,7 @@ export async function assemble({ keep = false } = {}) {
   copy('assets/brand');
   copy('assets/font', (path) => !/\.(ttf|md)$/.test(path));
   copy('LICENSE');
+  copy('gencade.txt');
   copy('site', (path) => !/\.html$|(worlds|games)\.json$/.test(path) && !PAGES.includes(path.slice('site/'.length)));
   for (const w of worlds) {
     copy(`demos/${w.id}`, (path) => !/\.(blood|mjs|lock|md|py)$|\/bake$|\/look\.html$/.test(path));
