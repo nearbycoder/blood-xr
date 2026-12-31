@@ -6,7 +6,7 @@ the speed rules. `demos/hello` is a complete small example.
 ## Commands
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.24, pinned in workspace.blood
+export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.28, pinned in workspace.blood
 blood pkg lock                         # after adding a package or a dependency
 blood check engine/phys                # typecheck and ownership
 blood test engine/phys                 # tests in one package
@@ -114,7 +114,7 @@ prints a package's signatures.
 - `w.expect("../heart/")` gets a world ready before somebody goes there. Call it when they seem about to.
 - Handles, mesh numbers and material numbers shift when code makes one more thing. To know a thing in another
   build or on another visit, use `engine/live/same.blood`, never its slot.
-- `math.Quat.mul_vec3` normalises every time. In a hot loop, cache a `Mat3`.
+- `math.Quat.mul_vec3` uses double precision for each rotation. In a hot loop, cache a `Mat3`.
 - `Vec3` maths doesn't turn into vector code by itself. Write hot loops with `simd<f32, 4>`.
 - `Vec.reserve(n)` reserves `n` beyond the current length. Reserve when things are added, so that
   the first busy frame doesn't allocate.

@@ -28,16 +28,14 @@ You need three things:
 | Clang 19 or later | `xcode-select --install` | `sudo apt install clang-19` |
 | `wasm-ld`, which is part of LLD | `brew install lld` | `sudo apt install lld-19` |
 
-Then the Blood compiler:
+This project pins Blood 0.0.28 in `workspace.blood`. If you already use Blood, run
+`blood toolchain install 0.0.28`. For a first install, run these commands.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 ```
-
-This project is pinned to Blood 0.0.24. If you install another version, Blood fetches that one when
-it needs it.
 
 Make something:
 
